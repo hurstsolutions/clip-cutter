@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-ranges"
+description = "Enables the check_ranges command without any pre-configured scope."
+commands.allow = ["check_ranges"]
+
+[[permission]]
+identifier = "deny-check-ranges"
+description = "Denies the check_ranges command without any pre-configured scope."
+commands.deny = ["check_ranges"]
