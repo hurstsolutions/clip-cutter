@@ -1,0 +1,118 @@
+# Fake yt-dlp for tests (POSIX sh). The test harness prepends a shebang and:
+#   FAKE_MODE=...      behaviour, see the case below
+#   FAKE_LOG=...       file that receives the latest argv, one argument per line
+#                      (every call is also appended to "$FAKE_LOG.all")
+#   FAKE_VERSION=...   what --version prints (unless "$0.version" exists)
+#   FAKE_NEW_VERSION=. what -U "updates" to
+#   FAKE_OUTSIDE=...   a path outside the work folder (for escape tests)
+#   FAKE_PIDFILE=...   where sleeping modes write their grandchild's pid
+
+: > "$FAKE_LOG.tmp"
+for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_LOG.tmp"; done
+cat "$FAKE_LOG.tmp" >> "$FAKE_LOG.all"
+mv "$FAKE_LOG.tmp" "$FAKE_LOG"
+
+work=""; url=""; prev=""; after_dd=0; want_version=0; want_update=0
+for a in "$@"; do
+  if [ "$after_dd" = 1 ]; then url="$a"; fi
+  case "$a" in
+    --) after_dd=1 ;;
+    --version) want_version=1 ;;
+    -U) want_update=1 ;;
+  esac
+  if [ "$prev" = "--paths" ]; then work="$a"; fi
+  prev="$a"
+done
+id="${url##*v=}"
+
+if [ "$FAKE_MODE" = broken ]; then
+  echo "ERROR: broken install" >&2
+  exit 1
+fi
+
+if [ "$want_version" = 1 ]; then
+  if [ -f "$0.version" ]; then cat "$0.version"; else echo "$FAKE_VERSION"; fi
+  exit 0
+fi
+
+if [ "$want_update" = 1 ]; then
+  if [ "$FAKE_MODE" = update_fail ]; then
+    echo "ERROR: Unable to obtain version info (HTTP Error 404); Please try again later" >&2
+    exit 1
+  fi
+  echo "Current version: stable@$FAKE_VERSION from yt-dlp/yt-dlp"
+  echo "Updating to stable@$FAKE_NEW_VERSION from yt-dlp/yt-dlp ..."
+  echo "$FAKE_NEW_VERSION" > "$0.version"
+  echo "Updated yt-dlp to stable@$FAKE_NEW_VERSION from yt-dlp/yt-dlp"
+  exit 0
+fi
+
+sleep_forever() {
+  sleep 30 &
+  echo $! > "$FAKE_PIDFILE"
+  wait
+}
+
+case "$FAKE_MODE" in
+  info_ok)
+    echo "WARNING: [youtube] some harmless warning" >&2
+    printf '{"id": "%s", "title": "Caf\\u00e9 \\"live\\" / test", "duration": 212.5, "thumbnail": "https://i.ytimg.com/vi/%s/maxresdefault.jpg", "_type": "video", "live_status": "not_live", "formats": []}\n' "$id" "$id"
+    ;;
+  info_private)
+    echo "ERROR: [youtube] $id: Private video. Sign in if you've been granted access to this video" >&2
+    exit 1
+    ;;
+  info_age)
+    echo "ERROR: [youtube] $id: Sign in to confirm your age. This video may be inappropriate for some users." >&2
+    exit 1
+    ;;
+  info_huge)
+    head -c 9000000 /dev/zero | tr '\0' 'a'
+    ;;
+  sleep)
+    sleep_forever
+    ;;
+  dl_ok)
+    echo "CCFMT 137+140"
+    : > "$work/$id.f137.mp4.part"
+    echo "CCPROG downloading 0 1000 NA NA NA 137" >&2
+    echo "CCPROG downloading 500 1000 NA NA NA 137" >&2
+    echo "CCPROG downloading 1000 1000 NA NA NA 137" >&2
+    echo "CCPROG finished 1000 1000 NA NA NA 137" >&2
+    mv "$work/$id.f137.mp4.part" "$work/$id.f137.mp4"
+    echo "CCPROG downloading 50 100 NA NA NA 140" >&2
+    echo "CCPROG finished 100 100 NA NA NA 140" >&2
+    : > "$work/$id.f140.m4a"
+    echo "[Merger] Merging formats into \"$work/$id.mp4\"" >&2
+    echo "fake mp4" > "$work/$id.mp4"
+    rm -f "$work/$id.f137.mp4" "$work/$id.f140.m4a"
+    echo "CCFILE $work/$id.mp4"
+    ;;
+  dl_noprint)
+    echo "fake mp4" > "$work/$id.mp4"
+    ;;
+  dl_outside)
+    echo "evil" > "$FAKE_OUTSIDE"
+    echo "CCFILE $FAKE_OUTSIDE"
+    ;;
+  dl_symlink)
+    echo "evil" > "$FAKE_OUTSIDE"
+    ln -s "$FAKE_OUTSIDE" "$work/$id.mp4"
+    echo "CCFILE $work/$id.mp4"
+    ;;
+  dl_fail)
+    : > "$work/$id.f137.mp4.part"
+    echo "ERROR: [youtube] $id: Video unavailable. This video has been removed by the uploader" >&2
+    exit 1
+    ;;
+  dl_sleep)
+    echo "CCFMT 137+140"
+    echo "partial" > "$work/$id.f137.mp4.part"
+    echo "CCPROG downloading 10 1000 NA NA NA 137" >&2
+    sleep_forever
+    ;;
+  *)
+    echo "ERROR: unknown fake mode $FAKE_MODE" >&2
+    exit 2
+    ;;
+esac
