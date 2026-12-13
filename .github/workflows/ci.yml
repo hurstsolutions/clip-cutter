@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NODE_VERSION: "22"
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test) - ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev build-essential file
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sidecar-cache
+          key: sidecars-${{ runner.os }}-${{ hashFiles('scripts/sidecars.lock.json') }}
+
+      # The app crate's build script needs the externalBin sidecars and the built UI (frontendDist).
+      - name: Fetch sidecars (pinned, SHA-256 verified)
+        run: |
+          node scripts/fetch-sidecars.mjs --cache "$RUNNER_TEMP/sidecar-cache" \
+            --plain-dir "$RUNNER_TEMP/sidecar-bin" --smoke
+          echo "$RUNNER_TEMP/sidecar-bin" >> "$GITHUB_PATH"
+
+      - name: Build UI
+        working-directory: app
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: |
+          ffmpeg -hide_banner -version | head -n 1
+          cargo test --workspace --locked
+
+  ui:
+    name: UI (audit, test, build) - ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=high
+      - run: npm test
+      - run: npm run build
+
+  build:
+    name: Build check - ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            # Also builds the universal sidecars to check lipo on a real Mac.
+            sidecar-targets: host,universal-apple-darwin
+          - os: windows-latest
+            sidecar-targets: host
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sidecar-cache
+          key: sidecars-${{ runner.os }}-${{ hashFiles('scripts/sidecars.lock.json') }}
+
+      - name: Fetch sidecars (pinned, SHA-256 verified)
+        env:
+          SIDECAR_TARGETS: ${{ matrix.sidecar-targets }}
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          targets="${SIDECAR_TARGETS//host/$host}"
+          node scripts/fetch-sidecars.mjs --target "$targets" --cache "$RUNNER_TEMP/sidecar-cache" \
+            --plain-dir "$RUNNER_TEMP/sidecar-bin" --smoke
+          echo "$RUNNER_TEMP/sidecar-bin" >> "$GITHUB_PATH"
+
+      - name: Build UI
+        working-directory: app
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build app crate
+        run: cargo build --manifest-path app/src-tauri/Cargo.toml --locked
+
+      - name: Test cc-core and cc-download (with ffmpeg on PATH)
+        run: |
+          ffmpeg -hide_banner -version | head -n 1
+          cargo test --locked -p cc-core -p cc-download
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: cargo audit
+        run: cargo audit
