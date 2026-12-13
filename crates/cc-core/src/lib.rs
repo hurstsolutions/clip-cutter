@@ -1,8 +1,26 @@
 //! Time ranges, edit plans and ffmpeg/ffprobe for ClipCutter. See docs/DESIGN.md.
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Duration;
+
+mod names;
+mod plan;
+mod process;
+mod ranges;
+mod timecode;
+
+pub use names::{sanitize_file_stem, unique_output_path};
+pub use plan::{build_jobs, validate_plan};
+pub use process::{probe, run_ffmpeg};
+pub use ranges::parse_ranges;
+pub use timecode::parse_timecode;
+
+/// At most this many ranges (DESIGN.md "Rules").
+pub(crate) const MAX_RANGES: usize = 50;
+/// Each range at least this long.
+pub(crate) const MIN_RANGE: Duration = Duration::from_millis(100);
+/// Fade/dissolve duration bounds.
+pub(crate) const MIN_DISSOLVE: Duration = Duration::from_millis(100);
+pub(crate) const MAX_DISSOLVE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum CoreError {
@@ -67,53 +85,4 @@ pub struct FfmpegJob {
     pub output: PathBuf,
     /// Length of the output, used for progress.
     pub expected_duration: Duration,
-}
-
-/// Parse one timecode (see DESIGN.md "Time ranges").
-pub fn parse_timecode(_s: &str) -> Result<Duration, CoreError> {
-    todo!()
-}
-
-/// Parse the ranges text box. `duration` resolves `end` and is used for bounds checks when given.
-pub fn parse_ranges(_text: &str, _duration: Option<Duration>) -> Result<Vec<TimeRange>, CoreError> {
-    todo!()
-}
-
-pub fn validate_plan(_plan: &EditPlan, _info: &MediaInfo) -> Result<(), CoreError> {
-    todo!()
-}
-
-/// Make a title safe as a file name on macOS and Windows.
-pub fn sanitize_file_stem(_title: &str, _fallback: &str) -> String {
-    todo!()
-}
-
-/// Return `dir/stem.ext`, or `dir/stem (2).ext` etc. if taken.
-pub fn unique_output_path(_dir: &Path, _stem: &str, _ext: &str) -> PathBuf {
-    todo!()
-}
-
-/// Build the ffmpeg jobs for a plan. Output paths are made unique at build time.
-pub fn build_jobs(
-    _input: &Path,
-    _out_dir: &Path,
-    _stem: &str,
-    _plan: &EditPlan,
-    _info: &MediaInfo,
-) -> Result<Vec<FfmpegJob>, CoreError> {
-    todo!()
-}
-
-pub fn probe(_ffprobe: &Path, _input: &Path) -> Result<MediaInfo, CoreError> {
-    todo!()
-}
-
-/// Run one job. `on_progress` gets 0.0..=1.0. Kills ffmpeg and removes the partial output on cancel.
-pub fn run_ffmpeg(
-    _ffmpeg: &Path,
-    _job: &FfmpegJob,
-    _cancel: &Arc<AtomicBool>,
-    _on_progress: &mut dyn FnMut(f32),
-) -> Result<(), CoreError> {
-    todo!()
 }
