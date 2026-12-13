@@ -1,0 +1,268 @@
+//! Running a child process without a shell: line streaming from stdout and
+//! stderr, output caps, timeouts, cancellation and killing the whole process
+//! tree (yt-dlp spawns ffmpeg, and the PyInstaller builds of yt-dlp run as a
+//! bootloader plus a child).
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::DlError;
+
+/// Longest line kept from either stream; the rest of an overlong line is dropped.
+const MAX_LINE: usize = 64 * 1024;
+/// How much stderr is kept for error messages.
+const STDERR_TAIL: usize = 32 * 1024;
+const POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Kill the child if it runs longer than this in total.
+    pub timeout: Option<Duration>,
+    /// Kill the child if it prints nothing for this long.
+    pub idle_timeout: Option<Duration>,
+    /// Kill the child if stdout exceeds this many bytes. Lines are capped at
+    /// this size too (instead of `MAX_LINE`) so a single-line JSON dump fits.
+    pub max_stdout: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Finished {
+    pub status: ExitStatus,
+    pub stderr_tail: String,
+}
+
+enum Event {
+    Line(Stream, String),
+    Overflow,
+    Closed,
+}
+
+/// Build a `Command` for `program` with the platform flags every child needs.
+pub(crate) fn command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group, so cancel can kill yt-dlp together with the
+        // ffmpeg it starts.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Spawn, retrying briefly on ETXTBSY (a freshly copied executable can still
+/// be open for writing in a child that another thread is forking).
+fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    #[cfg(unix)]
+    for _ in 0..10 {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => thread::sleep(Duration::from_millis(50)),
+            other => return other,
+        }
+    }
+    cmd.spawn()
+}
+
+/// Kill the child and everything it started, then reap it.
+pub(crate) fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The child is not reaped yet, so its pid (and process group id) can
+        // not have been reused.
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: plain syscall; negative pid addresses the process group
+            // created by `process_group(0)` in `command`.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // PyInstaller's onefile yt-dlp.exe runs the real program in a child
+        // process; TerminateProcess on the bootloader alone would leave it
+        // (and ffmpeg) running. taskkill /T kills the tree.
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn reader<R: Read + Send + 'static>(
+    mut r: R,
+    which: Stream,
+    max_total: Option<usize>,
+    max_line: usize,
+    tx: mpsc::Sender<Event>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut line: Vec<u8> = Vec::new();
+        let mut total = 0usize;
+        let flush = |line: &mut Vec<u8>, tx: &mpsc::Sender<Event>| -> bool {
+            let s = String::from_utf8_lossy(line).into_owned();
+            line.clear();
+            tx.send(Event::Line(which, s)).is_ok()
+        };
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            total += n;
+            if let Some(max) = max_total {
+                if total > max {
+                    let _ = tx.send(Event::Overflow);
+                    // Keep draining so the child never blocks on a full pipe
+                    // before it is killed.
+                    while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
+                    let _ = tx.send(Event::Closed);
+                    return;
+                }
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' || b == b'\r' {
+                    if !line.is_empty() && !flush(&mut line, &tx) {
+                        return;
+                    }
+                } else if line.len() < max_line {
+                    line.push(b);
+                }
+            }
+        }
+        if !line.is_empty() {
+            flush(&mut line, &tx);
+        }
+        let _ = tx.send(Event::Closed);
+    })
+}
+
+/// Run `cmd` to completion, passing every non-empty output line to `on_line`.
+///
+/// On cancel, timeout or stdout overflow the process tree is killed and
+/// reaped before returning an error.
+pub(crate) fn run(
+    mut cmd: Command,
+    limits: Limits,
+    cancel: &Arc<AtomicBool>,
+    on_line: &mut dyn FnMut(Stream, &str),
+) -> Result<Finished, DlError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DlError::Cancelled);
+    }
+    let mut child = spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start yt-dlp: {e}")))?;
+    let (tx, rx) = mpsc::channel();
+    let out = child.stdout.take().expect("stdout piped");
+    let err = child.stderr.take().expect("stderr piped");
+    let h_out = reader(out, Stream::Stdout, Some(limits.max_stdout), limits.max_stdout.max(MAX_LINE), tx.clone());
+    let h_err = reader(err, Stream::Stderr, None, MAX_LINE, tx);
+
+    let start = Instant::now();
+    let mut last_output = Instant::now();
+    let mut open = 2;
+    let mut stderr_tail = String::new();
+
+    let fail = |child: &mut Child, e: DlError| -> Result<Finished, DlError> {
+        kill_tree(child);
+        Err(e)
+    };
+
+    while open > 0 {
+        if cancel.load(Ordering::SeqCst) {
+            return fail(&mut child, DlError::Cancelled);
+        }
+        if let Some(t) = limits.timeout {
+            if start.elapsed() > t {
+                return fail(&mut child, DlError::Ytdlp(format!("timed out after {} s", t.as_secs())));
+            }
+        }
+        if let Some(t) = limits.idle_timeout {
+            if last_output.elapsed() > t {
+                return fail(
+                    &mut child,
+                    DlError::Ytdlp(format!("no progress for {} s, gave up", t.as_secs())),
+                );
+            }
+        }
+        match rx.recv_timeout(POLL) {
+            Ok(Event::Line(which, line)) => {
+                last_output = Instant::now();
+                if which == Stream::Stderr {
+                    push_tail(&mut stderr_tail, &line);
+                }
+                on_line(which, &line);
+            }
+            Ok(Event::Overflow) => {
+                return fail(&mut child, DlError::Ytdlp("yt-dlp printed too much output".into()));
+            }
+            Ok(Event::Closed) => open -= 1,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Both pipes are closed; the process is exiting (or a grandchild kept the
+    // pipes open until now). Keep honouring cancel and the timeout.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => return fail(&mut child, DlError::Io(e.to_string())),
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return fail(&mut child, DlError::Cancelled);
+        }
+        if let Some(t) = limits.timeout {
+            if start.elapsed() > t {
+                return fail(&mut child, DlError::Ytdlp(format!("timed out after {} s", t.as_secs())));
+            }
+        }
+        thread::sleep(POLL);
+    };
+    let _ = h_out.join();
+    let _ = h_err.join();
+    Ok(Finished { status, stderr_tail })
+}
+
+fn push_tail(tail: &mut String, line: &str) {
+    tail.push_str(line);
+    tail.push('\n');
+    if tail.len() > STDERR_TAIL {
+        let mut cut = tail.len() - STDERR_TAIL;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}

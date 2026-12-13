@@ -1,0 +1,304 @@
+use super::*;
+
+const ID: &str = "dQw4w9WgXcQ";
+
+fn ok(s: &str) -> String {
+    match validate_url(s) {
+        Ok(v) => v.id,
+        Err(e) => panic!("{s:?} rejected: {e}"),
+    }
+}
+
+fn rejected(s: &str) {
+    match validate_url(s) {
+        Err(DlError::BadUrl(_)) => {}
+        other => panic!("{s:?} should be rejected, got {other:?}"),
+    }
+}
+
+#[test]
+fn accepts_good_urls() {
+    let good = [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc",
+        "http://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLxyz&index=3",
+        "https://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch/?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=10",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://youtu.be/dQw4w9WgXcQ?si=xyz&t=5",
+        "https://youtu.be/dQw4w9WgXcQ/",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+        "https://youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+        "https://www.youtube.com/live/dQw4w9WgXcQ",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "  https://youtu.be/dQw4w9WgXcQ \n",
+        "\thttps://www.youtube.com/watch?v=dQw4w9WgXcQ\r\n",
+    ];
+    for g in good {
+        assert_eq!(ok(g), ID, "{g}");
+    }
+    assert_eq!(ok("https://youtu.be/a-b_C123456"), "a-b_C123456");
+}
+
+#[test]
+fn rejects_bad_urls() {
+    let long = format!("https://www.youtube.com/watch?v={ID}&x={}", "a".repeat(2100));
+    let bad = [
+        "",
+        "   ",
+        "dQw4w9WgXcQ",
+        "www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "youtube.com/watch?v=dQw4w9WgXcQ",
+        "ftp://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "javascript://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "file:///etc/passwd",
+        "https://user@youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://user:pw@www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com@evil.com/watch?v=dQw4w9WgXcQ",
+        "https://evil.com@www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com:443/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com:8080/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+        "https://evilyoutube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.co/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com./watch?v=dQw4w9WgXcQ",
+        "https://gaming.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        "https://xn--youtube-xyz.com/watch?v=dQw4w9WgXcQ",
+        "https://www.yоutube.com/watch?v=dQw4w9WgXcQ", // Cyrillic o
+        "https://youtu.be/dQw4w9WgXcQ\u{202e}",
+        "https://www.youtube.com/playlist?list=PL1234567890",
+        "https://www.youtube.com/watch?list=PL1234567890",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=aaaaaaaaaaa",
+        "https://www.youtube.com/watch?v=dQw4w9WgXc",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgX%51",
+        "https://www.youtube.com/watch?v=dQw4w9WgXc!",
+        "https://www.youtube.com/watch",
+        "https://www.youtube.com/",
+        "https://www.youtube.com",
+        "https://www.youtube.com/channel/UCabcdefghijk",
+        "https://www.youtube.com/@someone",
+        "https://www.youtube.com/v/dQw4w9WgXcQ",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ/extra",
+        "https://www.youtube.com/shorts/",
+        "https://youtu.be/",
+        "https://youtu.be/dQw4w9WgXcQ/extra",
+        "https://youtu.be/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ extra",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://evil.com",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ\u{0}",
+        "https://www.youtube.com\\@evil.com/watch?v=dQw4w9WgXcQ",
+        "https:\\\\www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https:/www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "--exec=rm https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "-https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        &long,
+    ];
+    for b in bad {
+        rejected(b);
+    }
+}
+
+#[test]
+fn canonical_url_drops_everything_else() {
+    let v = validate_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1&t=4").unwrap();
+    assert_eq!(v.canonical(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+}
+
+fn strs(a: &[OsString]) -> Vec<String> {
+    a.iter().map(|s| s.to_str().unwrap().to_string()).collect()
+}
+
+fn url() -> VideoUrl {
+    VideoUrl { id: ID.into() }
+}
+
+fn assert_safe(args: &[String]) {
+    assert!(args.iter().all(|a| a != "--exec" && !a.starts_with("--exec=")), "{args:?}");
+    assert!(args.iter().all(|a| !a.contains("cookies") || a.starts_with("--no-cookies")), "{args:?}");
+    assert!(args.contains(&"--ignore-config".to_string()));
+    for f in ["--no-playlist", "--restrict-filenames", "--no-cache-dir", "--no-exec", "--no-plugin-dirs"] {
+        assert!(args.iter().any(|a| a == f), "missing {f}");
+    }
+    let dd = args.iter().position(|a| a == "--").expect("-- present");
+    assert_eq!(&args[dd + 1..], [url().canonical()], "URL is the only thing after --");
+    assert_eq!(args.iter().filter(|a| a.contains("youtube.com")).count(), 1);
+}
+
+#[test]
+fn info_args_are_safe() {
+    let a = strs(&info_args(&url(), None));
+    assert_safe(&a);
+    assert!(!a.iter().any(|x| x.contains("js-runtimes")));
+    assert!(a.contains(&"--dump-single-json".into()));
+    assert!(a.contains(&"--skip-download".into()));
+}
+
+#[test]
+fn download_args_are_safe() {
+    let a = strs(&download_args(
+        Path::new("/opt/ff/ffmpeg"),
+        Some(Path::new("/opt/deno/deno")),
+        &url(),
+        Path::new("/tmp/w%(id)s"),
+    ));
+    assert_safe(&a);
+    let js = a.iter().position(|x| x == "--js-runtimes").unwrap();
+    assert_eq!(a[js - 1], "--no-js-runtimes");
+    assert_eq!(a[js + 1], "deno:/opt/deno/deno");
+    let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+    assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
+    assert_eq!(after("--paths"), "/tmp/w%(id)s");
+    assert_eq!(after("--output"), "%(id)s.%(ext)s");
+    assert_eq!(after("--merge-output-format"), "mp4");
+    assert_eq!(after("-f"), FORMAT);
+    assert!(after("--progress-template").starts_with("download:CCPROG "));
+    assert!(a.contains(&"--newline".into()));
+}
+
+#[test]
+fn progress_lines() {
+    let p = parse_progress("CCPROG downloading 500 1000 NA NA NA 137").unwrap();
+    assert_eq!(p, ProgressLine { finished: false, fraction: Some(0.5), format_id: "137".into() });
+    let p = parse_progress("CCPROG downloading 250 NA 1000.5 NA NA 140").unwrap();
+    assert!((p.fraction.unwrap() - 250.0 / 1000.5).abs() < 1e-9);
+    let p = parse_progress("CCPROG downloading NA NA NA 3 12 hls-1080").unwrap();
+    assert_eq!(p.fraction, Some(0.25));
+    let p = parse_progress("CCPROG finished 1000 1000 NA NA NA 137").unwrap();
+    assert!(p.finished);
+    assert_eq!(p.fraction, Some(1.0));
+    assert_eq!(parse_progress("CCPROG downloading NA NA NA NA NA 137").unwrap().fraction, None);
+    assert_eq!(parse_progress("CCPROG downloading 2000 1000 NA NA NA 137").unwrap().fraction, Some(1.0));
+    assert_eq!(parse_progress("CCPROG downloading 5 0 NA NA NA 137").unwrap().fraction, None);
+    assert_eq!(parse_progress("[download] 50% of 10MiB"), None);
+    assert_eq!(parse_progress("CCPROG"), None);
+    assert_eq!(parse_progress("CCPROG downloading 1"), None);
+    assert_eq!(parse_format_count("CCFMT 137+140"), Some(2));
+    assert_eq!(parse_format_count("CCFMT 18"), Some(1));
+    assert_eq!(parse_format_count("CCFMT NA"), None);
+    assert_eq!(parse_format_count("CCFILE x"), None);
+}
+
+#[test]
+fn tracker_combines_video_then_audio() {
+    let mut t = ProgressTracker::default();
+    t.set_streams(2);
+    let line = |s: &str| parse_progress(s).unwrap();
+    let a = t.update(&line("CCPROG downloading 50 100 NA NA NA 137")).unwrap();
+    assert!((a - 0.45).abs() < 1e-6);
+    assert!(t.update(&line("CCPROG downloading 40 100 NA NA NA 137")).is_none(), "never goes back");
+    let b = t.update(&line("CCPROG finished 100 100 NA NA NA 137")).unwrap();
+    assert!((b - 0.9).abs() < 1e-6);
+    let c = t.update(&line("CCPROG downloading 50 100 NA NA NA 140")).unwrap();
+    assert!((c - 0.95).abs() < 1e-6);
+    let d = t.update(&line("CCPROG finished 100 100 NA NA NA 140")).unwrap();
+    assert!((d - 0.99).abs() < 1e-6, "capped below 1 until the file exists");
+}
+
+#[test]
+fn tracker_single_stream() {
+    let mut t = ProgressTracker::default();
+    let f = t.update(&parse_progress("CCPROG downloading 30 100 NA NA NA 18").unwrap()).unwrap();
+    assert!((f - 0.3).abs() < 1e-6);
+}
+
+#[test]
+fn error_mapping() {
+    let un = |s: &str| matches!(map_error(s), DlError::Unavailable(_));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in if you've been granted access to this video"));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable"));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable. This video has been removed by the uploader"));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm your age. This video may be inappropriate for some users."));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: This live event will begin in 3 hours."));
+    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Premieres in 2 days"));
+    assert!(un("ERROR: [youtube] x: Join this channel to get access to members-only content"));
+    assert!(un("ERROR: [youtube] x: The uploader has not made this video available in your country"));
+    match map_error("ERROR: [youtube] x: Private video") {
+        DlError::Unavailable(m) => assert!(m.contains("private")),
+        e => panic!("{e:?}"),
+    }
+    match map_error("ERROR: [youtube] x: Sign in to confirm your age") {
+        DlError::Unavailable(m) => assert!(m.contains("age")),
+        e => panic!("{e:?}"),
+    }
+    match map_error("ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies") {
+        DlError::Ytdlp(m) => assert!(m.contains("bot")),
+        e => panic!("{e:?}"),
+    }
+    match map_error("WARNING: something\nERROR: [youtube] dQw4w9WgXcQ: Something odd happened\nmore") {
+        DlError::Ytdlp(m) => assert_eq!(m, "Something odd happened"),
+        e => panic!("{e:?}"),
+    }
+    match map_error("ERROR: unable to download video data: HTTP Error 403: Forbidden") {
+        DlError::Ytdlp(m) => assert!(m.contains("403") && m.contains("Updating yt-dlp")),
+        e => panic!("{e:?}"),
+    }
+    assert_eq!(map_error(""), DlError::Ytdlp("yt-dlp exited with an error".into()));
+}
+
+#[test]
+fn info_parsing() {
+    let j = r#"{"id":"dQw4w9WgXcQ","title":" Never Gonna ","duration":212.5,"thumbnail":"https://i.ytimg.com/vi/x.jpg","_type":"video","live_status":"not_live"}"#;
+    let i = parse_info(j, &url()).unwrap();
+    assert_eq!(i.title, "Never Gonna");
+    assert_eq!(i.duration, Some(Duration::from_secs_f64(212.5)));
+    assert_eq!(i.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/x.jpg"));
+    let i = parse_info(r#"{"id":"dQw4w9WgXcQ","duration":null,"thumbnail":"javascript:x"}"#, &url()).unwrap();
+    assert_eq!(i.title, ID);
+    assert_eq!(i.duration, None);
+    assert_eq!(i.thumbnail, None);
+    assert!(matches!(parse_info(r#"{"id":"dQw4w9WgXcQ","is_live":true}"#, &url()), Err(DlError::Unavailable(_))));
+    assert!(matches!(parse_info(r#"{"id":"dQw4w9WgXcQ","_type":"playlist"}"#, &url()), Err(DlError::Unavailable(_))));
+    assert!(matches!(parse_info(r#"{"id":"aaaaaaaaaaa"}"#, &url()), Err(DlError::Ytdlp(_))));
+    assert!(matches!(parse_info("not json", &url()), Err(DlError::Ytdlp(_))));
+}
+
+#[test]
+fn versions() {
+    assert!(looks_like_version("2026.12.12"));
+    assert!(looks_like_version("2026.12.12.232415"));
+    assert!(!looks_like_version("2026.12"));
+    assert!(!looks_like_version("v2026.12.12"));
+    assert!(version_key("2026.12.12") > version_key("2026.02.28"));
+    assert!(version_key("2026.12.12.1") > version_key("2026.12.12"));
+    assert_eq!(
+        parse_update_output("Current version: stable@2026.01.01 from yt-dlp/yt-dlp\nUpdated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp").as_deref(),
+        Some("2026.12.12")
+    );
+    assert_eq!(
+        parse_update_output("Latest version: stable@2026.12.12 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.12.12 from yt-dlp/yt-dlp)").as_deref(),
+        Some("2026.12.12")
+    );
+    assert_eq!(parse_update_output("nothing"), None);
+}
+
+#[test]
+fn js_runtime_path_is_absolute() {
+    let a = strs(&js_runtime_args(Some(Path::new("bin/deno"))));
+    let spec = a[2].strip_prefix("deno:").unwrap();
+    assert!(Path::new(spec).is_absolute(), "{spec}");
+    assert!(spec.ends_with("deno"));
+    assert!(js_runtime_args(None).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_times_out_and_idles_out() {
+    use std::time::Instant;
+    let cancel = Arc::new(AtomicBool::new(false));
+    for (timeout, idle) in [(Some(Duration::from_millis(300)), None), (None, Some(Duration::from_millis(300)))] {
+        let mut cmd = process::command(Path::new("sleep"));
+        cmd.arg("5");
+        let start = Instant::now();
+        let r = process::run(cmd, Limits { timeout, idle_timeout: idle, max_stdout: 1024 }, &cancel, &mut |_, _| {});
+        assert!(matches!(r, Err(DlError::Ytdlp(_))), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+}

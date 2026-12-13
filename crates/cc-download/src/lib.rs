@@ -1,8 +1,13 @@
 //! YouTube URL validation and yt-dlp for ClipCutter. See docs/DESIGN.md.
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod process;
+
+use process::{Limits, Stream};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum DlError {
@@ -45,37 +50,598 @@ pub struct DlProgress {
     pub fraction: f32,
 }
 
-pub fn validate_url(_s: &str) -> Result<VideoUrl, DlError> {
-    todo!()
+// ---------------------------------------------------------------------------
+// URL validation
+// ---------------------------------------------------------------------------
+
+const MAX_URL_LEN: usize = 2048;
+const HOSTS: [&str; 5] = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"];
+
+fn bad(msg: &str) -> DlError {
+    DlError::BadUrl(msg.to_string())
 }
 
-pub fn fetch_info(_ytdlp: &Path, _url: &VideoUrl, _cancel: &Arc<AtomicBool>) -> Result<VideoInfo, DlError> {
-    todo!()
+fn is_video_id(s: &str) -> bool {
+    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Accept only a single YouTube video URL (DESIGN.md "Rules") and return its id.
+pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
+    if s.len() > MAX_URL_LEN * 4 {
+        return Err(bad("That link is too long."));
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(bad("Paste a YouTube video link."));
+    }
+    if s.chars().count() > MAX_URL_LEN {
+        return Err(bad("That link is too long."));
+    }
+    // ASCII only: rules out IDNs / homoglyph hosts and bidi tricks. Also no
+    // whitespace or control characters anywhere inside.
+    if !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("The link contains spaces or characters that are not allowed."));
+    }
+    if s.contains('\\') {
+        return Err(bad("The link contains characters that are not allowed."));
+    }
+
+    let (scheme, rest) = s.split_once("://").ok_or_else(|| bad("Enter a full link starting with https://"))?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(bad("Only https:// YouTube links are supported."));
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(auth_end);
+    if authority.contains('@') {
+        return Err(bad("Links with a user name are not supported."));
+    }
+    if authority.contains(':') {
+        return Err(bad("Links with a port number are not supported."));
+    }
+    let host = authority.to_ascii_lowercase();
+    if !HOSTS.contains(&host.as_str()) {
+        return Err(bad("Only youtube.com and youtu.be links are supported."));
+    }
+    // Drop the fragment, split off the query.
+    let rest = rest.split_once('#').map_or(rest, |(a, _)| a);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
+
+    let id = if host == "youtu.be" {
+        path.strip_prefix('/').filter(|p| !p.contains('/'))
+    } else if path == "/watch" {
+        let mut ids = query.split('&').filter_map(|kv| kv.strip_prefix("v="));
+        match (ids.next(), ids.next()) {
+            (Some(id), None) => Some(id),
+            (Some(_), Some(_)) => return Err(bad("The link names more than one video.")),
+            (None, _) if query.split('&').any(|kv| kv.starts_with("list=")) => {
+                return Err(bad("Playlist links are not supported; open one video and copy its link."))
+            }
+            (None, _) => None,
+        }
+    } else {
+        ["/shorts/", "/live/", "/embed/"]
+            .iter()
+            .find_map(|p| path.strip_prefix(p))
+            .filter(|id| !id.contains('/'))
+    };
+    let id = match id {
+        Some(id) if is_video_id(id) => id,
+        Some(_) => return Err(bad("The video id in the link is not valid.")),
+        None if path.starts_with("/playlist") => {
+            return Err(bad("Playlist links are not supported; open one video and copy its link."))
+        }
+        None => return Err(bad("This is not a link to a single YouTube video.")),
+    };
+
+    // Defence in depth: a standard parser must agree on the host.
+    let parsed = url::Url::parse(s).map_err(|_| bad("The link is not a valid URL."))?;
+    if parsed.host_str() != Some(host.as_str())
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err(bad("Only youtube.com and youtu.be links are supported."));
+    }
+    Ok(VideoUrl { id: id.to_string() })
+}
+
+// ---------------------------------------------------------------------------
+// yt-dlp arguments
+// ---------------------------------------------------------------------------
+
+/// Prefer H.264 + AAC (mp4/m4a) at up to 1080p: they merge into mp4 without
+/// re-encoding and play everywhere (QuickTime cannot play VP9/AV1, and the
+/// "no ranges" mode remuxes without re-encoding). Then any codec up to 1080p,
+/// then a single pre-merged file (capped first, then anything).
+const FORMAT: &str = "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b";
+const PROGRESS_TEMPLATE: &str = "download:CCPROG %(progress.status)s %(progress.downloaded_bytes)s \
+%(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.fragment_index)s \
+%(progress.fragment_count)s %(info.format_id)s";
+const PRINT_FORMATS: &str = "before_dl:CCFMT %(format_id)s";
+const PRINT_FILE: &str = "after_move:CCFILE %(filepath)s";
+
+const INFO_TIMEOUT: Duration = Duration::from_secs(60);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Downloads have no total limit, but give up if yt-dlp prints nothing for this long.
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_INFO_JSON: usize = 8 * 1024 * 1024;
+const MAX_SMALL_OUTPUT: usize = 1024 * 1024;
+
+fn os(v: &[&str]) -> Vec<OsString> {
+    v.iter().map(OsString::from).collect()
+}
+
+/// Options for every yt-dlp run: no user/system config, no plugins, no
+/// cookies, no cache, no playlist expansion, no `--exec`, plain output.
+pub(crate) fn common_args() -> Vec<OsString> {
+    os(&[
+        "--ignore-config", // alias --no-config
+        "--no-plugin-dirs",
+        "--no-playlist",
+        "--no-exec",
+        "--no-batch-file",
+        "--no-cookies",
+        "--no-cookies-from-browser",
+        "--no-cache-dir",
+        "--restrict-filenames",
+        "--color",
+        "never",
+        "--encoding",
+        "utf-8",
+    ])
+}
+
+/// `--no-js-runtimes --js-runtimes deno:<absolute path>` when a bundled deno
+/// is given, so yt-dlp uses exactly that one. Without it yt-dlp falls back to
+/// its default (a `deno` on PATH, if any).
+pub(crate) fn js_runtime_args(deno: Option<&Path>) -> Vec<OsString> {
+    let Some(deno) = deno else { return Vec::new() };
+    let abs = std::path::absolute(deno).unwrap_or_else(|_| deno.to_path_buf());
+    let mut spec = OsString::from("deno:");
+    spec.push(abs.as_os_str());
+    vec!["--no-js-runtimes".into(), "--js-runtimes".into(), spec]
+}
+
+pub(crate) fn info_args(url: &VideoUrl, deno: Option<&Path>) -> Vec<OsString> {
+    let mut a = common_args();
+    a.extend(js_runtime_args(deno));
+    a.extend(os(&["--dump-single-json", "--skip-download", "--"]));
+    a.push(url.canonical().into());
+    a
+}
+
+pub(crate) fn download_args(ffmpeg: &Path, deno: Option<&Path>, url: &VideoUrl, work_dir: &Path) -> Vec<OsString> {
+    let mut a = common_args();
+    a.extend(js_runtime_args(deno));
+    a.extend(os(&["-f", FORMAT, "--merge-output-format", "mp4", "--remux-video", "mp4", "--ffmpeg-location"]));
+    a.push(ffmpeg.as_os_str().to_owned());
+    // The work folder goes in --paths (not templated, so `%` in a user path is
+    // harmless); the file name comes only from the id.
+    a.push("--paths".into());
+    a.push(work_dir.as_os_str().to_owned());
+    a.extend(os(&[
+        "--output",
+        "%(id)s.%(ext)s",
+        "--no-mtime",
+        "--no-simulate",
+        "--newline",
+        "--progress",
+        "--progress-template",
+        PROGRESS_TEMPLATE,
+        "--print",
+        PRINT_FORMATS,
+        "--print",
+        PRINT_FILE,
+        "--",
+    ]));
+    a.push(url.canonical().into());
+    a
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+/// Turn yt-dlp's stderr into a user-facing error.
+pub(crate) fn map_error(stderr: &str) -> DlError {
+    let has = |needles: &[&str]| needles.iter().any(|n| stderr.contains(n));
+    let unavailable = |m: &str| DlError::Unavailable(m.to_string());
+    if has(&["Private video", "This video is private"]) {
+        return unavailable("this video is private.");
+    }
+    if has(&["Sign in to confirm your age", "age-restricted", "inappropriate for some users"]) {
+        return unavailable("this video is age-restricted and needs a signed-in account, which ClipCutter does not use.");
+    }
+    if has(&["This live event", "Premieres in", "will begin in"]) {
+        return unavailable("this is a live event or premiere that has not started yet.");
+    }
+    if has(&["members-only", "members only", "Join this channel"]) {
+        return unavailable("this video is for channel members only.");
+    }
+    if has(&["not available in your country", "not made this video available in your country", "geo restrict"]) {
+        return unavailable("this video is not available in your country.");
+    }
+    if has(&["Video unavailable", "This video has been removed", "This video is no longer available", "This video is unavailable"]) {
+        return unavailable("the video was removed or is not available.");
+    }
+    if has(&["not a bot"]) {
+        return DlError::Ytdlp(
+            "YouTube asked to confirm this is not a bot. Try again later, or update yt-dlp.".into(),
+        );
+    }
+    if has(&["HTTP Error 403", "Requested format is not available", "Unable to extract", "nsig extraction failed"]) {
+        return DlError::Ytdlp(format!("{} Updating yt-dlp often fixes this.", last_error_line(stderr)));
+    }
+    DlError::Ytdlp(last_error_line(stderr))
+}
+
+fn last_error_line(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("ERROR:"))
+        .or(lines.last())
+        .copied()
+        .unwrap_or("yt-dlp exited with an error");
+    let mut msg = line.strip_prefix("ERROR:").unwrap_or(line).trim();
+    // "[youtube] abcdefghijk: message" -> "message"
+    if let Some(r) = msg.strip_prefix('[') {
+        if let Some((_, after)) = r.split_once("] ") {
+            msg = after.split_once(": ").map_or(after, |(_, m)| m);
+        }
+    }
+    let msg: String = msg.chars().take(500).collect();
+    if msg.is_empty() {
+        "yt-dlp exited with an error".into()
+    } else {
+        msg
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProgressLine {
+    pub finished: bool,
+    /// Fraction of this stream, if known.
+    pub fraction: Option<f64>,
+    pub format_id: String,
+}
+
+fn num(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Parse one `CCPROG ...` line printed through `PROGRESS_TEMPLATE`.
+pub(crate) fn parse_progress(line: &str) -> Option<ProgressLine> {
+    let mut it = line.trim().split_ascii_whitespace();
+    if it.next()? != "CCPROG" {
+        return None;
+    }
+    let status = it.next()?;
+    let downloaded = num(it.next()?);
+    let total = num(it.next()?).filter(|v| *v > 0.0);
+    let estimate = num(it.next()?).filter(|v| *v > 0.0);
+    let frag_idx = num(it.next()?);
+    let frag_count = num(it.next()?).filter(|v| *v > 0.0);
+    let format_id = it.next().unwrap_or("NA").to_string();
+    let finished = status == "finished";
+    let fraction = if finished {
+        Some(1.0)
+    } else {
+        match (downloaded, total.or(estimate), frag_idx, frag_count) {
+            (Some(d), Some(t), _, _) => Some(d / t),
+            (_, _, Some(i), Some(c)) => Some(i / c),
+            _ => None,
+        }
+        .map(|f| f.clamp(0.0, 1.0))
+    };
+    Some(ProgressLine { finished, fraction, format_id })
+}
+
+/// Number of streams from the `CCFMT <format_id>` line ("137+140" -> 2).
+pub(crate) fn parse_format_count(line: &str) -> Option<usize> {
+    let f = line.trim().strip_prefix("CCFMT ")?.trim();
+    if f.is_empty() || f == "NA" {
+        return None;
+    }
+    Some(f.split('+').count())
+}
+
+/// Combines per-stream progress (video, then audio) into one fraction.
+#[derive(Debug, Default)]
+pub(crate) struct ProgressTracker {
+    streams: usize,
+    done: usize,
+    current: Option<String>,
+    current_fraction: f64,
+    last: f32,
+}
+
+impl ProgressTracker {
+    /// Weight of stream `i` of `n`: with a separate video and audio stream the
+    /// video is most of the bytes, so it gets 90 %.
+    fn weight(i: usize, n: usize) -> f64 {
+        match n {
+            0 | 1 => 1.0,
+            2 => [0.9, 0.1][i.min(1)],
+            n => 1.0 / n as f64,
+        }
+    }
+
+    pub fn set_streams(&mut self, n: usize) {
+        self.streams = n.max(1);
+    }
+
+    /// Feed a parsed line; returns the new overall fraction when it moved forward.
+    pub fn update(&mut self, p: &ProgressLine) -> Option<f32> {
+        if self.current.as_deref() != Some(p.format_id.as_str()) {
+            if self.current.is_some() && self.current_fraction > 0.0 {
+                self.done += 1;
+            }
+            self.current = Some(p.format_id.clone());
+            self.current_fraction = 0.0;
+        }
+        if let Some(f) = p.fraction {
+            self.current_fraction = self.current_fraction.max(f);
+        }
+        let n = self.streams.max(self.done + 1);
+        let mut total: f64 = (0..self.done.min(n)).map(|i| Self::weight(i, n)).sum();
+        total += Self::weight(self.done, n) * self.current_fraction;
+        // 1.0 is reported only once the merged file is in place.
+        let frac = (total.clamp(0.0, 0.99)) as f32;
+        if frac > self.last {
+            self.last = frac;
+            Some(frac)
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running yt-dlp
+// ---------------------------------------------------------------------------
+
+fn ytdlp_command(ytdlp: &Path, args: &[OsString]) -> std::process::Command {
+    let mut cmd = process::command(ytdlp);
+    cmd.args(args);
+    cmd
+}
+
+fn no_cancel() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// Read id, title, duration and thumbnail. `deno` is the bundled JavaScript
+/// runtime yt-dlp needs for full YouTube support (pass `None` if not bundled).
+pub fn fetch_info(
+    ytdlp: &Path,
+    deno: Option<&Path>,
+    url: &VideoUrl,
+    cancel: &Arc<AtomicBool>,
+) -> Result<VideoInfo, DlError> {
+    let cmd = ytdlp_command(ytdlp, &info_args(url, deno));
+    let limits = Limits { timeout: Some(INFO_TIMEOUT), idle_timeout: None, max_stdout: MAX_INFO_JSON };
+    let mut json = String::new();
+    let done = process::run(cmd, limits, cancel, &mut |s, line| {
+        if s == Stream::Stdout {
+            json.push_str(line);
+            json.push('\n');
+        }
+    })?;
+    if !done.status.success() {
+        return Err(map_error(&done.stderr_tail));
+    }
+    parse_info(&json, url)
+}
+
+pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlError> {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        id: Option<String>,
+        title: Option<String>,
+        duration: Option<f64>,
+        thumbnail: Option<String>,
+        is_live: Option<bool>,
+        live_status: Option<String>,
+        #[serde(rename = "_type")]
+        kind: Option<String>,
+    }
+    let raw: Raw = serde_json::from_str(json.trim())
+        .map_err(|e| DlError::Ytdlp(format!("could not read video info: {e}")))?;
+    if raw.kind.as_deref().is_some_and(|k| k != "video") {
+        return Err(DlError::Unavailable("the link did not resolve to a single video.".into()));
+    }
+    if raw.is_live == Some(true) || matches!(raw.live_status.as_deref(), Some("is_live" | "is_upcoming")) {
+        return Err(DlError::Unavailable("live streams can be cut only after they have ended.".into()));
+    }
+    let id = raw.id.unwrap_or_default();
+    if id != url.id {
+        return Err(DlError::Ytdlp(format!("yt-dlp returned a different video ({id})")));
+    }
+    let title = raw.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
+    let duration = raw.duration.filter(|d| d.is_finite() && *d >= 0.0).map(Duration::from_secs_f64);
+    let thumbnail = raw.thumbnail.filter(|t| t.starts_with("https://"));
+    Ok(VideoInfo { id, title, duration, thumbnail })
 }
 
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
+/// `deno`: see [`fetch_info`].
 pub fn download(
-    _ytdlp: &Path,
-    _ffmpeg: &Path,
-    _url: &VideoUrl,
-    _work_dir: &Path,
-    _cancel: &Arc<AtomicBool>,
-    _on_progress: &mut dyn FnMut(DlProgress),
+    ytdlp: &Path,
+    ffmpeg: &Path,
+    deno: Option<&Path>,
+    url: &VideoUrl,
+    work_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(DlProgress),
 ) -> Result<PathBuf, DlError> {
-    todo!()
+    let work = work_dir
+        .canonicalize()
+        .map_err(|e| DlError::Io(format!("work folder {}: {e}", work_dir.display())))?;
+    if !work.is_dir() {
+        return Err(DlError::Io(format!("work folder {} is not a folder", work.display())));
+    }
+    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work));
+    let limits = Limits { timeout: None, idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT), max_stdout: MAX_SMALL_OUTPUT };
+    let mut tracker = ProgressTracker::default();
+    // Our format selector normally picks video + audio. The real count comes
+    // from the CCFMT line on stdout, which can race the progress on stderr.
+    tracker.set_streams(2);
+    let mut reported: Option<PathBuf> = None;
+    let result = process::run(cmd, limits, cancel, &mut |_, line| {
+        if let Some(p) = parse_progress(line) {
+            if let Some(fraction) = tracker.update(&p) {
+                on_progress(DlProgress { fraction });
+            }
+        } else if let Some(n) = parse_format_count(line) {
+            tracker.set_streams(n);
+        } else if let Some(path) = line.strip_prefix("CCFILE ") {
+            reported = Some(PathBuf::from(path.trim()));
+        }
+    });
+    let done = match result {
+        Ok(d) => d,
+        Err(e) => {
+            remove_partials(&work, &url.id);
+            return Err(e);
+        }
+    };
+    if !done.status.success() {
+        remove_partials(&work, &url.id);
+        return Err(map_error(&done.stderr_tail));
+    }
+    let expected = work.join(format!("{}.mp4", url.id));
+    let candidates = reported.into_iter().chain(std::iter::once(expected));
+    for c in candidates {
+        if let Some(p) = checked_output(&work, &c) {
+            on_progress(DlProgress { fraction: 1.0 });
+            return Ok(p);
+        }
+    }
+    Err(DlError::Ytdlp("yt-dlp finished but the downloaded file was not found in the work folder.".into()))
+}
+
+/// `path` canonicalized, if it is a regular mp4 file directly inside `work`.
+fn checked_output(work: &Path, path: &Path) -> Option<PathBuf> {
+    let p = path.canonicalize().ok()?;
+    let ok = p.parent() == Some(work)
+        && p.is_file()
+        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    ok.then_some(p)
+}
+
+/// Remove what yt-dlp left for this id (`<id>.f137.mp4.part`, `<id>.temp.mp4`, ...).
+fn remove_partials(work: &Path, id: &str) {
+    let Ok(entries) = std::fs::read_dir(work) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(id) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Run a short yt-dlp command (no URL); returns all output lines if it succeeded.
+fn run_simple(ytdlp: &Path, args: &[&str], timeout: Duration) -> Result<String, DlError> {
+    let cmd = ytdlp_command(ytdlp, &os(args));
+    let limits = Limits { timeout: Some(timeout), idle_timeout: None, max_stdout: MAX_SMALL_OUTPUT };
+    let mut out = String::new();
+    let done = process::run(cmd, limits, &no_cancel(), &mut |_, line| {
+        out.push_str(line);
+        out.push('\n');
+    })?;
+    if !done.status.success() {
+        return Err(map_error(&done.stderr_tail));
+    }
+    Ok(out)
 }
 
 /// `yt-dlp --version`
-pub fn ytdlp_version(_ytdlp: &Path) -> Result<String, DlError> {
-    todo!()
+pub fn ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
+    let out = run_simple(ytdlp, &["--ignore-config", "--version"], VERSION_TIMEOUT)?;
+    out.lines()
+        .map(str::trim)
+        .find(|l| looks_like_version(l))
+        .map(str::to_string)
+        .ok_or_else(|| DlError::Ytdlp("could not read the yt-dlp version".into()))
+}
+
+/// yt-dlp versions look like `2026.12.12` or `2026.12.12.232415` (nightly).
+fn looks_like_version(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    (3..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn version_key(s: &str) -> Vec<u64> {
+    s.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
 }
 
 /// Ensure `<data_dir>/bin/yt-dlp[.exe]` exists (copied from `bundled` if missing) and return it.
-pub fn ensure_updatable_copy(_bundled: &Path, _data_dir: &Path) -> Result<PathBuf, DlError> {
-    todo!()
+///
+/// The copy is replaced by the bundled binary when it is missing, does not
+/// run, or is older than the bundled one (e.g. after an app update).
+pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf, DlError> {
+    let bin = data_dir.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| DlError::Io(format!("{}: {e}", bin.display())))?;
+    let copy = bin.join(exe_name());
+    if copy.is_file() {
+        if let Ok(have) = ytdlp_version(&copy) {
+            match ytdlp_version(bundled) {
+                Ok(b) if version_key(&b) > version_key(&have) => {}
+                // Copy is current, or the bundled one cannot tell us: keep the copy.
+                _ => return Ok(copy),
+            }
+        }
+    }
+    // Write next to the target and rename, so a half-written copy is never run.
+    let tmp = bin.join(format!(".{}.tmp", exe_name()));
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::copy(bundled, &tmp).map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| DlError::Io(format!("chmod yt-dlp: {e}")))?;
+    }
+    std::fs::rename(&tmp, &copy).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        DlError::Io(format!("install yt-dlp: {e}"))
+    })?;
+    Ok(copy)
 }
 
 /// Run `yt-dlp -U` on the updatable copy; returns the new version.
-pub fn update_ytdlp(_ytdlp_copy: &Path) -> Result<String, DlError> {
-    todo!()
+pub fn update_ytdlp(ytdlp_copy: &Path) -> Result<String, DlError> {
+    let out = run_simple(ytdlp_copy, &["--ignore-config", "--no-cache-dir", "--color", "never", "-U"], UPDATE_TIMEOUT)?;
+    // Trust what the binary now says; fall back to the update message.
+    ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))
 }
+
+/// The version from "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp"
+/// or "yt-dlp is up to date (stable@2026.12.12 from yt-dlp/yt-dlp)".
+pub(crate) fn parse_update_output(out: &str) -> Option<String> {
+    out.lines()
+        .filter(|l| l.contains("Updated yt-dlp to") || l.contains("is up to date"))
+        .flat_map(|l| l.split(|c: char| c.is_whitespace() || matches!(c, '@' | '(' | ')')))
+        .find(|t| looks_like_version(t))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests;
