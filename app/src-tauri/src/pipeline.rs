@@ -1,0 +1,118 @@
+//! The real job pipeline: cc-download and cc-core with the bundled sidecars.
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cc_core::{EditPlan, FfmpegJob, MediaInfo, TimeRange};
+use cc_download::{VideoInfo, VideoUrl};
+
+use crate::job::{JobError, Pipeline};
+use crate::paths::sidecar_path;
+
+#[derive(Debug, Clone)]
+pub struct Sidecars {
+    /// The updatable copy in the app data folder, or the bundled binary if the copy failed.
+    pub ytdlp: PathBuf,
+    pub ytdlp_updatable: bool,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    /// JavaScript runtime yt-dlp needs for YouTube. Optional: if it is missing,
+    /// yt-dlp is run without it.
+    #[allow(dead_code)] // DENO: read once cc-download takes the deno path.
+    pub deno: Option<PathBuf>,
+}
+
+impl Sidecars {
+    pub fn locate(exe_dir: &Path, data_dir: &Path) -> Result<Self, String> {
+        let bundled = sidecar_path(exe_dir, "yt-dlp");
+        let ffmpeg = sidecar_path(exe_dir, "ffmpeg");
+        let ffprobe = sidecar_path(exe_dir, "ffprobe");
+        let deno = Some(sidecar_path(exe_dir, "deno")).filter(|p| p.is_file());
+        for p in [&bundled, &ffmpeg, &ffprobe] {
+            if !p.is_file() {
+                return Err(format!(
+                    "A bundled tool is missing: {}. Please reinstall ClipCutter.",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+        }
+        let (ytdlp, ytdlp_updatable) = match cc_download::ensure_updatable_copy(&bundled, data_dir) {
+            Ok(p) => (p, true),
+            Err(_) => (bundled, false),
+        };
+        Ok(Self { ytdlp, ytdlp_updatable, ffmpeg, ffprobe, deno })
+    }
+}
+
+/// `ffmpeg -version`, first line parsed.
+pub fn ffmpeg_version(ffmpeg: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.arg("-version").stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    crate::paths::parse_ffmpeg_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub struct ToolPipeline {
+    pub tools: Sidecars,
+}
+
+impl Pipeline for ToolPipeline {
+    fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError> {
+        Ok(cc_download::validate_url(url)?)
+    }
+
+    fn fetch_info(&self, url: &VideoUrl, cancel: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
+        // DENO: pass `self.tools.deno` here once cc-download takes it (see `Sidecars::deno`).
+        Ok(cc_download::fetch_info(&self.tools.ytdlp, url, cancel)?)
+    }
+
+    fn download(
+        &self,
+        url: &VideoUrl,
+        work_dir: &Path,
+        cancel: &Arc<AtomicBool>,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<PathBuf, JobError> {
+        let mut on = |p: cc_download::DlProgress| on_progress(p.fraction);
+        // DENO: pass `self.tools.deno` here once cc-download takes it (see `Sidecars::deno`).
+        Ok(cc_download::download(&self.tools.ytdlp, &self.tools.ffmpeg, url, work_dir, cancel, &mut on)?)
+    }
+
+    fn probe(&self, input: &Path) -> Result<MediaInfo, JobError> {
+        Ok(cc_core::probe(&self.tools.ffprobe, input)?)
+    }
+
+    fn parse_ranges(&self, text: &str, duration: Duration) -> Result<Vec<TimeRange>, JobError> {
+        Ok(cc_core::parse_ranges(text, Some(duration))?)
+    }
+
+    fn validate_plan(&self, plan: &EditPlan, info: &MediaInfo) -> Result<(), JobError> {
+        Ok(cc_core::validate_plan(plan, info)?)
+    }
+
+    fn file_stem(&self, title: &str, id: &str) -> String {
+        cc_core::sanitize_file_stem(title, id)
+    }
+
+    fn build_jobs(
+        &self,
+        input: &Path,
+        out_dir: &Path,
+        stem: &str,
+        plan: &EditPlan,
+        info: &MediaInfo,
+    ) -> Result<Vec<FfmpegJob>, JobError> {
+        Ok(cc_core::build_jobs(input, out_dir, stem, plan, info)?)
+    }
+
+    fn run(&self, job: &FfmpegJob, cancel: &Arc<AtomicBool>, on_progress: &mut dyn FnMut(f32)) -> Result<(), JobError> {
+        Ok(cc_core::run_ffmpeg(&self.tools.ffmpeg, job, cancel, on_progress)?)
+    }
+}
