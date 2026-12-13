@@ -8,9 +8,9 @@ const MAX_STEM_CHARS: usize = 80;
 const MAX_STEM_BYTES: usize = 200;
 
 const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5",
-    "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4",
-    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3",
+    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// Bidi controls and invisible format characters that can disguise a name (e.g. "gpj.exe").
@@ -176,7 +176,11 @@ mod tests {
         assert_eq!(s(&long).chars().count(), 80);
         let emoji = "🎬".repeat(100);
         let out = s(&emoji);
-        assert!(out.len() <= 200 && out.chars().count() <= 80, "{}", out.len());
+        assert!(
+            out.len() <= 200 && out.chars().count() <= 80,
+            "{}",
+            out.len()
+        );
         // Cut that ends in spaces/dots is re-trimmed.
         let t = format!("{}{}", "a".repeat(78), "  .b");
         assert_eq!(s(&t), "a".repeat(78));
@@ -194,7 +198,13 @@ mod tests {
 
     #[test]
     fn idempotent() {
-        for t in ["AC/DC: x", "CON", "  .a. ", "evil\u{202E}x", &"y".repeat(90)] {
+        for t in [
+            "AC/DC: x",
+            "CON",
+            "  .a. ",
+            "evil\u{202E}x",
+            &"y".repeat(90),
+        ] {
             let once = s(t);
             assert_eq!(s(&once), once);
         }
@@ -210,8 +220,14 @@ mod tests {
         let p2 = unique_output_path(&dir, "clip", ".mp4");
         assert_eq!(p2, dir.join("clip (2).mp4"));
         std::fs::write(&p2, b"x").unwrap();
-        assert_eq!(unique_output_path(&dir, "clip", "mp4"), dir.join("clip (3).mp4"));
-        assert_eq!(unique_output_path(&dir, "other", "mp4"), dir.join("other.mp4"));
+        assert_eq!(
+            unique_output_path(&dir, "clip", "mp4"),
+            dir.join("clip (3).mp4")
+        );
+        assert_eq!(
+            unique_output_path(&dir, "other", "mp4"),
+            dir.join("other.mp4")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

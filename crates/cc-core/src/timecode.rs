@@ -82,7 +82,12 @@ pub(crate) fn secs_arg_ms(ms: u64) -> String {
 /// Human-readable timecode for messages: `M:SS`, `H:MM:SS`, with `.sss` when not whole.
 pub fn format_timecode(d: Duration) -> String {
     let ms = to_millis(d);
-    let (h, m, s, f) = (ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000);
+    let (h, m, s, f) = (
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1000) % 60,
+        ms % 1000,
+    );
     let mut out = if h > 0 {
         format!("{h}:{m:02}:{s:02}")
     } else {
@@ -137,8 +142,8 @@ mod tests {
     fn rejects_bad_input() {
         for s in [
             "", " ", "abc", "1:60", "1:5", "1:005", "60:60", "1:2:3:4", "1:00:60", "1:60:00",
-            "1.2345", "5.", ".5", "-5", "+5", "1:", ":30", "1::30", "1.5:30", "1 30", "1e3",
-            "٣", "12345678", "1:30.", "end",
+            "1.2345", "5.", ".5", "-5", "+5", "1:", ":30", "1::30", "1.5:30", "1 30", "1e3", "٣",
+            "12345678", "1:30.", "end",
         ] {
             assert!(parse_timecode(s).is_err(), "accepted {s:?}");
         }
@@ -152,7 +157,10 @@ mod tests {
         assert!(e.contains("minutes must be below 60"), "{e}");
         let e = parse_timecode("1.2345").unwrap_err().to_string();
         assert!(e.contains("3 decimals"), "{e}");
-        assert!(matches!(parse_timecode("x"), Err(CoreError::BadTimecode(_))));
+        assert!(matches!(
+            parse_timecode("x"),
+            Err(CoreError::BadTimecode(_))
+        ));
     }
 
     #[test]
@@ -170,7 +178,9 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        for v in [0u64, 1, 999, 1000, 59_999, 60_000, 3_599_999, 3_600_000, 86_400_123] {
+        for v in [
+            0u64, 1, 999, 1000, 59_999, 60_000, 3_599_999, 3_600_000, 86_400_123,
+        ] {
             assert_eq!(parse_timecode(&format_timecode(ms(v))).unwrap(), ms(v));
         }
     }

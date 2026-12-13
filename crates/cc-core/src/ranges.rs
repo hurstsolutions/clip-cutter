@@ -29,8 +29,10 @@ pub fn parse_ranges(text: &str, duration: Option<Duration>) -> Result<Vec<TimeRa
 
 /// Split `start - end` on the single separator. Returns trimmed (start, end).
 fn split_range(item: &str) -> Result<(&str, &str), String> {
-    let dashes: Vec<(usize, char)> =
-        item.char_indices().filter(|(_, c)| matches!(c, '-' | '–' | '—')).collect();
+    let dashes: Vec<(usize, char)> = item
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '-' | '–' | '—'))
+        .collect();
     let lower = item.to_ascii_lowercase();
     let to_pos: Vec<usize> = lower.match_indices("to").map(|(i, _)| i).collect();
     let expected = || format!("expected \"start - end\" (for example 1:20 - 1:45), got \"{item}\"");
@@ -54,7 +56,8 @@ fn parse_one(item: &str, duration: Option<Duration>) -> Result<TimeRange, String
     }
     let start = parse_timecode(start_s).map_err(|e| e.to_string())?;
     let end = if end_s.eq_ignore_ascii_case("end") {
-        duration.ok_or_else(|| "\"end\" needs the video length, which is not known yet".to_string())?
+        duration
+            .ok_or_else(|| "\"end\" needs the video length, which is not known yet".to_string())?
     } else {
         parse_timecode(end_s).map_err(|e| e.to_string())?
     };
@@ -76,9 +79,7 @@ fn parse_one(item: &str, duration: Option<Duration>) -> Result<TimeRange, String
         return Err(format!("end {end_s} is before start {start_s}"));
     }
     if end - start < MIN_RANGE {
-        return Err(format!(
-            "range {start_s} - {end_s} is shorter than 0.1 s"
-        ));
+        return Err(format!("range {start_s} - {end_s} is shorter than 0.1 s"));
     }
     Ok(TimeRange { start, end })
 }
@@ -91,7 +92,10 @@ mod tests {
         Duration::from_millis((v * 1000.0).round() as u64)
     }
     fn r(a: f64, b: f64) -> TimeRange {
-        TimeRange { start: s(a), end: s(b) }
+        TimeRange {
+            start: s(a),
+            end: s(b),
+        }
     }
     fn err(text: &str, d: Option<Duration>) -> String {
         parse_ranges(text, d).unwrap_err().to_string()
@@ -108,8 +112,15 @@ mod tests {
     fn separators() {
         let want = vec![r(10.0, 20.0)];
         for t in [
-            "10-20", "10 - 20", "0:10–0:20", "0:10 — 0:20", "10 to 20", "10to20", "10 TO 20",
-            "  10 -20  ", "10\u{2013}20",
+            "10-20",
+            "10 - 20",
+            "0:10–0:20",
+            "0:10 — 0:20",
+            "10 to 20",
+            "10to20",
+            "10 TO 20",
+            "  10 -20  ",
+            "10\u{2013}20",
         ] {
             assert_eq!(parse_ranges(t, None).unwrap(), want, "{t}");
         }
@@ -117,20 +128,32 @@ mod tests {
 
     #[test]
     fn multiple_lines_commas_semicolons_keep_order() {
-        let got = parse_ranges("1:00-1:10\n\n0:05 - 0:07, 0:06-0:09; 2:00.5 - end\r\n", Some(s(180.0)))
-            .unwrap();
-        assert_eq!(got, vec![r(60.0, 70.0), r(5.0, 7.0), r(6.0, 9.0), r(120.5, 180.0)]);
+        let got = parse_ranges(
+            "1:00-1:10\n\n0:05 - 0:07, 0:06-0:09; 2:00.5 - end\r\n",
+            Some(s(180.0)),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![r(60.0, 70.0), r(5.0, 7.0), r(6.0, 9.0), r(120.5, 180.0)]
+        );
     }
 
     #[test]
     fn end_keyword() {
-        assert_eq!(parse_ranges("1:00 - END", Some(s(90.0))).unwrap(), vec![r(60.0, 90.0)]);
+        assert_eq!(
+            parse_ranges("1:00 - END", Some(s(90.0))).unwrap(),
+            vec![r(60.0, 90.0)]
+        );
         assert!(err("1:00 - end", None).contains("Line 1: \"end\" needs the video length"));
     }
 
     #[test]
     fn end_before_start_names_line() {
-        assert_eq!(err("0:01-0:02\n0:20 - 0:10", None), "Line 2: end 0:10 is before start 0:20");
+        assert_eq!(
+            err("0:01-0:02\n0:20 - 0:10", None),
+            "Line 2: end 0:10 is before start 0:20"
+        );
     }
 
     #[test]
@@ -149,7 +172,10 @@ mod tests {
     fn bounds_against_duration() {
         let d = Some(s(60.0));
         assert_eq!(parse_ranges("0:50 - 1:00", d).unwrap(), vec![r(50.0, 60.0)]);
-        assert_eq!(err("0:50 - 1:00.001", d), "Line 1: end 1:00.001 is after the end of the video (1:00)");
+        assert_eq!(
+            err("0:50 - 1:00.001", d),
+            "Line 1: end 1:00.001 is after the end of the video (1:00)"
+        );
         assert!(err("1:00 - end", d).contains("start 1:00 is not before the end"));
         assert!(err("2:00 - 1:00", d).contains("start 2:00"));
         // Without a duration no bounds check.
@@ -165,8 +191,14 @@ mod tests {
         assert!(err("1 to 2 - 3", None).contains("more than one separator"));
         assert!(err("-1 - 2", None).contains("more than one separator"));
         let e = err("0:00 - 0:61", None);
-        assert!(e.starts_with("Line 1: ") && e.contains("seconds must be below 60"), "{e}");
-        assert!(matches!(parse_ranges("x-y", None), Err(CoreError::BadRange(_))));
+        assert!(
+            e.starts_with("Line 1: ") && e.contains("seconds must be below 60"),
+            "{e}"
+        );
+        assert!(matches!(
+            parse_ranges("x-y", None),
+            Err(CoreError::BadRange(_))
+        ));
     }
 
     #[test]
@@ -181,6 +213,9 @@ mod tests {
 
     #[test]
     fn overlaps_allowed() {
-        assert_eq!(parse_ranges("0-10\n5-15", None).unwrap(), vec![r(0.0, 10.0), r(5.0, 15.0)]);
+        assert_eq!(
+            parse_ranges("0-10\n5-15", None).unwrap(),
+            vec![r(0.0, 10.0), r(5.0, 15.0)]
+        );
     }
 }

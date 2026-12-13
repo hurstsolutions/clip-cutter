@@ -79,7 +79,10 @@ fn kill_and_wait(child: &mut Child) {
 }
 
 /// Wait for the child, polling every 100 ms. `stop` returns true to kill it.
-fn wait_with(child: &mut Child, mut tick: impl FnMut() -> bool) -> std::io::Result<Option<ExitStatus>> {
+fn wait_with(
+    child: &mut Child,
+    mut tick: impl FnMut() -> bool,
+) -> std::io::Result<Option<ExitStatus>> {
     loop {
         if let Some(st) = child.try_wait()? {
             return Ok(Some(st));
@@ -94,7 +97,14 @@ fn wait_with(child: &mut Child, mut tick: impl FnMut() -> bool) -> std::io::Resu
 pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
     let input = std::path::absolute(input).map_err(|e| CoreError::Probe(e.to_string()))?;
     let mut child = command(ffprobe)
-        .args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format"])
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
         .arg("-i")
         .arg(&input)
         .stdin(Stdio::null())
@@ -119,7 +129,11 @@ pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
     };
     if !status.success() {
         let msg = stderr_message(&err);
-        return Err(CoreError::Probe(if msg.is_empty() { status.to_string() } else { msg }));
+        return Err(CoreError::Probe(if msg.is_empty() {
+            status.to_string()
+        } else {
+            msg
+        }));
     }
     if over {
         return Err(CoreError::Probe("output too large".into()));
@@ -142,23 +156,44 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
     let v: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| CoreError::Probe(format!("bad ffprobe output: {e}")))?;
     let empty = Vec::new();
-    let streams = v.get("streams").and_then(|s| s.as_array()).unwrap_or(&empty);
-    let kind = |s: &serde_json::Value, k: &str| s.get("codec_type").and_then(|t| t.as_str()) == Some(k);
+    let streams = v
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .unwrap_or(&empty);
+    let kind =
+        |s: &serde_json::Value, k: &str| s.get("codec_type").and_then(|t| t.as_str()) == Some(k);
     let is_cover = |s: &serde_json::Value| {
-        s.get("disposition").and_then(|d| d.get("attached_pic")).and_then(|a| a.as_i64()) == Some(1)
+        s.get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(|a| a.as_i64())
+            == Some(1)
     };
     let video = streams
         .iter()
         .find(|s| kind(s, "video") && !is_cover(s))
         .ok_or_else(|| CoreError::Probe("no video stream".into()))?;
     let has_audio = streams.iter().any(|s| kind(s, "audio"));
-    let dim = |k: &str| video.get(k).and_then(|x| x.as_u64()).and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+    let dim = |k: &str| {
+        video
+            .get(k)
+            .and_then(|x| x.as_u64())
+            .and_then(|x| u32::try_from(x).ok())
+            .unwrap_or(0)
+    };
     let rate = |k: &str| video.get(k).and_then(|x| x.as_str()).and_then(parse_rate);
-    let fps = rate("avg_frame_rate").or_else(|| rate("r_frame_rate")).unwrap_or((0, 1));
+    let fps = rate("avg_frame_rate")
+        .or_else(|| rate("r_frame_rate"))
+        .unwrap_or((0, 1));
     let duration = parse_secs(v.get("format").and_then(|f| f.get("duration")))
         .or_else(|| parse_secs(video.get("duration")))
         .ok_or_else(|| CoreError::Probe("unknown duration".into()))?;
-    Ok(MediaInfo { duration, has_audio, width: dim("width"), height: dim("height"), fps })
+    Ok(MediaInfo {
+        duration,
+        has_audio,
+        width: dim("width"),
+        height: dim("height"),
+        fps,
+    })
 }
 
 enum Progress {
@@ -201,7 +236,9 @@ pub fn run_ffmpeg(
             let line = String::from_utf8_lossy(&line);
             let line = line.trim();
             // Both keys carry microseconds (out_time_ms is misnamed in ffmpeg).
-            let val = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="));
+            let val = line
+                .strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="));
             if let Some(us) = val.and_then(|v| v.parse::<u64>().ok()) {
                 if tx.send(Progress::Time(us)).is_err() {
                     break;
@@ -250,14 +287,22 @@ pub fn run_ffmpeg(
         }
         Ok(None) => {
             remove_partial();
-            return Err(if cancelled { CoreError::Cancelled } else { CoreError::Ffmpeg("stopped".into()) });
+            return Err(if cancelled {
+                CoreError::Cancelled
+            } else {
+                CoreError::Ffmpeg("stopped".into())
+            });
         }
         Ok(Some(st)) => st,
     };
     if !status.success() {
         remove_partial();
         let msg = stderr_message(&err);
-        return Err(CoreError::Ffmpeg(if msg.is_empty() { status.to_string() } else { msg }));
+        return Err(CoreError::Ffmpeg(if msg.is_empty() {
+            status.to_string()
+        } else {
+            msg
+        }));
     }
     if cancel.load(Ordering::SeqCst) {
         // Finished at the same moment as the cancel: honour the cancel.
@@ -310,10 +355,18 @@ mod tests {
     #[test]
     fn probe_json_errors() {
         assert!(parse_probe_json(b"not json").is_err());
-        assert!(parse_probe_json(br#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"1"}}"#)
-            .unwrap_err().to_string().contains("no video"));
-        assert!(parse_probe_json(br#"{"streams":[{"codec_type":"video"}],"format":{"duration":"N/A"}}"#)
-            .unwrap_err().to_string().contains("unknown duration"));
+        assert!(parse_probe_json(
+            br#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"1"}}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("no video"));
+        assert!(parse_probe_json(
+            br#"{"streams":[{"codec_type":"video"}],"format":{"duration":"N/A"}}"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unknown duration"));
     }
 
     #[test]
