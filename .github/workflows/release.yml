@@ -1,0 +1,219 @@
+name: Release (test build)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build
+        type: choice
+        options: [all, mac, windows, linux]
+        default: all
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  NODE_VERSION: "22"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      publish: ${{ steps.gate.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select platforms
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          # Universal macOS builds compile both arches, so the per-arch sidecars are needed too.
+          mac='{"id":"macos","os":"macos-latest","target":"universal-apple-darwin","bundles":"dmg",'
+          mac+='"sidecars":"universal-apple-darwin,aarch64-apple-darwin,x86_64-apple-darwin",'
+          mac+='"rust-targets":"aarch64-apple-darwin x86_64-apple-darwin"}'
+          win='{"id":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc","sidecars":"x86_64-pc-windows-msvc","rust-targets":"x86_64-pc-windows-msvc","bundles":"msi,nsis"}'
+          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"appimage,deb"}'
+          case "$PLATFORMS" in
+            all) list="$mac,$win,$linux" ;;
+            mac) list="$mac" ;;
+            windows) list="$win" ;;
+            linux) list="$linux" ;;
+            *) echo "unknown platforms: $PLATFORMS" >&2; exit 1 ;;
+          esac
+          echo "matrix={\"include\":[$list]}" >> "$GITHUB_OUTPUT"
+
+      # Only commits that are on main are published. Other refs still build (artifacts only).
+      - name: Check that the commit is on main
+        id: gate
+        run: |
+          publish=false
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            publish=true
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]] && git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "ref=$GITHUB_REF sha=$GITHUB_SHA publish=$publish"
+
+  build:
+    name: Build ${{ matrix.id }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev build-essential file patchelf libfuse2t64
+
+      - name: Install Rust toolchain
+        env:
+          RUST_TARGETS: ${{ matrix.rust-targets }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          # shellcheck disable=SC2086 # word splitting is intended
+          rustup target add $RUST_TARGETS
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Fetch sidecars (pinned, SHA-256 verified)
+        env:
+          SIDECAR_TARGETS: ${{ matrix.sidecars }}
+        run: node scripts/fetch-sidecars.mjs --target "$SIDECAR_TARGETS" --cache "$RUNNER_TEMP/sidecar-cache" --smoke
+
+      - name: Install UI dependencies
+        working-directory: app
+        run: npm ci --ignore-scripts
+
+      - name: Build bundles
+        working-directory: app
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+          # macOS: ad-hoc signature (no Apple account). Ignored on other platforms.
+          APPLE_SIGNING_IDENTITY: "-"
+        run: npx --no-install tauri build --target "$TARGET" --bundles "$BUNDLES" -- --locked
+
+      - name: Check the sidecars inside the macOS app
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          app="$(find "target/$TARGET/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$app"
+          codesign --verify --deep --verbose=2 "$app"
+          for b in ffmpeg ffprobe yt-dlp deno; do
+            lipo -archs "$app/Contents/MacOS/$b"
+          done
+          "$app/Contents/MacOS/ffmpeg" -hide_banner -version | head -n 1
+          "$app/Contents/MacOS/ffprobe" -hide_banner -version | head -n 1
+          "$app/Contents/MacOS/yt-dlp" --version
+          # deno uses a JIT; this fails if re-signing dropped what V8 needs under the hardened runtime.
+          "$app/Contents/MacOS/deno" eval 'console.log("deno ok", Deno.version.deno)'
+
+      - name: Collect bundles
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist-release
+          find "target/$TARGET/release/bundle" -type f \
+            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
+            -exec cp {} dist-release/ \;
+          ls -la dist-release
+          test -n "$(ls -A dist-release)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.id }}
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish pre-release
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and its tag
+      id-token: write # build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: release
+          merge-multiple: true
+
+      - name: Checksums and notices
+        run: |
+          cp THIRD_PARTY_NOTICES.md release/
+          cd release
+          sha256sum -- * | grep -v ' SHA256SUMS.txt$' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      - name: Create GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          tag="build-$RUN_NUMBER"
+          {
+            echo "Automated test build $RUN_NUMBER from \`$GITHUB_SHA\` ($GITHUB_REF)."
+            echo
+            echo "Unsigned test build: macOS is ad-hoc signed (right-click > Open, or remove the quarantine attribute); Windows SmartScreen will warn."
+            echo
+            echo "Bundled tools:"
+            # shellcheck disable=SC2016 # JavaScript template literal, not shell
+            node -e 'const l = require("./scripts/sidecars.lock.json");
+              for (const [n, t] of Object.entries(l.tools)) console.log(`- ${n} ${t.version} (${t.license})`);'
+            echo
+            echo "Verify downloads with \`SHA256SUMS.txt\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+          } > notes.md
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" release/* --repo "$GITHUB_REPOSITORY" \
+              --prerelease --target "$GITHUB_SHA" --title "Test build $RUN_NUMBER" --notes-file notes.md
+          fi
