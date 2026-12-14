@@ -364,8 +364,8 @@ fn joined_many_ranges_progress_across_passes() {
         .collect();
     let p = plan(&text, OutputMode::Joined, true, true, true, 0.3, &info);
     let jobs = build(&input, &t.0, "many", &p, &info);
-    // 12 clips, 11 dissolves, then the final pass.
-    assert_eq!(jobs[0].prepare.len(), 23);
+    // 12 bodies, 11 tails, 11 heads, 11 dissolves, then the final pass.
+    assert_eq!(jobs[0].prepare.len(), 45);
     let o = &run_all(&jobs)[0];
     // 12 x 2 s - 11 x 0.3 s
     assert_secs(o.duration, 20.7);
@@ -1115,4 +1115,57 @@ fn joined_length_exact_at_25_fps() {
     assert_eq!(frames, 363);
     assert!((vd - 14.52).abs() < 0.021, "{vd}");
     assert!((ad.unwrap() - 14.52).abs() < 0.03, "{ad:?}");
+}
+
+/// QA blocker: on detailed 1080p video a 0.5 s CRF 10 tail is larger than ffmpeg's default
+/// probe size, its frame rate was misread (60 instead of 30 fps), and `xfade` refused to mix
+/// it with a head read correctly. Noise next to plain test pattern gives exactly that pair: a
+/// big tail and a small head, then the reverse (noise only there, to keep the test fast).
+#[test]
+fn dissolves_on_detailed_1080p() {
+    if !tools_available() {
+        return;
+    }
+    let t = TempDir::new("grain");
+    let input = make_raw(
+        &t.0.join("grain.mp4"),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=30:duration=3.3,\
+             noise=alls=40:allf=t+u:enable='between(t,0.6,1.1)+between(t,2.2,2.7)'",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=3.3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ],
+    );
+    let info = probe(ffprobe(), &input).unwrap();
+    let p = plan(
+        "0-1.1\n1.1-2.2\n2.2-3.3",
+        OutputMode::Joined,
+        true,
+        true,
+        true,
+        0.5,
+        &info,
+    );
+    let jobs = build(&input, &t.0, "grain", &p, &info);
+    run_all(&jobs);
+    // 3 x 1.1 s - 2 x 0.5 s.
+    let (vd, frames, ad) = streams(&jobs[0].output);
+    assert_eq!(frames, 69);
+    assert!((vd - 2.3).abs() < 0.021, "{vd}");
+    assert!((ad.unwrap() - 2.3).abs() < 0.03, "{ad:?}");
 }
