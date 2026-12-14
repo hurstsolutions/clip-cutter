@@ -5,6 +5,7 @@ import {
   controlStates,
   fileName,
   formatDuration,
+  knownLength,
   formatProgress,
   parseDissolve,
   rangesSummary,
@@ -88,6 +89,19 @@ describe("parseDissolve", () => {
     for (const s of ["", ".", "0", "5.01", "-1", "1e0", "abc", "Infinity", "0x1"]) {
       expect(parseDissolve(s)).toBeNull();
     }
+  });
+});
+
+describe("knownLength", () => {
+  it("treats 0, negative and non-finite lengths as unknown", () => {
+    expect(knownLength(212)).toBe(212);
+    expect(knownLength(0.5)).toBe(0.5);
+    expect(knownLength(0)).toBeNull();
+    expect(knownLength(-1)).toBeNull();
+    expect(knownLength(NaN)).toBeNull();
+    expect(knownLength(Infinity)).toBeNull();
+    expect(knownLength(null)).toBeNull();
+    expect(knownLength(undefined)).toBeNull();
   });
 });
 

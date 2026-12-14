@@ -641,12 +641,13 @@ pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlErro
 }
 
 /// Longest duration taken from yt-dlp's JSON (about 31 years). Anything
-/// larger, negative or not finite is treated as unknown; this also keeps
+/// larger, zero, negative or not finite is treated as unknown (yt-dlp
+/// reports 0 for some videos whose length it could not read); this also keeps
 /// `Duration::from_secs_f64` from panicking on values such as 1e20.
 const MAX_DURATION_SECS: f64 = 1.0e9;
 
 pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
-    (secs.is_finite() && (0.0..MAX_DURATION_SECS).contains(&secs))
+    (secs.is_finite() && secs > 0.0 && secs < MAX_DURATION_SECS)
         .then(|| Duration::from_secs_f64(secs))
 }
 

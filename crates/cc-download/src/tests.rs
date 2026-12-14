@@ -364,7 +364,11 @@ fn info_duration_is_bounded() {
     assert_eq!(parse("1e308"), None);
     assert_eq!(parse("1e9"), None);
     assert_eq!(parse("-1"), None);
-    assert_eq!(parse("0"), Some(Duration::ZERO));
+    // yt-dlp reports 0 when it does not know the length: unknown, not 0:00.
+    assert_eq!(parse("0"), None);
+    assert_eq!(parse("0.0"), None);
+    assert_eq!(parse("-0.0"), None);
+    assert_eq!(parse("0.5"), Some(Duration::from_millis(500)));
     assert_eq!(parse("86400.5"), Some(Duration::from_secs_f64(86400.5)));
     assert_eq!(duration_from_json(f64::NAN), None);
     assert_eq!(duration_from_json(f64::INFINITY), None);
