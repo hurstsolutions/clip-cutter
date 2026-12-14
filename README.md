@@ -2,7 +2,7 @@
 
 A desktop app for macOS and Windows that downloads a video from a YouTube link, cuts it into the time ranges you type, and saves the clips, with optional cross dissolves.
 
-> **Status:** in development. No release yet.
+> **Status:** in development. Test builds (pre-releases) are on the Releases page; the newest is the one to try.
 
 ## What it does
 
