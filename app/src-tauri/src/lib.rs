@@ -13,7 +13,7 @@ use tauri_plugin_dialog::DialogExt;
 use job::{JobRequest, JobSlot, RangesCheck, VideoInfoDto};
 use paths::OutputRegistry;
 use pipeline::{Sidecars, ToolPipeline};
-use state::{OutputDirs, ToolCache};
+use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
 
 mod state;
 
@@ -30,6 +30,7 @@ struct AppState {
     outputs: Arc<OutputRegistry>,
     output_dirs: OutputDirs,
     tools: ToolCache,
+    exit: ExitControl,
     /// Held while yt-dlp is updated, while the sidecars are located (which can
     /// rewrite the updatable yt-dlp copy) and while start_job reserves the slot.
     updating: Mutex<()>,
@@ -106,7 +107,10 @@ fn start_job(
     request: JobRequest,
 ) -> Result<u64, String> {
     state.output_dirs.check(&request.output_dir)?;
-    let checked = job::check_request(&request)?;
+    let mut checked = job::check_request(&request)?;
+    // check_request trims the folder; use the exact allowlisted path instead,
+    // so a picked folder whose name ends in a space is the one written to.
+    checked.output_dir = PathBuf::from(&request.output_dir);
     // Fail fast on things the user can fix before anything is downloaded.
     cc_download::validate_url(&checked.url).map_err(|e| e.to_string())?;
     // Syntax check only: the real length is not known yet.
@@ -120,6 +124,7 @@ fn start_job(
         .tools
         .get_or_locate(&no_update, || locate_sidecars(&app))?;
     let (id, cancel) = state.slot.try_start()?;
+    state.exit.job_started(id);
     drop(no_update);
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
@@ -251,6 +256,33 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
     .await?
 }
 
+/// A close or quit request: if a job runs, hold it, cancel the job (which kills
+/// ffmpeg/yt-dlp and removes the part files and work folder), wait for that
+/// cleanup (at most [`state::EXIT_WAIT`]) and then quit. Returns whether to hold.
+fn hold_exit_for_job(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
+    match st.exit.request(&st.slot) {
+        ExitDecision::Proceed => false,
+        ExitDecision::Hold => true,
+        ExitDecision::StopJobFirst => {
+            let handle = app.clone();
+            let spawned = std::thread::Builder::new()
+                .name("clipcutter-exit".into())
+                .spawn(move || {
+                    let st = handle.state::<AppState>();
+                    st.exit.stop_and_wait(&st.slot, state::EXIT_WAIT);
+                    handle.exit(0);
+                });
+            if spawned.is_err() {
+                // Cannot wait off the main thread: at least ask the job to stop.
+                st.exit.stop_and_wait(&st.slot, std::time::Duration::ZERO);
+                return false;
+            }
+            true
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -276,8 +308,22 @@ pub fn run() {
             tool_versions,
             update_ytdlp
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ClipCutter");
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if hold_exit_for_job(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building ClipCutter")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if hold_exit_for_job(app) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
