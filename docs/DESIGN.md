@@ -40,8 +40,8 @@ Pipeline for one job:
 
 Input text, one range per line (also accept commas or semicolons between ranges). Blank lines ignored.
 
-- Timecode forms: `SS`, `SS.sss`, `M:SS`, `MM:SS.sss`, `H:MM:SS`, `H:MM:SS.sss`. Seconds and minutes fields after the first must be < 60.
-- A range is `start - end` (separator `-`, `–`, `—` or `to`, spaces optional). `end` may be `end` (meaning media duration).
+- Timecode forms: `S`, `M:S`, `H:M:S`, each with up to 3 decimals (`.5`, `10.` and `0:10.` are accepted). The first field can be any size; later fields are 1–2 digits and below 60 (`1:2:3` = 1:02:03).
+- A range is `start - end` (separators `-`, `–`, `—`, `−` (U+2212), U+2010–2012, U+FE58, U+FE63, U+FF0D or `to`; spaces optional). `end` may be `end` (meaning media duration). An end up to 0.5 s past the real duration is clamped to it (YouTube rounds durations); anything further is an error.
 - Ranges are kept in the order typed (not sorted); overlaps are allowed (they are just separate clips).
 - Precision: milliseconds.
 
@@ -53,7 +53,7 @@ Input text, one range per line (also accept commas or semicolons between ranges)
 - Dissolve duration must be shorter than half of the shortest clip that receives a dissolve or fade on both ends; otherwise `validate_plan` returns an error that names the clip.
 - Encoding: H.264 `libx264 -preset veryfast -crf 18 -pix_fmt yuv420p`, AAC 192 kb/s, `-movflags +faststart`. Cuts are frame-accurate (re-encode). Video without audio: audio filters are skipped.
 - Every clip is padded and then trimmed to its exact length on both streams (cloned last frame / silence), so clips stay in sync when the audio and video tracks of the source end at different times.
-- Joined filter graph (first version; being reworked for memory): for each range i, `[0:v]trim=start=S:end=E,setpts=PTS-STARTPTS,fps=FPS,settb=AVTB[v{i}]` and `[0:a]atrim=...,asetpts=PTS-STARTPTS[a{i}]`; then chain `xfade` with `offset = (running length) - duration`, or `concat` when `between` is off.
+- Joined pipeline (bounded memory, at most two inputs per ffmpeg run): (1) each clip is cut and split into head, body and tail pieces (near-lossless H.264 + PCM in a private temp folder); (2) each dissolve is rendered from tail i and head i+1 (`xfade` + a sample-exact audio crossfade); (3) the concat demuxer (`-safe 1`, generated names only) plays body 1, dissolve 1, body 2, ... and one final encode applies the timeline fades. Cuts are counted in frames and audio samples. Peak memory is about 0.5 GB regardless of the number of ranges; temp disk is roughly proportional to the selected length.
 
 ## Shared types (contract between modules)
 
