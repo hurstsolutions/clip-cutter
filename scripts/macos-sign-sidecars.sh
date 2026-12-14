@@ -48,8 +48,10 @@ codesign --verify --deep --strict --verbose=2 "$app"
 
 # Check what each binary ended up with.
 entitlement_keys() {
-  codesign -d --entitlements - --xml "$1" 2>/dev/null |
-    grep -o '<key>[^<]*</key>' | sed 's/<[^>]*>//g' | sort | tr '\n' ' ' | sed 's/ $//'
+  # `|| true`: a binary with no entitlements makes grep match nothing (exit 1),
+  # which pipefail + set -e would turn into a silent script exit.
+  { codesign -d --entitlements - --xml "$1" 2>/dev/null |
+    grep -o '<key>[^<]*</key>' || true; } | sed 's/<[^>]*>//g' | sort | tr '\n' ' ' | sed 's/ $//'
 }
 expect() {
   local bin="$1" want="$2" got flags
