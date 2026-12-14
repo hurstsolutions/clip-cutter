@@ -51,7 +51,9 @@ enum Event {
 /// Build a `Command` for `program` with the platform flags every child needs.
 pub(crate) fn command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -76,7 +78,9 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(unix)]
     for _ in 0..10 {
         match cmd.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => thread::sleep(Duration::from_millis(50)),
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                thread::sleep(Duration::from_millis(50))
+            }
             other => return other,
         }
     }
@@ -181,11 +185,18 @@ pub(crate) fn run(
     if cancel.load(Ordering::SeqCst) {
         return Err(DlError::Cancelled);
     }
-    let mut child = spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start yt-dlp: {e}")))?;
+    let mut child =
+        spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start yt-dlp: {e}")))?;
     let (tx, rx) = mpsc::channel();
     let out = child.stdout.take().expect("stdout piped");
     let err = child.stderr.take().expect("stderr piped");
-    let h_out = reader(out, Stream::Stdout, Some(limits.max_stdout), limits.max_stdout.max(MAX_LINE), tx.clone());
+    let h_out = reader(
+        out,
+        Stream::Stdout,
+        Some(limits.max_stdout),
+        limits.max_stdout.max(MAX_LINE),
+        tx.clone(),
+    );
     let h_err = reader(err, Stream::Stderr, None, MAX_LINE, tx);
 
     let start = Instant::now();
@@ -204,7 +215,10 @@ pub(crate) fn run(
         }
         if let Some(t) = limits.timeout {
             if start.elapsed() > t {
-                return fail(&mut child, DlError::Ytdlp(format!("timed out after {} s", t.as_secs())));
+                return fail(
+                    &mut child,
+                    DlError::Ytdlp(format!("timed out after {} s", t.as_secs())),
+                );
             }
         }
         if let Some(t) = limits.idle_timeout {
@@ -224,7 +238,10 @@ pub(crate) fn run(
                 on_line(which, &line);
             }
             Ok(Event::Overflow) => {
-                return fail(&mut child, DlError::Ytdlp("yt-dlp printed too much output".into()));
+                return fail(
+                    &mut child,
+                    DlError::Ytdlp("yt-dlp printed too much output".into()),
+                );
             }
             Ok(Event::Closed) => open -= 1,
             Err(RecvTimeoutError::Timeout) => {}
@@ -245,14 +262,20 @@ pub(crate) fn run(
         }
         if let Some(t) = limits.timeout {
             if start.elapsed() > t {
-                return fail(&mut child, DlError::Ytdlp(format!("timed out after {} s", t.as_secs())));
+                return fail(
+                    &mut child,
+                    DlError::Ytdlp(format!("timed out after {} s", t.as_secs())),
+                );
             }
         }
         thread::sleep(POLL);
     };
     let _ = h_out.join();
     let _ = h_err.join();
-    Ok(Finished { status, stderr_tail })
+    Ok(Finished {
+        status,
+        stderr_tail,
+    })
 }
 
 fn push_tail(tail: &mut String, line: &str) {

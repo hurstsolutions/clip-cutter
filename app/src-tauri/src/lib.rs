@@ -41,7 +41,9 @@ fn sidecars(app: &AppHandle) -> Result<Sidecars, String> {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -50,8 +52,7 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
     let tools = sidecars(&app)?;
     blocking(move || {
         let never = Arc::new(AtomicBool::new(false));
-        // DENO: pass `tools.deno` here once cc-download takes it (see `pipeline::Sidecars::deno`).
-        cc_download::fetch_info(&tools.ytdlp, &url, &never)
+        cc_download::fetch_info(&tools.ytdlp, tools.deno.as_deref(), &url, &never)
             .map(|v| job::video_info_dto(&v))
             .map_err(|e| e.to_string())
     })
@@ -61,17 +62,34 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
 #[tauri::command]
 fn check_ranges(text: String, duration_secs: f64) -> RangesCheck {
     if text.len() > job::MAX_RANGES_TEXT_LEN {
-        return RangesCheck { ok: false, ranges: vec![], error: Some("The ranges text is too long.".into()) };
+        return RangesCheck {
+            ok: false,
+            ranges: vec![],
+            error: Some("The ranges text is too long.".into()),
+        };
     }
-    job::ranges_check(cc_core::parse_ranges(&text, job::duration_from_secs(duration_secs)))
+    job::ranges_check(cc_core::parse_ranges(
+        &text,
+        job::duration_from_secs(duration_secs),
+    ))
 }
 
 #[tauri::command]
-fn start_job(app: AppHandle, state: State<'_, AppState>, request: JobRequest) -> Result<u64, String> {
+fn start_job(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: JobRequest,
+) -> Result<u64, String> {
     let checked = job::check_request(&request)?;
     // Fail fast on things the user can fix before anything is downloaded.
     cc_download::validate_url(&checked.url).map_err(|e| e.to_string())?;
-    cc_core::parse_ranges(&checked.ranges_text, None).map_err(|e| e.to_string())?;
+    // Syntax check only: the real length is not known yet, so `end` resolves against a
+    // placeholder; the job checks the ranges again against the downloaded video.
+    cc_core::parse_ranges(
+        &checked.ranges_text,
+        Some(std::time::Duration::from_secs(100 * 3600)),
+    )
+    .map_err(|e| e.to_string())?;
     let tools = sidecars(&app)?;
 
     let _no_update = state
@@ -81,25 +99,27 @@ fn start_job(app: AppHandle, state: State<'_, AppState>, request: JobRequest) ->
     let (id, cancel) = state.slot.try_start()?;
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
-    let spawned = std::thread::Builder::new().name(format!("clipcutter-job-{id}")).spawn(move || {
-        let pipeline = ToolPipeline { tools };
-        let emitter = app.clone();
-        let mut emit = |e: job::ProgressEvent| {
-            let _ = emitter.emit(PROGRESS_EVENT, e);
-        };
-        let mut on_output = |p: &std::path::Path| outputs.add(p);
-        let mut env = job::JobEnv {
-            id,
-            cancel,
-            temp_parent: std::env::temp_dir(),
-            emit: &mut emit,
-            on_output: &mut on_output,
-        };
-        let last = job::run_job(&pipeline, &checked, &mut env);
-        // Free the slot first so the UI can start the next job as soon as it sees this event.
-        slot.finish(id);
-        let _ = app.emit(PROGRESS_EVENT, last);
-    });
+    let spawned = std::thread::Builder::new()
+        .name(format!("clipcutter-job-{id}"))
+        .spawn(move || {
+            let pipeline = ToolPipeline { tools };
+            let emitter = app.clone();
+            let mut emit = |e: job::ProgressEvent| {
+                let _ = emitter.emit(PROGRESS_EVENT, e);
+            };
+            let mut on_output = |p: &std::path::Path| outputs.add(p);
+            let mut env = job::JobEnv {
+                id,
+                cancel,
+                temp_parent: std::env::temp_dir(),
+                emit: &mut emit,
+                on_output: &mut on_output,
+            };
+            let last = job::run_job(&pipeline, &checked, &mut env);
+            // Free the slot first so the UI can start the next job as soon as it sees this event.
+            slot.finish(id);
+            let _ = app.emit(PROGRESS_EVENT, last);
+        });
     if let Err(e) = spawned {
         state.slot.finish(id);
         return Err(format!("Could not start the job: {e}"));
@@ -123,7 +143,11 @@ fn default_output_dir(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 async fn pick_output_dir(app: AppHandle) -> Result<Option<String>, String> {
     // Async commands run off the main thread, where a blocking dialog is allowed.
-    let picked = app.dialog().file().set_title("Choose output folder").blocking_pick_folder();
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Choose output folder")
+        .blocking_pick_folder();
     match picked {
         None => Ok(None),
         Some(fp) => fp
@@ -162,7 +186,10 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
     blocking(move || {
         let st = app2.state::<AppState>();
         // start_job holds this lock while it reserves the job slot, so the two cannot race.
-        let _guard = st.updating.try_lock().map_err(|_| "An update is already running.".to_string())?;
+        let _guard = st
+            .updating
+            .try_lock()
+            .map_err(|_| "An update is already running.".to_string())?;
         if st.slot.is_busy() {
             return Err("Wait for the current job to finish before updating yt-dlp.".to_string());
         }

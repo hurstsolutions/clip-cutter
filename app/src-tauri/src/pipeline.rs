@@ -19,7 +19,6 @@ pub struct Sidecars {
     pub ffprobe: PathBuf,
     /// JavaScript runtime yt-dlp needs for YouTube. Optional: if it is missing,
     /// yt-dlp is run without it.
-    #[allow(dead_code)] // DENO: read once cc-download takes the deno path.
     pub deno: Option<PathBuf>,
 }
 
@@ -37,11 +36,18 @@ impl Sidecars {
                 ));
             }
         }
-        let (ytdlp, ytdlp_updatable) = match cc_download::ensure_updatable_copy(&bundled, data_dir) {
+        let (ytdlp, ytdlp_updatable) = match cc_download::ensure_updatable_copy(&bundled, data_dir)
+        {
             Ok(p) => (p, true),
             Err(_) => (bundled, false),
         };
-        Ok(Self { ytdlp, ytdlp_updatable, ffmpeg, ffprobe, deno })
+        Ok(Self {
+            ytdlp,
+            ytdlp_updatable,
+            ffmpeg,
+            ffprobe,
+            deno,
+        })
     }
 }
 
@@ -69,8 +75,12 @@ impl Pipeline for ToolPipeline {
     }
 
     fn fetch_info(&self, url: &VideoUrl, cancel: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
-        // DENO: pass `self.tools.deno` here once cc-download takes it (see `Sidecars::deno`).
-        Ok(cc_download::fetch_info(&self.tools.ytdlp, url, cancel)?)
+        Ok(cc_download::fetch_info(
+            &self.tools.ytdlp,
+            self.tools.deno.as_deref(),
+            url,
+            cancel,
+        )?)
     }
 
     fn download(
@@ -81,8 +91,15 @@ impl Pipeline for ToolPipeline {
         on_progress: &mut dyn FnMut(f32),
     ) -> Result<PathBuf, JobError> {
         let mut on = |p: cc_download::DlProgress| on_progress(p.fraction);
-        // DENO: pass `self.tools.deno` here once cc-download takes it (see `Sidecars::deno`).
-        Ok(cc_download::download(&self.tools.ytdlp, &self.tools.ffmpeg, url, work_dir, cancel, &mut on)?)
+        Ok(cc_download::download(
+            &self.tools.ytdlp,
+            &self.tools.ffmpeg,
+            self.tools.deno.as_deref(),
+            url,
+            work_dir,
+            cancel,
+            &mut on,
+        )?)
     }
 
     fn probe(&self, input: &Path) -> Result<MediaInfo, JobError> {
@@ -112,7 +129,17 @@ impl Pipeline for ToolPipeline {
         Ok(cc_core::build_jobs(input, out_dir, stem, plan, info)?)
     }
 
-    fn run(&self, job: &FfmpegJob, cancel: &Arc<AtomicBool>, on_progress: &mut dyn FnMut(f32)) -> Result<(), JobError> {
-        Ok(cc_core::run_ffmpeg(&self.tools.ffmpeg, job, cancel, on_progress)?)
+    fn run(
+        &self,
+        job: &FfmpegJob,
+        cancel: &Arc<AtomicBool>,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<(), JobError> {
+        Ok(cc_core::run_ffmpeg(
+            &self.tools.ffmpeg,
+            job,
+            cancel,
+            on_progress,
+        )?)
     }
 }

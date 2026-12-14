@@ -14,7 +14,8 @@ fn main() {
     // Declaring the app's commands makes each one need an explicit permission
     // in capabilities/, instead of being callable from any webview by default.
     tauri_build::try_build(
-        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
     )
     .expect("failed to run tauri-build");
 }

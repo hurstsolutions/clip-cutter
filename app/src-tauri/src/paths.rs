@@ -13,14 +13,18 @@ pub fn sidecar_path(exe_dir: &Path, name: &str) -> PathBuf {
 
 /// Directory of the running executable.
 pub fn exe_dir() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the app executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot find the app executable: {e}"))?;
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "cannot find the app folder".to_string())
 }
 
 /// `<Movies or Videos>/ClipCutter`, falling back to `<home>/ClipCutter`.
-pub fn default_output_dir(video_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> Option<PathBuf> {
+pub fn default_output_dir(
+    video_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
     video_dir.or(home_dir).map(|d| d.join("ClipCutter"))
 }
 
@@ -45,7 +49,10 @@ pub struct OutputRegistry {
 
 impl OutputRegistry {
     pub fn add(&self, p: &Path) {
-        self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(p.to_path_buf());
+        self.paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p.to_path_buf());
     }
 
     /// Returns the registered path if `p` is exactly one of the outputs.
@@ -72,7 +79,11 @@ mod tests {
     fn sidecar_is_next_to_exe() {
         let p = sidecar_path(Path::new("/opt/app"), "ffmpeg");
         assert_eq!(p.parent().unwrap(), Path::new("/opt/app"));
-        assert!(p.file_name().unwrap().to_string_lossy().starts_with("ffmpeg"));
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ffmpeg"));
         if cfg!(windows) {
             assert!(p.to_string_lossy().ends_with(".exe"));
         } else {
@@ -86,7 +97,10 @@ mod tests {
             default_output_dir(Some("/u/Movies".into()), Some("/u".into())),
             Some(PathBuf::from("/u/Movies/ClipCutter"))
         );
-        assert_eq!(default_output_dir(None, Some("/u".into())), Some(PathBuf::from("/u/ClipCutter")));
+        assert_eq!(
+            default_output_dir(None, Some("/u".into())),
+            Some(PathBuf::from("/u/ClipCutter"))
+        );
         assert_eq!(default_output_dir(None, None), None);
     }
 

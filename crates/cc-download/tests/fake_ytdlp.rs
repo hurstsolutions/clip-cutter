@@ -39,11 +39,19 @@ impl Fake {
     }
 
     fn argv(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.path().join("argv.txt")).unwrap().lines().map(String::from).collect()
+        std::fs::read_to_string(self.dir.path().join("argv.txt"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
     }
 
     fn grandchild_pid(&self) -> Option<i32> {
-        std::fs::read_to_string(self.dir.path().join("pid")).ok()?.trim().parse().ok()
+        std::fs::read_to_string(self.dir.path().join("pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 }
 
@@ -58,7 +66,10 @@ fn never() -> Arc<AtomicBool> {
 /// Running (not a zombie) according to /proc; on systems without /proc, `kill -0`.
 fn alive(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => s.rsplit_once(')').map(|(_, r)| r.trim_start()).is_some_and(|r| !r.starts_with('Z')),
+        Ok(s) => s
+            .rsplit_once(')')
+            .map(|(_, r)| r.trim_start())
+            .is_some_and(|r| !r.starts_with('Z')),
         Err(_) if Path::new("/proc/self").exists() => false,
         Err(_) => unsafe { libc_kill0(pid) },
     }
@@ -73,10 +84,15 @@ unsafe fn libc_kill0(pid: i32) -> bool {
 
 fn assert_common(args: &[String]) {
     assert!(!args.iter().any(|a| a == "--exec"), "{args:?}");
-    assert!(args.iter().any(|a| a == "--ignore-config" || a == "--no-config"));
+    assert!(args
+        .iter()
+        .any(|a| a == "--ignore-config" || a == "--no-config"));
     assert!(args.iter().any(|a| a == "--no-playlist"));
     let dd = args.iter().position(|a| a == "--").expect("--");
-    assert_eq!(args[dd + 1..], [format!("https://www.youtube.com/watch?v={ID}")]);
+    assert_eq!(
+        args[dd + 1..],
+        [format!("https://www.youtube.com/watch?v={ID}")]
+    );
 }
 
 #[test]
@@ -101,7 +117,10 @@ fn fetch_info_errors_are_mapped() {
         other => panic!("{other:?}"),
     }
     let f = Fake::new("info_age");
-    assert!(matches!(fetch_info(&f.exe, None, &url(), &never()), Err(DlError::Unavailable(_))));
+    assert!(matches!(
+        fetch_info(&f.exe, None, &url(), &never()),
+        Err(DlError::Unavailable(_))
+    ));
 }
 
 #[test]
@@ -127,7 +146,10 @@ fn fetch_info_cancel_kills_tree() {
         c.store(true, Ordering::SeqCst);
     });
     let start = Instant::now();
-    assert_eq!(fetch_info(&f.exe, None, &url(), &cancel), Err(DlError::Cancelled));
+    assert_eq!(
+        fetch_info(&f.exe, None, &url(), &cancel),
+        Err(DlError::Cancelled)
+    );
     assert!(start.elapsed() < Duration::from_secs(15));
     let pid = f.grandchild_pid().expect("grandchild pid");
     let t = Instant::now();
@@ -141,7 +163,10 @@ fn fetch_info_cancel_kills_tree() {
 fn already_cancelled_does_not_start() {
     let f = Fake::new("info_ok");
     let cancel = Arc::new(AtomicBool::new(true));
-    assert_eq!(fetch_info(&f.exe, None, &url(), &cancel), Err(DlError::Cancelled));
+    assert_eq!(
+        fetch_info(&f.exe, None, &url(), &cancel),
+        Err(DlError::Cancelled)
+    );
     assert!(!f.dir.path().join("argv.txt").exists());
 }
 
@@ -158,8 +183,23 @@ fn download_ok_with_progress() {
     let ffmpeg = f.dir.path().join("ffmpeg");
     let deno = f.dir.path().join("deno");
     let mut seen = Vec::new();
-    let out = download(&f.exe, &ffmpeg, Some(&deno), &url(), work.path(), &never(), &mut |p| seen.push(p.fraction)).unwrap();
-    assert_eq!(out, work.path().canonicalize().unwrap().join(format!("{ID}.mp4")));
+    let out = download(
+        &f.exe,
+        &ffmpeg,
+        Some(&deno),
+        &url(),
+        work.path(),
+        &never(),
+        &mut |p| seen.push(p.fraction),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        work.path()
+            .canonicalize()
+            .unwrap()
+            .join(format!("{ID}.mp4"))
+    );
     assert!(out.is_file());
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "monotonic: {seen:?}");
     assert_eq!(seen.last(), Some(&1.0));
@@ -173,14 +213,26 @@ fn download_ok_with_progress() {
     assert_eq!(after("--merge-output-format"), "mp4");
     assert_eq!(after("--js-runtimes"), format!("deno:{}", deno.display()));
     assert_eq!(after("--output"), "%(id)s.%(ext)s");
-    assert_eq!(Path::new(&after("--paths")), work.path().canonicalize().unwrap());
+    assert_eq!(
+        Path::new(&after("--paths")),
+        work.path().canonicalize().unwrap()
+    );
 }
 
 #[test]
 fn download_finds_file_without_print() {
     let f = Fake::new("dl_noprint");
     let work = tempfile::tempdir().unwrap();
-    let out = download(&f.exe, Path::new("ffmpeg"), None, &url(), work.path(), &never(), &mut |_| {}).unwrap();
+    let out = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        work.path(),
+        &never(),
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(out.ends_with(format!("{ID}.mp4")));
 }
 
@@ -189,7 +241,15 @@ fn download_rejects_file_outside_work_dir() {
     for mode in ["dl_outside", "dl_symlink"] {
         let f = Fake::new(mode);
         let work = tempfile::tempdir().unwrap();
-        let r = download(&f.exe, Path::new("ffmpeg"), None, &url(), work.path(), &never(), &mut |_| {});
+        let r = download(
+            &f.exe,
+            Path::new("ffmpeg"),
+            None,
+            &url(),
+            work.path(),
+            &never(),
+            &mut |_| {},
+        );
         assert!(matches!(r, Err(DlError::Ytdlp(_))), "{mode}: {r:?}");
     }
 }
@@ -199,9 +259,20 @@ fn download_error_cleans_partials() {
     let f = Fake::new("dl_fail");
     let work = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("keep.txt"), "x").unwrap();
-    let r = download(&f.exe, Path::new("ffmpeg"), None, &url(), work.path(), &never(), &mut |_| {});
+    let r = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        work.path(),
+        &never(),
+        &mut |_| {},
+    );
     assert!(matches!(r, Err(DlError::Unavailable(_))), "{r:?}");
-    let left: Vec<_> = std::fs::read_dir(work.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = std::fs::read_dir(work.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(left, ["keep.txt"]);
 }
 
@@ -212,14 +283,26 @@ fn download_cancel_kills_and_cleans() {
     let cancel = never();
     let mut progressed = false;
     let c = cancel.clone();
-    let r = download(&f.exe, Path::new("ffmpeg"), None, &url(), work.path(), &cancel, &mut |p| {
-        progressed = true;
-        assert!(p.fraction > 0.0 && p.fraction < 0.1);
-        c.store(true, Ordering::SeqCst);
-    });
+    let r = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        work.path(),
+        &cancel,
+        &mut |p| {
+            progressed = true;
+            assert!(p.fraction > 0.0 && p.fraction < 0.1);
+            c.store(true, Ordering::SeqCst);
+        },
+    );
     assert_eq!(r, Err(DlError::Cancelled));
     assert!(progressed);
-    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0, "partials removed");
+    assert_eq!(
+        std::fs::read_dir(work.path()).unwrap().count(),
+        0,
+        "partials removed"
+    );
     if let Some(pid) = f.grandchild_pid() {
         let t = Instant::now();
         while alive(pid) && t.elapsed() < Duration::from_secs(5) {
@@ -232,7 +315,15 @@ fn download_cancel_kills_and_cleans() {
 #[test]
 fn download_needs_existing_work_dir() {
     let f = Fake::new("dl_ok");
-    let r = download(&f.exe, Path::new("ffmpeg"), None, &url(), Path::new("/nonexistent/work"), &never(), &mut |_| {});
+    let r = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        Path::new("/nonexistent/work"),
+        &never(),
+        &mut |_| {},
+    );
     assert!(matches!(r, Err(DlError::Io(_))));
 }
 
@@ -265,7 +356,10 @@ fn updatable_copy_lifecycle() {
 
     // Updated copy is newer than bundled: kept.
     assert_eq!(update_ytdlp(&copy).unwrap(), "2026.12.12");
-    assert_eq!(ensure_updatable_copy(&bundled.exe, data.path()).unwrap(), copy);
+    assert_eq!(
+        ensure_updatable_copy(&bundled.exe, data.path()).unwrap(),
+        copy
+    );
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12");
 
     // Newer app bundle than the copy: re-copied.

@@ -56,7 +56,9 @@ pub fn check_request(req: &JobRequest) -> Result<CheckedRequest, String> {
     let between = req.between && req.mode == OutputMode::Joined;
     let uses_duration = req.fade_in || req.fade_out || between;
     let secs = if uses_duration {
-        if !req.dissolve_secs.is_finite() || !(MIN_DISSOLVE..=MAX_DISSOLVE).contains(&req.dissolve_secs) {
+        if !req.dissolve_secs.is_finite()
+            || !(MIN_DISSOLVE..=MAX_DISSOLVE).contains(&req.dissolve_secs)
+        {
             return Err(format!(
                 "Dissolve length must be between {MIN_DISSOLVE} and {MAX_DISSOLVE} seconds."
             ));
@@ -88,7 +90,11 @@ pub fn check_request(req: &JobRequest) -> Result<CheckedRequest, String> {
 }
 
 pub fn make_plan(req: &CheckedRequest, ranges: Vec<TimeRange>) -> EditPlan {
-    EditPlan { ranges, mode: req.mode, transitions: req.transitions }
+    EditPlan {
+        ranges,
+        mode: req.mode,
+        transitions: req.transitions,
+    }
 }
 
 // ---------- check_ranges result ----------
@@ -112,11 +118,18 @@ pub fn ranges_check(result: Result<Vec<TimeRange>, CoreError>) -> RangesCheck {
             ok: true,
             ranges: r
                 .iter()
-                .map(|t| RangeSecs { start: t.start.as_secs_f64(), end: t.end.as_secs_f64() })
+                .map(|t| RangeSecs {
+                    start: t.start.as_secs_f64(),
+                    end: t.end.as_secs_f64(),
+                })
                 .collect(),
             error: None,
         },
-        Err(e) => RangesCheck { ok: false, ranges: vec![], error: Some(e.to_string()) },
+        Err(e) => RangesCheck {
+            ok: false,
+            ranges: vec![],
+            error: Some(e.to_string()),
+        },
     }
 }
 
@@ -140,7 +153,11 @@ pub struct VideoInfoDto {
 pub fn safe_thumbnail(url: Option<&str>) -> Option<String> {
     let u = url?;
     let rest = u.strip_prefix("https://i.ytimg.com/")?;
-    if u.len() > 1024 || rest.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\') {
+    if u.len() > 1024
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
+    {
         return None;
     }
     Some(u.to_string())
@@ -151,13 +168,17 @@ pub fn video_info_dto(v: &VideoInfo) -> VideoInfoDto {
         id: v.id.clone(),
         title: v.title.clone(),
         duration_secs: v.duration.map(|d| d.as_secs_f64()),
-        thumbnail: safe_thumbnail(v.thumbnail.as_deref())
-            .or_else(|| is_video_id(&v.id).then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id))),
+        thumbnail: safe_thumbnail(v.thumbnail.as_deref()).or_else(|| {
+            is_video_id(&v.id).then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id))
+        }),
     }
 }
 
 fn is_video_id(id: &str) -> bool {
-    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 // ---------- progress events ----------
@@ -261,7 +282,10 @@ impl JobSlot {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
-        *a = Some(Active { id, cancel: cancel.clone() });
+        *a = Some(Active {
+            id,
+            cancel: cancel.clone(),
+        });
         Ok((id, cancel))
     }
 
@@ -286,7 +310,10 @@ impl JobSlot {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 }
 
@@ -339,7 +366,12 @@ pub trait Pipeline {
         plan: &EditPlan,
         info: &MediaInfo,
     ) -> Result<Vec<FfmpegJob>, JobError>;
-    fn run(&self, job: &FfmpegJob, cancel: &Arc<AtomicBool>, on_progress: &mut dyn FnMut(f32)) -> Result<(), JobError>;
+    fn run(
+        &self,
+        job: &FfmpegJob,
+        cancel: &Arc<AtomicBool>,
+        on_progress: &mut dyn FnMut(f32),
+    ) -> Result<(), JobError>;
 }
 
 /// Where a job runs and reports.
@@ -385,11 +417,18 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
         let path = w.path().to_path_buf();
         w.close().or_else(|_| std::fs::remove_dir_all(&path))
     });
-    let outs: Vec<String> = outputs.iter().map(|o| o.to_string_lossy().into_owned()).collect();
+    let outs: Vec<String> = outputs
+        .iter()
+        .map(|o| o.to_string_lossy().into_owned())
+        .collect();
     let mut last = match res {
         Ok(()) => {
             let n = outs.len();
-            let msg = if n == 1 { "Done: 1 file saved.".to_string() } else { format!("Done: {n} files saved.") };
+            let msg = if n == 1 {
+                "Done: 1 file saved.".to_string()
+            } else {
+                format!("Done: {n} files saved.")
+            };
             ev(id, Stage::Done, 100.0, msg)
         }
         Err(JobError::Cancelled) => ev(id, Stage::Cancelled, 0.0, "Cancelled."),
@@ -397,7 +436,8 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
     };
     if let Some(Err(e)) = cleanup {
         if last.stage == Stage::Done {
-            last.message.push_str(&format!(" (Could not remove the temporary folder: {e})"));
+            last.message
+                .push_str(&format!(" (Could not remove the temporary folder: {e})"));
         }
     }
     last.outputs = outs;
@@ -437,7 +477,15 @@ fn run_steps(
         let emit = &mut *env.emit;
         let mut on = |f: f32| {
             let pct = download_percent(f);
-            send(ev(id, Stage::Download, pct, format!("Downloading… {:.0}%", pct * 2.0)), emit);
+            send(
+                ev(
+                    id,
+                    Stage::Download,
+                    pct,
+                    format!("Downloading… {:.0}%", pct * 2.0),
+                ),
+                emit,
+            );
         };
         p.download(&url, &work_path, &cancel, &mut on)?
     };
@@ -457,8 +505,16 @@ fn run_steps(
         check_cancel(&cancel)?;
         let clip = Some(i as u32 + 1);
         let count = Some(n as u32);
-        let label = if n == 1 { "Processing…".to_string() } else { format!("Processing clip {} of {n}…", i + 1) };
-        let mk = |pct: f64| ProgressEvent { clip, clip_count: count, ..ev(id, Stage::Process, pct, label.clone()) };
+        let label = if n == 1 {
+            "Processing…".to_string()
+        } else {
+            format!("Processing clip {} of {n}…", i + 1)
+        };
+        let mk = |pct: f64| ProgressEvent {
+            clip,
+            clip_count: count,
+            ..ev(id, Stage::Process, pct, label.clone())
+        };
         send(mk(process_percent(i, n, 0.0)), env.emit);
         {
             let emit = &mut *env.emit;
@@ -485,7 +541,11 @@ mod tests {
             fade_out: false,
             between: true,
             dissolve_secs: 0.5,
-            output_dir: if cfg!(windows) { "C:\\out".into() } else { "/out".into() },
+            output_dir: if cfg!(windows) {
+                "C:\\out".into()
+            } else {
+                "/out".into()
+            },
         }
     }
 
@@ -508,7 +568,10 @@ mod tests {
         let mut r = req();
         r.mode = OutputMode::Separate;
         let c = check_request(&r).unwrap();
-        assert!(!c.transitions.between, "between never applies to separate clips");
+        assert!(
+            !c.transitions.between,
+            "between never applies to separate clips"
+        );
     }
 
     #[test]
@@ -544,7 +607,10 @@ mod tests {
 
     #[test]
     fn ranges_check_shapes() {
-        let ok = ranges_check(Ok(vec![TimeRange { start: Duration::from_millis(1500), end: Duration::from_secs(3) }]));
+        let ok = ranges_check(Ok(vec![TimeRange {
+            start: Duration::from_millis(1500),
+            end: Duration::from_secs(3),
+        }]));
         assert_eq!(
             serde_json::to_value(&ok).unwrap(),
             serde_json::json!({"ok": true, "ranges": [{"start": 1.5, "end": 3.0}], "error": null})
@@ -569,9 +635,18 @@ mod tests {
             safe_thumbnail(Some("https://i.ytimg.com/vi/abc/maxresdefault.jpg")).as_deref(),
             Some("https://i.ytimg.com/vi/abc/maxresdefault.jpg")
         );
-        assert_eq!(safe_thumbnail(Some("http://i.ytimg.com/vi/abc/a.jpg")), None);
-        assert_eq!(safe_thumbnail(Some("https://i.ytimg.com.evil.com/a.jpg")), None);
-        assert_eq!(safe_thumbnail(Some("https://evil.com/https://i.ytimg.com/")), None);
+        assert_eq!(
+            safe_thumbnail(Some("http://i.ytimg.com/vi/abc/a.jpg")),
+            None
+        );
+        assert_eq!(
+            safe_thumbnail(Some("https://i.ytimg.com.evil.com/a.jpg")),
+            None
+        );
+        assert_eq!(
+            safe_thumbnail(Some("https://evil.com/https://i.ytimg.com/")),
+            None
+        );
         assert_eq!(safe_thumbnail(Some("https://i.ytimg.com/a b.jpg")), None);
         assert_eq!(safe_thumbnail(None), None);
     }
@@ -585,12 +660,19 @@ mod tests {
             thumbnail: Some("https://evil.example/x.jpg".into()),
         };
         let d = video_info_dto(&v);
-        assert_eq!(d.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+        assert_eq!(
+            d.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
         assert_eq!(d.duration_secs, Some(212.0));
         assert_eq!(d.title, "<b>t</b>");
         let json = serde_json::to_value(&d).unwrap();
         assert!(json.get("durationSecs").is_some());
-        let v2 = VideoInfo { id: "../x".into(), thumbnail: None, ..v };
+        let v2 = VideoInfo {
+            id: "../x".into(),
+            thumbnail: None,
+            ..v
+        };
         assert_eq!(video_info_dto(&v2).thumbnail, None);
     }
 
@@ -659,7 +741,10 @@ mod tests {
         assert!(!s.is_busy());
         let (b, cb) = s.try_start().unwrap();
         assert!(b > a);
-        assert!(!cb.load(Ordering::SeqCst), "new job gets a fresh cancel flag");
+        assert!(
+            !cb.load(Ordering::SeqCst),
+            "new job gets a fresh cancel flag"
+        );
     }
 
     // ---- runner with a fake pipeline ----
@@ -691,11 +776,18 @@ mod tests {
         fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError> {
             self.step("url", &Arc::new(AtomicBool::new(false)))?;
             assert!(url.contains("youtu"));
-            Ok(VideoUrl { id: "dQw4w9WgXcQ".into() })
+            Ok(VideoUrl {
+                id: "dQw4w9WgXcQ".into(),
+            })
         }
         fn fetch_info(&self, url: &VideoUrl, c: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
             self.step("info", c)?;
-            Ok(VideoInfo { id: url.id.clone(), title: "Title".into(), duration: None, thumbnail: None })
+            Ok(VideoInfo {
+                id: url.id.clone(),
+                title: "Title".into(),
+                duration: None,
+                thumbnail: None,
+            })
         }
         fn download(
             &self,
@@ -717,13 +809,22 @@ mod tests {
         fn probe(&self, input: &Path) -> Result<MediaInfo, JobError> {
             assert!(input.exists());
             self.step("probe", &Arc::new(AtomicBool::new(false)))?;
-            Ok(MediaInfo { duration: Duration::from_secs(60), has_audio: true, width: 640, height: 360, fps: (30, 1) })
+            Ok(MediaInfo {
+                duration: Duration::from_secs(60),
+                has_audio: true,
+                width: 640,
+                height: 360,
+                fps: (30, 1),
+            })
         }
         fn parse_ranges(&self, text: &str, d: Duration) -> Result<Vec<TimeRange>, JobError> {
             self.step("ranges", &Arc::new(AtomicBool::new(false)))?;
             assert_eq!(text, "0:10 - 0:20");
             assert_eq!(d, Duration::from_secs(60));
-            Ok(vec![TimeRange { start: Duration::from_secs(10), end: Duration::from_secs(20) }])
+            Ok(vec![TimeRange {
+                start: Duration::from_secs(10),
+                end: Duration::from_secs(20),
+            }])
         }
         fn validate_plan(&self, plan: &EditPlan, _: &MediaInfo) -> Result<(), JobError> {
             *self.plan.borrow_mut() = Some(plan.clone());
@@ -749,7 +850,12 @@ mod tests {
                 })
                 .collect())
         }
-        fn run(&self, job: &FfmpegJob, c: &Arc<AtomicBool>, on: &mut dyn FnMut(f32)) -> Result<(), JobError> {
+        fn run(
+            &self,
+            job: &FfmpegJob,
+            c: &Arc<AtomicBool>,
+            on: &mut dyn FnMut(f32),
+        ) -> Result<(), JobError> {
             on(0.5);
             on(1.0);
             if job.output.to_string_lossy().contains("clip 02") {
@@ -784,7 +890,12 @@ mod tests {
             on_output: &mut on_output,
         };
         let last = run_job(&*fake, &checked, &mut env);
-        Outcome { events, last, registered, temp_parent }
+        Outcome {
+            events,
+            last,
+            registered,
+            temp_parent,
+        }
     }
 
     fn only_out_dir_left(o: &Outcome) -> bool {
@@ -797,14 +908,20 @@ mod tests {
 
     #[test]
     fn runner_success_events_and_cleanup() {
-        let mut f = Fake { clips: 3, ..Default::default() };
+        let mut f = Fake {
+            clips: 3,
+            ..Default::default()
+        };
         let o = run_fake(&mut f);
         assert_eq!(o.last.stage, Stage::Done, "{:?}", o.last);
         assert_eq!(o.last.percent, 100.0);
         assert_eq!(o.last.outputs.len(), 3);
         assert_eq!(o.registered.len(), 3);
         assert!(o.last.message.contains("3 files"));
-        assert!(o.events.iter().all(|e| e.job_id == 3 && !e.stage.is_final()));
+        assert!(o
+            .events
+            .iter()
+            .all(|e| e.job_id == 3 && !e.stage.is_final()));
         // percents never go backwards and stay in range
         let mut prev = 0.0;
         for e in &o.events {
@@ -814,10 +931,18 @@ mod tests {
         let stages: Vec<Stage> = o.events.iter().map(|e| e.stage).collect();
         assert_eq!(stages.first(), Some(&Stage::Info));
         assert!(stages.contains(&Stage::Download) && stages.contains(&Stage::Probe));
-        let dl: Vec<_> = o.events.iter().filter(|e| e.stage == Stage::Download).collect();
+        let dl: Vec<_> = o
+            .events
+            .iter()
+            .filter(|e| e.stage == Stage::Download)
+            .collect();
         assert!(dl.len() < 101, "throttled");
         assert_eq!(dl.last().unwrap().percent, 50.0);
-        let proc: Vec<_> = o.events.iter().filter(|e| e.stage == Stage::Process).collect();
+        let proc: Vec<_> = o
+            .events
+            .iter()
+            .filter(|e| e.stage == Stage::Process)
+            .collect();
         assert_eq!(proc.first().unwrap().clip, Some(1));
         assert_eq!(proc.last().unwrap().clip, Some(3));
         assert!(proc.iter().all(|e| e.clip_count == Some(3)));
@@ -836,8 +961,14 @@ mod tests {
 
     #[test]
     fn runner_error_cleans_up_at_every_step() {
-        for step in ["url", "info", "download", "probe", "ranges", "plan", "build", "run2"] {
-            let mut f = Fake { clips: 3, fail_at: Some(step), ..Default::default() };
+        for step in [
+            "url", "info", "download", "probe", "ranges", "plan", "build", "run2",
+        ] {
+            let mut f = Fake {
+                clips: 3,
+                fail_at: Some(step),
+                ..Default::default()
+            };
             let o = run_fake(&mut f);
             assert_eq!(o.last.stage, Stage::Error, "{step}");
             assert_eq!(o.last.message, format!("{step} broke"));
@@ -857,7 +988,11 @@ mod tests {
     #[test]
     fn runner_cancel_cleans_up() {
         for step in ["info", "download", "run2"] {
-            let mut f = Fake { clips: 2, cancel_at: Some(step), ..Default::default() };
+            let mut f = Fake {
+                clips: 2,
+                cancel_at: Some(step),
+                ..Default::default()
+            };
             let o = run_fake(&mut f);
             assert_eq!(o.last.stage, Stage::Cancelled, "{step}");
             assert!(only_out_dir_left(&o), "{step}");
@@ -872,6 +1007,9 @@ mod tests {
             JobError::from(CoreError::Ffmpeg("boom".into())),
             JobError::Failed("ffmpeg failed: boom".into())
         );
-        assert_eq!(JobError::from(DlError::BadUrl("not youtube".into())), JobError::Failed("not youtube".into()));
+        assert_eq!(
+            JobError::from(DlError::BadUrl("not youtube".into())),
+            JobError::Failed("not youtube".into())
+        );
     }
 }

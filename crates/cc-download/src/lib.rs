@@ -55,14 +55,22 @@ pub struct DlProgress {
 // ---------------------------------------------------------------------------
 
 const MAX_URL_LEN: usize = 2048;
-const HOSTS: [&str; 5] = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"];
+const HOSTS: [&str; 5] = [
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+];
 
 fn bad(msg: &str) -> DlError {
     DlError::BadUrl(msg.to_string())
 }
 
 fn is_video_id(s: &str) -> bool {
-    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Accept only a single YouTube video URL (DESIGN.md "Rules") and return its id.
@@ -80,13 +88,17 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
     // ASCII only: rules out IDNs / homoglyph hosts and bidi tricks. Also no
     // whitespace or control characters anywhere inside.
     if !s.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(bad("The link contains spaces or characters that are not allowed."));
+        return Err(bad(
+            "The link contains spaces or characters that are not allowed.",
+        ));
     }
     if s.contains('\\') {
         return Err(bad("The link contains characters that are not allowed."));
     }
 
-    let (scheme, rest) = s.split_once("://").ok_or_else(|| bad("Enter a full link starting with https://"))?;
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or_else(|| bad("Enter a full link starting with https://"))?;
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return Err(bad("Only https:// YouTube links are supported."));
     }
@@ -105,7 +117,10 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
     // Drop the fragment, split off the query.
     let rest = rest.split_once('#').map_or(rest, |(a, _)| a);
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
+    let path = path
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(path);
 
     let id = if host == "youtu.be" {
         path.strip_prefix('/').filter(|p| !p.contains('/'))
@@ -115,7 +130,9 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
             (Some(id), None) => Some(id),
             (Some(_), Some(_)) => return Err(bad("The link names more than one video.")),
             (None, _) if query.split('&').any(|kv| kv.starts_with("list=")) => {
-                return Err(bad("Playlist links are not supported; open one video and copy its link."))
+                return Err(bad(
+                    "Playlist links are not supported; open one video and copy its link.",
+                ))
             }
             (None, _) => None,
         }
@@ -129,7 +146,9 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
         Some(id) if is_video_id(id) => id,
         Some(_) => return Err(bad("The video id in the link is not valid.")),
         None if path.starts_with("/playlist") => {
-            return Err(bad("Playlist links are not supported; open one video and copy its link."))
+            return Err(bad(
+                "Playlist links are not supported; open one video and copy its link.",
+            ))
         }
         None => return Err(bad("This is not a link to a single YouTube video.")),
     };
@@ -154,8 +173,10 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
 /// re-encoding and play everywhere (QuickTime cannot play VP9/AV1, and the
 /// "no ranges" mode remuxes without re-encoding). Then any codec up to 1080p,
 /// then a single pre-merged file (capped first, then anything).
-const FORMAT: &str = "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b";
-const PROGRESS_TEMPLATE: &str = "download:CCPROG %(progress.status)s %(progress.downloaded_bytes)s \
+const FORMAT: &str =
+    "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b";
+const PROGRESS_TEMPLATE: &str =
+    "download:CCPROG %(progress.status)s %(progress.downloaded_bytes)s \
 %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.fragment_index)s \
 %(progress.fragment_count)s %(info.format_id)s";
 const PRINT_FORMATS: &str = "before_dl:CCFMT %(format_id)s";
@@ -212,10 +233,23 @@ pub(crate) fn info_args(url: &VideoUrl, deno: Option<&Path>) -> Vec<OsString> {
     a
 }
 
-pub(crate) fn download_args(ffmpeg: &Path, deno: Option<&Path>, url: &VideoUrl, work_dir: &Path) -> Vec<OsString> {
+pub(crate) fn download_args(
+    ffmpeg: &Path,
+    deno: Option<&Path>,
+    url: &VideoUrl,
+    work_dir: &Path,
+) -> Vec<OsString> {
     let mut a = common_args();
     a.extend(js_runtime_args(deno));
-    a.extend(os(&["-f", FORMAT, "--merge-output-format", "mp4", "--remux-video", "mp4", "--ffmpeg-location"]));
+    a.extend(os(&[
+        "-f",
+        FORMAT,
+        "--merge-output-format",
+        "mp4",
+        "--remux-video",
+        "mp4",
+        "--ffmpeg-location",
+    ]));
     a.push(ffmpeg.as_os_str().to_owned());
     // The work folder goes in --paths (not templated, so `%` in a user path is
     // harmless); the file name comes only from the id.
@@ -251,7 +285,11 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
     if has(&["Private video", "This video is private"]) {
         return unavailable("this video is private.");
     }
-    if has(&["Sign in to confirm your age", "age-restricted", "inappropriate for some users"]) {
+    if has(&[
+        "Sign in to confirm your age",
+        "age-restricted",
+        "inappropriate for some users",
+    ]) {
         return unavailable("this video is age-restricted and needs a signed-in account, which ClipCutter does not use.");
     }
     if has(&["This live event", "Premieres in", "will begin in"]) {
@@ -260,10 +298,19 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
     if has(&["members-only", "members only", "Join this channel"]) {
         return unavailable("this video is for channel members only.");
     }
-    if has(&["not available in your country", "not made this video available in your country", "geo restrict"]) {
+    if has(&[
+        "not available in your country",
+        "not made this video available in your country",
+        "geo restrict",
+    ]) {
         return unavailable("this video is not available in your country.");
     }
-    if has(&["Video unavailable", "This video has been removed", "This video is no longer available", "This video is unavailable"]) {
+    if has(&[
+        "Video unavailable",
+        "This video has been removed",
+        "This video is no longer available",
+        "This video is unavailable",
+    ]) {
         return unavailable("the video was removed or is not available.");
     }
     if has(&["not a bot"]) {
@@ -271,14 +318,26 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
             "YouTube asked to confirm this is not a bot. Try again later, or update yt-dlp.".into(),
         );
     }
-    if has(&["HTTP Error 403", "Requested format is not available", "Unable to extract", "nsig extraction failed"]) {
-        return DlError::Ytdlp(format!("{} Updating yt-dlp often fixes this.", last_error_line(stderr)));
+    if has(&[
+        "HTTP Error 403",
+        "Requested format is not available",
+        "Unable to extract",
+        "nsig extraction failed",
+    ]) {
+        return DlError::Ytdlp(format!(
+            "{} Updating yt-dlp often fixes this.",
+            last_error_line(stderr)
+        ));
     }
     DlError::Ytdlp(last_error_line(stderr))
 }
 
 fn last_error_line(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     let line = lines
         .iter()
         .rev()
@@ -341,7 +400,11 @@ pub(crate) fn parse_progress(line: &str) -> Option<ProgressLine> {
         }
         .map(|f| f.clamp(0.0, 1.0))
     };
-    Some(ProgressLine { finished, fraction, format_id })
+    Some(ProgressLine {
+        finished,
+        fraction,
+        format_id,
+    })
 }
 
 /// Number of streams from the `CCFMT <format_id>` line ("137+140" -> 2).
@@ -427,7 +490,11 @@ pub fn fetch_info(
     cancel: &Arc<AtomicBool>,
 ) -> Result<VideoInfo, DlError> {
     let cmd = ytdlp_command(ytdlp, &info_args(url, deno));
-    let limits = Limits { timeout: Some(INFO_TIMEOUT), idle_timeout: None, max_stdout: MAX_INFO_JSON };
+    let limits = Limits {
+        timeout: Some(INFO_TIMEOUT),
+        idle_timeout: None,
+        max_stdout: MAX_INFO_JSON,
+    };
     let mut json = String::new();
     let done = process::run(cmd, limits, cancel, &mut |s, line| {
         if s == Stream::Stdout {
@@ -456,19 +523,39 @@ pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlErro
     let raw: Raw = serde_json::from_str(json.trim())
         .map_err(|e| DlError::Ytdlp(format!("could not read video info: {e}")))?;
     if raw.kind.as_deref().is_some_and(|k| k != "video") {
-        return Err(DlError::Unavailable("the link did not resolve to a single video.".into()));
+        return Err(DlError::Unavailable(
+            "the link did not resolve to a single video.".into(),
+        ));
     }
-    if raw.is_live == Some(true) || matches!(raw.live_status.as_deref(), Some("is_live" | "is_upcoming")) {
-        return Err(DlError::Unavailable("live streams can be cut only after they have ended.".into()));
+    if raw.is_live == Some(true)
+        || matches!(raw.live_status.as_deref(), Some("is_live" | "is_upcoming"))
+    {
+        return Err(DlError::Unavailable(
+            "live streams can be cut only after they have ended.".into(),
+        ));
     }
     let id = raw.id.unwrap_or_default();
     if id != url.id {
-        return Err(DlError::Ytdlp(format!("yt-dlp returned a different video ({id})")));
+        return Err(DlError::Ytdlp(format!(
+            "yt-dlp returned a different video ({id})"
+        )));
     }
-    let title = raw.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
-    let duration = raw.duration.filter(|d| d.is_finite() && *d >= 0.0).map(Duration::from_secs_f64);
+    let title = raw
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| id.clone());
+    let duration = raw
+        .duration
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(Duration::from_secs_f64);
     let thumbnail = raw.thumbnail.filter(|t| t.starts_with("https://"));
-    Ok(VideoInfo { id, title, duration, thumbnail })
+    Ok(VideoInfo {
+        id,
+        title,
+        duration,
+        thumbnail,
+    })
 }
 
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
@@ -486,10 +573,17 @@ pub fn download(
         .canonicalize()
         .map_err(|e| DlError::Io(format!("work folder {}: {e}", work_dir.display())))?;
     if !work.is_dir() {
-        return Err(DlError::Io(format!("work folder {} is not a folder", work.display())));
+        return Err(DlError::Io(format!(
+            "work folder {} is not a folder",
+            work.display()
+        )));
     }
     let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work));
-    let limits = Limits { timeout: None, idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT), max_stdout: MAX_SMALL_OUTPUT };
+    let limits = Limits {
+        timeout: None,
+        idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT),
+        max_stdout: MAX_SMALL_OUTPUT,
+    };
     let mut tracker = ProgressTracker::default();
     // Our format selector normally picks video + audio. The real count comes
     // from the CCFMT line on stdout, which can race the progress on stderr.
@@ -525,7 +619,9 @@ pub fn download(
             return Ok(p);
         }
     }
-    Err(DlError::Ytdlp("yt-dlp finished but the downloaded file was not found in the work folder.".into()))
+    Err(DlError::Ytdlp(
+        "yt-dlp finished but the downloaded file was not found in the work folder.".into(),
+    ))
 }
 
 /// `path` canonicalized, if it is a regular mp4 file directly inside `work`.
@@ -539,7 +635,9 @@ fn checked_output(work: &Path, path: &Path) -> Option<PathBuf> {
 
 /// Remove what yt-dlp left for this id (`<id>.f137.mp4.part`, `<id>.temp.mp4`, ...).
 fn remove_partials(work: &Path, id: &str) {
-    let Ok(entries) = std::fs::read_dir(work) else { return };
+    let Ok(entries) = std::fs::read_dir(work) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -552,7 +650,11 @@ fn remove_partials(work: &Path, id: &str) {
 /// Run a short yt-dlp command (no URL); returns all output lines if it succeeded.
 fn run_simple(ytdlp: &Path, args: &[&str], timeout: Duration) -> Result<String, DlError> {
     let cmd = ytdlp_command(ytdlp, &os(args));
-    let limits = Limits { timeout: Some(timeout), idle_timeout: None, max_stdout: MAX_SMALL_OUTPUT };
+    let limits = Limits {
+        timeout: Some(timeout),
+        idle_timeout: None,
+        max_stdout: MAX_SMALL_OUTPUT,
+    };
     let mut out = String::new();
     let done = process::run(cmd, limits, &no_cancel(), &mut |_, line| {
         out.push_str(line);
@@ -577,7 +679,10 @@ pub fn ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
 /// yt-dlp versions look like `2026.12.12` or `2026.12.12.232415` (nightly).
 fn looks_like_version(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    (3..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    (3..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn version_key(s: &str) -> Vec<u64> {
@@ -628,7 +733,17 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
 
 /// Run `yt-dlp -U` on the updatable copy; returns the new version.
 pub fn update_ytdlp(ytdlp_copy: &Path) -> Result<String, DlError> {
-    let out = run_simple(ytdlp_copy, &["--ignore-config", "--no-cache-dir", "--color", "never", "-U"], UPDATE_TIMEOUT)?;
+    let out = run_simple(
+        ytdlp_copy,
+        &[
+            "--ignore-config",
+            "--no-cache-dir",
+            "--color",
+            "never",
+            "-U",
+        ],
+        UPDATE_TIMEOUT,
+    )?;
     // Trust what the binary now says; fall back to the update message.
     ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))
 }

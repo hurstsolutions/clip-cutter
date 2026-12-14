@@ -48,7 +48,10 @@ fn accepts_good_urls() {
 
 #[test]
 fn rejects_bad_urls() {
-    let long = format!("https://www.youtube.com/watch?v={ID}&x={}", "a".repeat(2100));
+    let long = format!(
+        "https://www.youtube.com/watch?v={ID}&x={}",
+        "a".repeat(2100)
+    );
     let bad = [
         "",
         "   ",
@@ -121,14 +124,32 @@ fn url() -> VideoUrl {
 }
 
 fn assert_safe(args: &[String]) {
-    assert!(args.iter().all(|a| a != "--exec" && !a.starts_with("--exec=")), "{args:?}");
-    assert!(args.iter().all(|a| !a.contains("cookies") || a.starts_with("--no-cookies")), "{args:?}");
+    assert!(
+        args.iter()
+            .all(|a| a != "--exec" && !a.starts_with("--exec=")),
+        "{args:?}"
+    );
+    assert!(
+        args.iter()
+            .all(|a| !a.contains("cookies") || a.starts_with("--no-cookies")),
+        "{args:?}"
+    );
     assert!(args.contains(&"--ignore-config".to_string()));
-    for f in ["--no-playlist", "--restrict-filenames", "--no-cache-dir", "--no-exec", "--no-plugin-dirs"] {
+    for f in [
+        "--no-playlist",
+        "--restrict-filenames",
+        "--no-cache-dir",
+        "--no-exec",
+        "--no-plugin-dirs",
+    ] {
         assert!(args.iter().any(|a| a == f), "missing {f}");
     }
     let dd = args.iter().position(|a| a == "--").expect("-- present");
-    assert_eq!(&args[dd + 1..], [url().canonical()], "URL is the only thing after --");
+    assert_eq!(
+        &args[dd + 1..],
+        [url().canonical()],
+        "URL is the only thing after --"
+    );
     assert_eq!(args.iter().filter(|a| a.contains("youtube.com")).count(), 1);
 }
 
@@ -166,7 +187,14 @@ fn download_args_are_safe() {
 #[test]
 fn progress_lines() {
     let p = parse_progress("CCPROG downloading 500 1000 NA NA NA 137").unwrap();
-    assert_eq!(p, ProgressLine { finished: false, fraction: Some(0.5), format_id: "137".into() });
+    assert_eq!(
+        p,
+        ProgressLine {
+            finished: false,
+            fraction: Some(0.5),
+            format_id: "137".into()
+        }
+    );
     let p = parse_progress("CCPROG downloading 250 NA 1000.5 NA NA 140").unwrap();
     assert!((p.fraction.unwrap() - 250.0 / 1000.5).abs() < 1e-9);
     let p = parse_progress("CCPROG downloading NA NA NA 3 12 hls-1080").unwrap();
@@ -174,9 +202,24 @@ fn progress_lines() {
     let p = parse_progress("CCPROG finished 1000 1000 NA NA NA 137").unwrap();
     assert!(p.finished);
     assert_eq!(p.fraction, Some(1.0));
-    assert_eq!(parse_progress("CCPROG downloading NA NA NA NA NA 137").unwrap().fraction, None);
-    assert_eq!(parse_progress("CCPROG downloading 2000 1000 NA NA NA 137").unwrap().fraction, Some(1.0));
-    assert_eq!(parse_progress("CCPROG downloading 5 0 NA NA NA 137").unwrap().fraction, None);
+    assert_eq!(
+        parse_progress("CCPROG downloading NA NA NA NA NA 137")
+            .unwrap()
+            .fraction,
+        None
+    );
+    assert_eq!(
+        parse_progress("CCPROG downloading 2000 1000 NA NA NA 137")
+            .unwrap()
+            .fraction,
+        Some(1.0)
+    );
+    assert_eq!(
+        parse_progress("CCPROG downloading 5 0 NA NA NA 137")
+            .unwrap()
+            .fraction,
+        None
+    );
     assert_eq!(parse_progress("[download] 50% of 10MiB"), None);
     assert_eq!(parse_progress("CCPROG"), None);
     assert_eq!(parse_progress("CCPROG downloading 1"), None);
@@ -191,21 +234,38 @@ fn tracker_combines_video_then_audio() {
     let mut t = ProgressTracker::default();
     t.set_streams(2);
     let line = |s: &str| parse_progress(s).unwrap();
-    let a = t.update(&line("CCPROG downloading 50 100 NA NA NA 137")).unwrap();
+    let a = t
+        .update(&line("CCPROG downloading 50 100 NA NA NA 137"))
+        .unwrap();
     assert!((a - 0.45).abs() < 1e-6);
-    assert!(t.update(&line("CCPROG downloading 40 100 NA NA NA 137")).is_none(), "never goes back");
-    let b = t.update(&line("CCPROG finished 100 100 NA NA NA 137")).unwrap();
+    assert!(
+        t.update(&line("CCPROG downloading 40 100 NA NA NA 137"))
+            .is_none(),
+        "never goes back"
+    );
+    let b = t
+        .update(&line("CCPROG finished 100 100 NA NA NA 137"))
+        .unwrap();
     assert!((b - 0.9).abs() < 1e-6);
-    let c = t.update(&line("CCPROG downloading 50 100 NA NA NA 140")).unwrap();
+    let c = t
+        .update(&line("CCPROG downloading 50 100 NA NA NA 140"))
+        .unwrap();
     assert!((c - 0.95).abs() < 1e-6);
-    let d = t.update(&line("CCPROG finished 100 100 NA NA NA 140")).unwrap();
-    assert!((d - 0.99).abs() < 1e-6, "capped below 1 until the file exists");
+    let d = t
+        .update(&line("CCPROG finished 100 100 NA NA NA 140"))
+        .unwrap();
+    assert!(
+        (d - 0.99).abs() < 1e-6,
+        "capped below 1 until the file exists"
+    );
 }
 
 #[test]
 fn tracker_single_stream() {
     let mut t = ProgressTracker::default();
-    let f = t.update(&parse_progress("CCPROG downloading 30 100 NA NA NA 18").unwrap()).unwrap();
+    let f = t
+        .update(&parse_progress("CCPROG downloading 30 100 NA NA NA 18").unwrap())
+        .unwrap();
     assert!((f - 0.3).abs() < 1e-6);
 }
 
@@ -216,10 +276,16 @@ fn error_mapping() {
     assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable"));
     assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable. This video has been removed by the uploader"));
     assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm your age. This video may be inappropriate for some users."));
-    assert!(un("ERROR: [youtube] dQw4w9WgXcQ: This live event will begin in 3 hours."));
+    assert!(un(
+        "ERROR: [youtube] dQw4w9WgXcQ: This live event will begin in 3 hours."
+    ));
     assert!(un("ERROR: [youtube] dQw4w9WgXcQ: Premieres in 2 days"));
-    assert!(un("ERROR: [youtube] x: Join this channel to get access to members-only content"));
-    assert!(un("ERROR: [youtube] x: The uploader has not made this video available in your country"));
+    assert!(un(
+        "ERROR: [youtube] x: Join this channel to get access to members-only content"
+    ));
+    assert!(un(
+        "ERROR: [youtube] x: The uploader has not made this video available in your country"
+    ));
     match map_error("ERROR: [youtube] x: Private video") {
         DlError::Unavailable(m) => assert!(m.contains("private")),
         e => panic!("{e:?}"),
@@ -232,7 +298,9 @@ fn error_mapping() {
         DlError::Ytdlp(m) => assert!(m.contains("bot")),
         e => panic!("{e:?}"),
     }
-    match map_error("WARNING: something\nERROR: [youtube] dQw4w9WgXcQ: Something odd happened\nmore") {
+    match map_error(
+        "WARNING: something\nERROR: [youtube] dQw4w9WgXcQ: Something odd happened\nmore",
+    ) {
         DlError::Ytdlp(m) => assert_eq!(m, "Something odd happened"),
         e => panic!("{e:?}"),
     }
@@ -240,7 +308,10 @@ fn error_mapping() {
         DlError::Ytdlp(m) => assert!(m.contains("403") && m.contains("Updating yt-dlp")),
         e => panic!("{e:?}"),
     }
-    assert_eq!(map_error(""), DlError::Ytdlp("yt-dlp exited with an error".into()));
+    assert_eq!(
+        map_error(""),
+        DlError::Ytdlp("yt-dlp exited with an error".into())
+    );
 }
 
 #[test]
@@ -250,14 +321,30 @@ fn info_parsing() {
     assert_eq!(i.title, "Never Gonna");
     assert_eq!(i.duration, Some(Duration::from_secs_f64(212.5)));
     assert_eq!(i.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/x.jpg"));
-    let i = parse_info(r#"{"id":"dQw4w9WgXcQ","duration":null,"thumbnail":"javascript:x"}"#, &url()).unwrap();
+    let i = parse_info(
+        r#"{"id":"dQw4w9WgXcQ","duration":null,"thumbnail":"javascript:x"}"#,
+        &url(),
+    )
+    .unwrap();
     assert_eq!(i.title, ID);
     assert_eq!(i.duration, None);
     assert_eq!(i.thumbnail, None);
-    assert!(matches!(parse_info(r#"{"id":"dQw4w9WgXcQ","is_live":true}"#, &url()), Err(DlError::Unavailable(_))));
-    assert!(matches!(parse_info(r#"{"id":"dQw4w9WgXcQ","_type":"playlist"}"#, &url()), Err(DlError::Unavailable(_))));
-    assert!(matches!(parse_info(r#"{"id":"aaaaaaaaaaa"}"#, &url()), Err(DlError::Ytdlp(_))));
-    assert!(matches!(parse_info("not json", &url()), Err(DlError::Ytdlp(_))));
+    assert!(matches!(
+        parse_info(r#"{"id":"dQw4w9WgXcQ","is_live":true}"#, &url()),
+        Err(DlError::Unavailable(_))
+    ));
+    assert!(matches!(
+        parse_info(r#"{"id":"dQw4w9WgXcQ","_type":"playlist"}"#, &url()),
+        Err(DlError::Unavailable(_))
+    ));
+    assert!(matches!(
+        parse_info(r#"{"id":"aaaaaaaaaaa"}"#, &url()),
+        Err(DlError::Ytdlp(_))
+    ));
+    assert!(matches!(
+        parse_info("not json", &url()),
+        Err(DlError::Ytdlp(_))
+    ));
 }
 
 #[test]
@@ -293,11 +380,23 @@ fn js_runtime_path_is_absolute() {
 fn runner_times_out_and_idles_out() {
     use std::time::Instant;
     let cancel = Arc::new(AtomicBool::new(false));
-    for (timeout, idle) in [(Some(Duration::from_millis(300)), None), (None, Some(Duration::from_millis(300)))] {
+    for (timeout, idle) in [
+        (Some(Duration::from_millis(300)), None),
+        (None, Some(Duration::from_millis(300))),
+    ] {
         let mut cmd = process::command(Path::new("sleep"));
         cmd.arg("5");
         let start = Instant::now();
-        let r = process::run(cmd, Limits { timeout, idle_timeout: idle, max_stdout: 1024 }, &cancel, &mut |_, _| {});
+        let r = process::run(
+            cmd,
+            Limits {
+                timeout,
+                idle_timeout: idle,
+                max_stdout: 1024,
+            },
+            &cancel,
+            &mut |_, _| {},
+        );
         assert!(matches!(r, Err(DlError::Ytdlp(_))), "{r:?}");
         assert!(start.elapsed() < Duration::from_secs(3));
     }
