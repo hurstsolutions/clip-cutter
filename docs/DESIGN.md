@@ -10,7 +10,9 @@ app/ (Tauri 2)
   src-tauri/      Rust: Tauri commands, job runner thread, events to the UI
 crates/cc-core      Time ranges, edit plan validation, ffmpeg/ffprobe argument building and running
 crates/cc-download  URL validation, yt-dlp argument building and running, yt-dlp update
-binaries (sidecars) yt-dlp, ffmpeg, ffprobe, fetched in CI with pinned SHA-256 and bundled via Tauri externalBin
+crates/cc-job       The job runner (request checks, one-job slot, pipeline order, events); no Tauri dependency
+crates/cc-cli       Headless `cc-cli` that runs the same cc-job pipeline, for end-to-end tests
+binaries (sidecars) yt-dlp, deno (JavaScript runtime yt-dlp needs for YouTube), ffmpeg, ffprobe, fetched in CI with pinned SHA-256 and bundled via Tauri externalBin
 ```
 
 Pipeline for one job:
@@ -50,7 +52,8 @@ Input text, one range per line (also accept commas or semicolons between ranges)
 - **No ranges:** the whole video is saved as `<title>.mp4` (remuxed, no re-encode, unless fades are on).
 - Dissolve duration must be shorter than half of the shortest clip that receives a dissolve or fade on both ends; otherwise `validate_plan` returns an error that names the clip.
 - Encoding: H.264 `libx264 -preset veryfast -crf 18 -pix_fmt yuv420p`, AAC 192 kb/s, `-movflags +faststart`. Cuts are frame-accurate (re-encode). Video without audio: audio filters are skipped.
-- Joined filter graph: for each range i, `[0:v]trim=start=S:end=E,setpts=PTS-STARTPTS,fps=FPS,settb=AVTB[v{i}]` and `[0:a]atrim=...,asetpts=PTS-STARTPTS[a{i}]`; then chain `xfade` with `offset = (running length) - duration`, or `concat` when `between` is off.
+- Every clip is padded and then trimmed to its exact length on both streams (cloned last frame / silence), so clips stay in sync when the audio and video tracks of the source end at different times.
+- Joined filter graph (first version; being reworked for memory): for each range i, `[0:v]trim=start=S:end=E,setpts=PTS-STARTPTS,fps=FPS,settb=AVTB[v{i}]` and `[0:a]atrim=...,asetpts=PTS-STARTPTS[a{i}]`; then chain `xfade` with `offset = (running length) - duration`, or `concat` when `between` is off.
 
 ## Shared types (contract between modules)
 
@@ -93,6 +96,7 @@ Tauri event `job-progress`, payload:
 | --- | --- |
 | `crates/cc-core/` | core agent |
 | `crates/cc-download/` | download agent |
+| `crates/cc-job/`, `crates/cc-cli/` | integration agent |
 | `app/` | app agent |
 | `.github/`, `scripts/`, `THIRD_PARTY_NOTICES.md` | build agent |
 | `docs/`, root `Cargo.toml`, `README.md` | project manager |
