@@ -34,10 +34,15 @@ pub enum CoreError {
     BadRange(String),
     #[error("{0}")]
     BadPlan(String),
+    /// ffprobe failed; the text is mostly ffprobe's own error output.
     #[error("ffprobe failed: {0}")]
     Probe(String),
+    /// ffmpeg failed; the text is mostly ffmpeg's own error output.
     #[error("ffmpeg failed: {0}")]
     Ffmpeg(String),
+    /// A file or folder around a run could not be made or saved; a plain sentence.
+    #[error("{0}")]
+    Io(String),
     /// A drive ran (or would run) out of space; the message names which folder.
     #[error("{0}")]
     DiskFull(String),
