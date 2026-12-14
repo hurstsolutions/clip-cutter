@@ -9,7 +9,7 @@ mod ranges;
 mod timecode;
 
 pub use names::{sanitize_file_stem, unique_output_path};
-pub use plan::{build_jobs, validate_plan};
+pub use plan::{build_jobs, estimate_disk_use, validate_plan, DiskUse};
 pub use process::{probe, run_ffmpeg};
 pub use ranges::parse_ranges;
 pub use timecode::parse_timecode;
@@ -37,6 +37,9 @@ pub enum CoreError {
     Probe(String),
     #[error("ffmpeg failed: {0}")]
     Ffmpeg(String),
+    /// A drive ran (or would run) out of space; the message names which folder.
+    #[error("{0}")]
+    DiskFull(String),
     #[error("cancelled")]
     Cancelled,
 }
@@ -80,6 +83,11 @@ pub struct MediaInfo {
     /// Constant output frame rate as a rational, e.g. (30000, 1001); (0, 1) when unknown.
     /// For variable-frame-rate input this is the stream's base rate, capped at 60.
     pub fps: (u32, u32),
+    /// Sample (pixel) aspect ratio of the displayed (upright) picture; (1, 1) for square
+    /// pixels or when unknown. Anamorphic video keeps it, so the display aspect is kept.
+    pub sar: (u32, u32),
+    /// Full-range ("PC", `yuvj*`) video: converted to limited range when re-encoding.
+    pub full_range: bool,
 }
 
 /// One ffmpeg run that writes intermediate files (see [`FfmpegJob::prepare`]).
@@ -89,6 +97,9 @@ pub struct FfmpegStep {
     pub args: Vec<std::ffi::OsString>,
     /// Media length this step processes, used to weight progress.
     pub expected_duration: Duration,
+    /// Intermediate files no later step needs: [`run_ffmpeg`] deletes them as soon as this
+    /// step has succeeded, so less temporary disk space is used at a time.
+    pub remove_after: Vec<PathBuf>,
 }
 
 /// Everything needed to produce one output file.
@@ -103,8 +114,8 @@ pub struct FfmpegJob {
     /// Small text files (the concat list) that [`run_ffmpeg`] writes into `work` first.
     pub files: Vec<(PathBuf, String)>,
     /// Arguments of the final run after the ffmpeg program name, *without* the output file:
-    /// [`run_ffmpeg`] appends `-f mp4 -y <temp file>`, a hidden file it creates exclusively in
-    /// the output folder, and moves that into place when ffmpeg succeeds.
+    /// [`run_ffmpeg`] appends `-f mp4 -y <temp file>`, a file in a fresh private hidden folder
+    /// it creates in the output folder, and moves that into place when ffmpeg succeeds.
     pub args: Vec<std::ffi::OsString>,
     /// Wanted output path. The file actually written can get a " (n)" suffix if this name is
     /// taken by the time the job finishes; [`run_ffmpeg`] returns the real path.
