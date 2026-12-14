@@ -273,7 +273,7 @@ pub fn build_jobs(
             fc.push_str(&fades("fade", ends, len, d_ms));
             fc.push_str("[v]");
             if audio {
-                fc.push_str(&format!(";[0:a]{}", trim_audio(len)));
+                fc.push_str(&format!(";[0:a]{}", trim_audio(len, false)));
                 fc.push_str(&fades("afade", ends, len, d_ms));
                 fc.push_str("[a]");
             }
@@ -306,7 +306,7 @@ pub fn build_jobs(
     for (i, &len) in lens.iter().enumerate() {
         parts.push(format!("[{i}:v]{}[v{i}]", trim_video(len, Some(fps))));
         if audio {
-            parts.push(format!("[{i}:a]{}[a{i}]", trim_audio(len)));
+            parts.push(format!("[{i}:a]{}[a{i}]", trim_audio(len, true)));
         }
     }
     let total;
@@ -382,19 +382,33 @@ fn map_outputs(a: &mut Args, audio: bool) {
 }
 
 /// `fps`: `None` for separate clips (keep source timing), `Some(rate)` when joining.
+/// Joined segments are padded (last frame cloned) and cut again to exactly `len`:
+/// a range ending at `end` can be longer than the video stream when the audio
+/// is longer (the container duration is the longer stream), and xfade offsets
+/// assume every segment has its full length.
 fn trim_video(len: u64, fps: Option<Option<(u32, u32)>>) -> String {
-    let mut s = format!("trim=duration={},setpts=PTS-STARTPTS", secs_arg_ms(len));
+    let l = secs_arg_ms(len);
+    let mut s = format!("trim=duration={l},setpts=PTS-STARTPTS");
     if let Some(rate) = fps {
         if let Some((n, d)) = rate {
             s.push_str(&format!(",fps={n}/{d}"));
         }
-        s.push_str(",settb=AVTB,format=yuv420p");
+        // Pad and cut before settb, in the frame-rate time base, so the cut is frame exact.
+        s.push_str(&format!(
+            ",tpad=stop=-1:stop_mode=clone,trim=duration={l},settb=AVTB,format=yuv420p"
+        ));
     }
     s
 }
 
-fn trim_audio(len: u64) -> String {
-    format!("atrim=duration={},asetpts=PTS-STARTPTS", secs_arg_ms(len))
+/// `pad`: when joining, pad with silence and cut again to exactly `len` (see [`trim_video`]).
+fn trim_audio(len: u64, pad: bool) -> String {
+    let l = secs_arg_ms(len);
+    let mut s = format!("atrim=duration={l},asetpts=PTS-STARTPTS");
+    if pad {
+        s.push_str(&format!(",apad,atrim=duration={l}"));
+    }
+    s
 }
 
 /// `,fade=t=in:st=0:d=D,fade=t=out:st=L-D:d=D` (or `afade`) for the ends that need it.
@@ -855,12 +869,12 @@ mod tests {
         assert_eq!(args_str(j).iter().filter(|x| *x == "-i").count(), 3);
         let fc = arg_after(j, "-filter_complex");
         let want = [
-            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,settb=AVTB,format=yuv420p[v0]",
-            "[0:a]atrim=duration=3.000,asetpts=PTS-STARTPTS[a0]",
-            "[1:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,settb=AVTB,format=yuv420p[v1]",
-            "[1:a]atrim=duration=3.000,asetpts=PTS-STARTPTS[a1]",
-            "[2:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,settb=AVTB,format=yuv420p[v2]",
-            "[2:a]atrim=duration=3.000,asetpts=PTS-STARTPTS[a2]",
+            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v0]",
+            "[0:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a0]",
+            "[1:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v1]",
+            "[1:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a1]",
+            "[2:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v2]",
+            "[2:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a2]",
             "[v0][v1]xfade=transition=fade:duration=0.500:offset=2.500[vx1]",
             "[a0][a1]acrossfade=d=0.500:c1=tri:c2=tri[ax1]",
             "[vx1][v2]xfade=transition=fade:duration=0.500:offset=5.000[vx2]",
@@ -888,8 +902,8 @@ mod tests {
         assert_eq!(j.expected_duration, sec(5.5));
         assert_eq!(
             arg_after(j, "-filter_complex"),
-            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30000/1001,settb=AVTB,format=yuv420p[v0];\
-             [1:v]trim=duration=2.500,setpts=PTS-STARTPTS,fps=30000/1001,settb=AVTB,format=yuv420p[v1];\
+            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30000/1001,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v0];\
+             [1:v]trim=duration=2.500,setpts=PTS-STARTPTS,fps=30000/1001,tpad=stop=-1:stop_mode=clone,trim=duration=2.500,settb=AVTB,format=yuv420p[v1];\
              [v0][v1]concat=n=2:v=1:a=0[vc];[vc]null[v]"
         );
     }

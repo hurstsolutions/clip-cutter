@@ -1,7 +1,6 @@
 //! ClipCutter Tauri app: commands, the job thread and events to the UI.
-pub mod job;
-pub mod paths;
-mod pipeline;
+use cc_job::pipeline;
+pub use cc_job::{job, paths};
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;

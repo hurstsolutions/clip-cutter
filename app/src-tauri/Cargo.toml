@@ -20,11 +20,11 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 cc-core = { path = "../../crates/cc-core" }
 cc-download = { path = "../../crates/cc-download" }
+cc-job = { path = "../../crates/cc-job" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"
 
 [dev-dependencies]

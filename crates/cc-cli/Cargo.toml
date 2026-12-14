@@ -1,0 +1,19 @@
+[package]
+name = "cc-cli"
+description = "Headless ClipCutter: runs the app's job pipeline from the command line (for testing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "cc-cli"
+path = "src/main.rs"
+
+[dependencies]
+cc-core = { path = "../cc-core" }
+cc-download = { path = "../cc-download" }
+cc-job = { path = "../cc-job" }
+
+[dev-dependencies]
+tempfile = "3"

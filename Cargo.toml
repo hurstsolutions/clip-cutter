@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/cc-core", "crates/cc-download", "app/src-tauri"]
+members = [
+    "crates/cc-core",
+    "crates/cc-download",
+    "crates/cc-job",
+    "crates/cc-cli",
+    "app/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"

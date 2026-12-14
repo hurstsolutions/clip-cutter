@@ -33,8 +33,8 @@ versions come from the same project under the same licence.
 
 ## FFmpeg (ffmpeg and ffprobe)
 
-- Version: FFmpeg **n8.1.2**, static builds from release
-  [`n8.1.2-1`](https://github.com/shaka-project/static-ffmpeg-binaries/releases/tag/n8.1.2-1)
+- Version: FFmpeg **n7.1**, static builds from release
+  [`n7.1-2`](https://github.com/shaka-project/static-ffmpeg-binaries/releases/tag/n7.1-2)
   of [shaka-project/static-ffmpeg-binaries](https://github.com/shaka-project/static-ffmpeg-binaries)
   (built from source in public GitHub Actions workflows)
 - Project: https://ffmpeg.org/
@@ -44,9 +44,9 @@ versions come from the same project under the same licence.
   The full licence text is at https://www.gnu.org/licenses/gpl-3.0.html and is
   also printed by `ffmpeg -L`.
 - Statically linked libraries (versions from the build recipe's `versions.txt`):
-  x264 `0480cb0` (GPL-2.0-or-later), x265 4.2 (GPL-2.0-or-later),
-  libvpx v1.16.0 (BSD-3-Clause), SVT-AV1 v4.1.0 (BSD-3-Clause-Clear),
-  LAME 3.100 (LGPL-2.0-or-later), Opus v1.6.1 (BSD-3-Clause),
+  x264 `a8b68ebf` (GPL-2.0-or-later), x265 3.5 (GPL-2.0-or-later),
+  libvpx v1.13.0 (BSD-3-Clause), SVT-AV1 v1.7.0 (BSD-3-Clause-Clear),
+  LAME 3.100 (LGPL-2.0-or-later), Opus v1.4 (BSD-3-Clause),
   Mbed TLS v3.4.1 (Apache-2.0).
 
 ClipCutter uses ffmpeg and ffprobe only as separate programs. It does not link
@@ -57,12 +57,12 @@ against FFmpeg libraries, and the GPL does not extend to ClipCutter's own code.
 You can get the complete corresponding source code of the bundled ffmpeg and
 ffprobe binaries here:
 
-1. FFmpeg n8.1.2:
-   https://github.com/FFmpeg/FFmpeg/tree/n8.1.2
-   (tarball: https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n8.1.2.tar.gz;
+1. FFmpeg n7.1:
+   https://github.com/FFmpeg/FFmpeg/tree/n7.1
+   (tarball: https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.tar.gz;
    official release tarballs at https://ffmpeg.org/releases/).
 2. The build scripts, configure flags and exact dependency versions:
-   https://github.com/shaka-project/static-ffmpeg-binaries/tree/n8.1.2-1
+   https://github.com/shaka-project/static-ffmpeg-binaries/tree/n7.1-2
    (`build-scripts/`, `versions.txt`; Apache-2.0).
 3. The dependency sources at the versions listed above, from their upstream projects:
    x264 https://code.videolan.org/videolan/x264,
