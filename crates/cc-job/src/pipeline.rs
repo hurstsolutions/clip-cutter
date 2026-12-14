@@ -55,6 +55,7 @@ impl Sidecars {
 pub fn ffmpeg_version(ffmpeg: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.arg("-version").stdin(std::process::Stdio::null());
+    cc_core::child::die_with_parent(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

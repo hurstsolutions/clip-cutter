@@ -291,6 +291,7 @@ mod tests {
         assert!(free_space(&std::env::temp_dir()).is_some_and(|f| f > 0));
     }
 
+    #[cfg(unix)]
     fn age(p: &Path, secs: u64) {
         let t = SystemTime::now() - Duration::from_secs(secs);
         let f = std::fs::File::options()

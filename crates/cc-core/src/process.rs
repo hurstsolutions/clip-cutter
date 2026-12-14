@@ -20,8 +20,8 @@ const POLL: Duration = Duration::from_millis(100);
 const ERROR_MSG_CHARS: usize = 1500;
 
 fn command(program: &Path) -> Command {
-    #[allow(unused_mut)]
     let mut c = Command::new(program);
+    crate::child::die_with_parent(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -147,22 +147,23 @@ fn wait_with(
 
 pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
     let input = std::path::absolute(input).map_err(|e| CoreError::Probe(e.to_string()))?;
-    let mut child = command(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-        ])
-        .arg("-i")
-        .arg(&input)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| CoreError::Probe(format!("could not start ffprobe: {e}")))?;
+    let mut child = crate::child::spawn(
+        command(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_format",
+            ])
+            .arg("-i")
+            .arg(&input)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| CoreError::Probe(format!("could not start ffprobe: {e}")))?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let out_t = std::thread::spawn(move || read_capped(stdout, PROBE_STDOUT_CAP));
@@ -306,13 +307,14 @@ fn run_pass(
     if cancel.load(Ordering::SeqCst) {
         return Err(CoreError::Cancelled);
     }
-    let mut child = command(ffmpeg)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| CoreError::Ffmpeg(format!("could not start ffmpeg: {e}")))?;
+    let mut child = crate::child::spawn(
+        command(ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| CoreError::Ffmpeg(format!("could not start ffmpeg: {e}")))?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let (tx, rx) = mpsc::channel();
@@ -388,6 +390,7 @@ struct WorkFolder(PathBuf);
 
 impl WorkFolder {
     fn create(p: &Path) -> Result<Self, CoreError> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -423,8 +426,7 @@ fn numbered(want: &Path, n: u32) -> PathBuf {
 /// file: an atomic no-clobber rename or hard link where the file system has one, else reserve
 /// the name with an exclusively created empty file and rename over that (our own) file.
 fn publish(mut tmp: tempfile::TempPath, want: &Path) -> Result<PathBuf, CoreError> {
-    let fail =
-        |e: std::io::Error| CoreError::Ffmpeg(format!("Could not save the output file: {e}"));
+    let fail = |e: std::io::Error| CoreError::Ffmpeg(format!("Could not save the output file: {e}"));
     for n in 1..=10_000 {
         let cand = numbered(want, n);
         if std::fs::symlink_metadata(&cand).is_ok() {

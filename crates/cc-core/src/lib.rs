@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod child;
 mod names;
 mod plan;
 mod process;

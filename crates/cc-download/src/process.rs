@@ -51,6 +51,9 @@ enum Event {
 /// Build a `Command` for `program` with the platform flags every child needs.
 pub(crate) fn command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
+    // Dies with the app where the OS allows (cc_core::child): a force-quit must not leave
+    // yt-dlp downloading.
+    cc_core::child::die_with_parent(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -93,14 +96,14 @@ pub(crate) fn set_temp_dir(cmd: &mut Command, dir: &Path) {
 fn spawn(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(unix)]
     for _ in 0..10 {
-        match cmd.spawn() {
+        match cc_core::child::spawn(cmd) {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
                 thread::sleep(Duration::from_millis(50))
             }
             other => return other,
         }
     }
-    cmd.spawn()
+    cc_core::child::spawn(cmd)
 }
 
 /// Kill the child and everything it started, then reap it.
