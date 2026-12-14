@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged by Tauri into the app's Info.plist. The bundled ffmpeg/ffprobe
+  (shaka-project static-ffmpeg-binaries n7.1-2) are built for macOS 13.0 on
+  Intel and 14.0 on Apple Silicon (LC_BUILD_VERSION minos); LSMinimumSystemVersion
+  (bundle.macOS.minimumSystemVersion) is the lower of the two.
+-->
+<plist version="1.0">
+<dict>
+	<key>LSMinimumSystemVersionByArchitecture</key>
+	<dict>
+		<key>x86_64</key>
+		<string>13.0</string>
+		<key>arm64</key>
+		<string>14.0</string>
+	</dict>
+</dict>
+</plist>

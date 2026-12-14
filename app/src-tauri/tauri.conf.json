@@ -54,7 +54,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["app", "dmg", "msi", "nsis", "appimage"],
     "category": "Video",
     "shortDescription": "Download a YouTube video and cut it into clips",
     "icon": [
@@ -66,7 +66,8 @@
     ],
     "externalBin": ["binaries/yt-dlp", "binaries/ffmpeg", "binaries/ffprobe", "binaries/deno"],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "13.0",
+      "hardenedRuntime": true
     }
   }
 }

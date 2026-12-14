@@ -26,6 +26,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   NODE_VERSION: "22"
+  # Pinned so a new stable release (new clippy lints, codegen changes) never changes a build unannounced.
+  RUST_TOOLCHAIN: "1.97.0"
 
 jobs:
   plan:
@@ -47,11 +49,13 @@ jobs:
           PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
           # Universal macOS builds compile both arches, so the per-arch sidecars are needed too.
-          mac='{"id":"macos","os":"macos-latest","target":"universal-apple-darwin","bundles":"dmg",'
+          # macOS builds only the .app: it is re-signed with per-sidecar entitlements and packed into
+          # a dmg afterwards (scripts/macos-sign-sidecars.sh, scripts/macos-make-dmg.sh).
+          mac='{"id":"macos","os":"macos-latest","target":"universal-apple-darwin","bundles":"app",'
           mac+='"sidecars":"universal-apple-darwin,aarch64-apple-darwin,x86_64-apple-darwin",'
           mac+='"rust-targets":"aarch64-apple-darwin x86_64-apple-darwin"}'
           win='{"id":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc","sidecars":"x86_64-pc-windows-msvc","rust-targets":"x86_64-pc-windows-msvc","bundles":"msi,nsis"}'
-          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"appimage,deb"}'
+          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"appimage"}'
           case "$PLATFORMS" in
             all) list="$mac,$win,$linux" ;;
             mac) list="$mac" ;;
@@ -99,8 +103,8 @@ jobs:
         env:
           RUST_TARGETS: ${{ matrix.rust-targets }}
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
           # shellcheck disable=SC2086 # word splitting is intended
           rustup target add $RUST_TARGETS
 
@@ -126,22 +130,42 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: npx --no-install tauri build --target "$TARGET" --bundles "$BUNDLES" -- --locked
 
-      - name: Check the sidecars inside the macOS app
+      # tauri-bundler signs every sidecar with the hardened runtime and one shared entitlements
+      # set; give deno (JIT) and yt-dlp (PyInstaller, library validation off) only what each needs.
+      - name: Re-sign the macOS sidecars with their own entitlements
         if: runner.os == 'macOS'
         env:
           TARGET: ${{ matrix.target }}
         run: |
           app="$(find "target/$TARGET/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
           test -n "$app"
-          codesign --verify --deep --verbose=2 "$app"
-          for b in ffmpeg ffprobe yt-dlp deno; do
-            lipo -archs "$app/Contents/MacOS/$b"
-          done
-          "$app/Contents/MacOS/ffmpeg" -hide_banner -version | head -n 1
-          "$app/Contents/MacOS/ffprobe" -hide_banner -version | head -n 1
-          "$app/Contents/MacOS/yt-dlp" --version
-          # deno uses a JIT; this fails if re-signing dropped what V8 needs under the hardened runtime.
-          "$app/Contents/MacOS/deno" eval 'console.log("deno ok", Deno.version.deno)'
+          scripts/macos-sign-sidecars.sh "$app" -
+
+      - name: Run the sidecars from inside the macOS app
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          app="$(find "target/$TARGET/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' -c 'Print :LSMinimumSystemVersionByArchitecture' \
+            "$app/Contents/Info.plist"
+          scripts/macos-smoke.sh "$app"
+
+      - name: Build and check the dmg
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          app="$(find "target/$TARGET/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          version="$(node -p 'require("./app/src-tauri/tauri.conf.json").version')"
+          dmg="target/$TARGET/release/bundle/dmg/ClipCutter_${version}_universal.dmg"
+          scripts/macos-make-dmg.sh "$app" "$dmg"
+          # Check the app as shipped: mount the dmg, verify the signatures, run the sidecars from it.
+          mnt="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg"
+          trap 'hdiutil detach "$mnt" || true' EXIT
+          codesign --verify --deep --strict --verbose=2 "$mnt/ClipCutter.app"
+          scripts/macos-smoke.sh "$mnt/ClipCutter.app"
 
       - name: Collect bundles
         env:
@@ -149,7 +173,7 @@ jobs:
         run: |
           mkdir -p dist-release
           find "target/$TARGET/release/bundle" -type f \
-            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
+            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.AppImage' \) \
             -exec cp {} dist-release/ \;
           ls -la dist-release
           test -n "$(ls -A dist-release)"
