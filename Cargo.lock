@@ -429,6 +429,7 @@ dependencies = [
  "cc-core",
  "cc-download",
  "fs4",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

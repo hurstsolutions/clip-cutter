@@ -108,8 +108,8 @@ fn start_job(
 ) -> Result<u64, String> {
     state.output_dirs.check(&request.output_dir)?;
     let mut checked = job::check_request(&request)?;
-    // check_request trims the folder; use the exact allowlisted path instead,
-    // so a picked folder whose name ends in a space is the one written to.
+    // Use the exact allowlisted path string (belt and braces: check_request no
+    // longer trims), so a picked folder whose name ends in a space is the one written to.
     checked.output_dir = PathBuf::from(&request.output_dir);
     // Fail fast on things the user can fix before anything is downloaded.
     cc_download::validate_url(&checked.url).map_err(|e| e.to_string())?;

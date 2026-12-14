@@ -130,6 +130,20 @@ fn newest_mtime(p: &Path, meta: &std::fs::Metadata) -> Option<SystemTime> {
     Some(t)
 }
 
+/// On unix, only entries owned by this process's user are ever removed, so running as root
+/// or with a shared temp folder never deletes another user's look-alike folders.
+#[cfg(unix)]
+fn owned_by_us(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_us(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// What a leftover entry is, if it is one of ours.
 #[derive(PartialEq)]
 enum Kind {
@@ -148,7 +162,7 @@ fn remove_if_stale(p: &Path, kind: Kind, older_than: Duration, now: SystemTime) 
         Kind::Dir => ft.is_dir(),
         Kind::File => ft.is_file(),
     };
-    if ft.is_symlink() || !right_kind {
+    if ft.is_symlink() || !right_kind || !owned_by_us(&meta) {
         return false;
     }
     let old = newest_mtime(p, &meta)
@@ -194,7 +208,9 @@ pub fn sweep_stale(
         }
     };
     sweep(temp_root, &|n| {
-        is_ours(n, "clipcutter-", 12, "").then_some(Kind::Dir)
+        // Job work folders, and cc-download's private yt-dlp temp folders (info/version runs).
+        (is_ours(n, "clipcutter-", 12, "") || is_ours(n, "clipcutter-ytdlp-", 12, ""))
+            .then_some(Kind::Dir)
     });
     for d in output_dirs {
         sweep(d, &|n| {
@@ -314,6 +330,9 @@ mod tests {
         let legacy = out.join(".ClipCutter-AbC123xyz789.part.mp4");
         std::fs::write(&legacy, b"p").unwrap();
         age(&legacy, 48 * hour);
+        let ytdlp_tmp = temp.join("clipcutter-ytdlp-Q1w2E3r4T5y6");
+        std::fs::create_dir(&ytdlp_tmp).unwrap();
+        age(&ytdlp_tmp, 48 * hour);
         let wt = out.join(".ClipCutter-write-test-abcd1234");
         std::fs::write(&wt, b"w").unwrap();
         age(&wt, 48 * hour);
@@ -350,7 +369,13 @@ mod tests {
             Duration::from_secs(24 * hour),
         );
         removed.sort();
-        let mut want = vec![work.clone(), part_dir.clone(), legacy.clone(), wt.clone()];
+        let mut want = vec![
+            work.clone(),
+            ytdlp_tmp.clone(),
+            part_dir.clone(),
+            legacy.clone(),
+            wt.clone(),
+        ];
         want.sort();
         assert_eq!(removed, want);
         for p in &want {
