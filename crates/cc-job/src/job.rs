@@ -540,7 +540,8 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
     });
     let cleanup = work.map(|w| {
         let path = w.path().to_path_buf();
-        w.close().or_else(|_| std::fs::remove_dir_all(&path))
+        w.close()
+            .or_else(|_| cc_download::remove_dir_all_retry(&path))
     });
     let outs: Vec<String> = outputs
         .iter()

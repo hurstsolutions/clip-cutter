@@ -16,7 +16,6 @@ use pipeline::{Sidecars, ToolPipeline};
 use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
 
 mod state;
-mod sweep_shim;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
 
@@ -180,9 +179,7 @@ const SWEEP_OLDER_THAN: std::time::Duration = std::time::Duration::from_secs(24 
 /// Remove what a crashed or killed run left behind. Runs on its own thread at startup.
 fn sweep_stale_files(app: &AppHandle) {
     let output_dirs: Vec<PathBuf> = default_dir(app).into_iter().collect();
-    // SWEEP: replace `sweep_shim::sweep_stale` with `cc_job::sweep_stale` and
-    // delete src/sweep_shim.rs once cc-job has it.
-    sweep_shim::sweep_stale(&std::env::temp_dir(), &output_dirs, SWEEP_OLDER_THAN);
+    let _ = cc_job::sweep_stale(&std::env::temp_dir(), &output_dirs, SWEEP_OLDER_THAN);
 }
 
 #[tauri::command]
