@@ -391,6 +391,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc-cli"
+version = "0.1.0"
+dependencies = [
+ "cc-core",
+ "cc-download",
+ "cc-job",
+ "tempfile",
+]
+
+[[package]]
 name = "cc-core"
 version = "0.1.0"
 dependencies = [
@@ -409,6 +419,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "cc-job"
+version = "0.1.0"
+dependencies = [
+ "cc-core",
+ "cc-download",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -450,13 +471,13 @@ version = "0.1.0"
 dependencies = [
  "cc-core",
  "cc-download",
+ "cc-job",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
- "tempfile",
 ]
 
 [[package]]

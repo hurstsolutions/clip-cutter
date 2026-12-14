@@ -1,0 +1,15 @@
+[package]
+name = "cc-job"
+description = "ClipCutter job runner (shared by the Tauri app and cc-cli)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cc-core = { path = "../cc-core" }
+cc-download = { path = "../cc-download" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+
+[dev-dependencies]
+serde_json = "1"

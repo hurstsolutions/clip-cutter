@@ -1,0 +1,295 @@
+//! End-to-end: cc-cli (the app's job runner + real pipeline) with real ffmpeg/ffprobe and a
+//! fake yt-dlp that "downloads" a local test video. Skips when ffmpeg/ffprobe are missing.
+//!
+//! Tools: `CC_FFMPEG` / `CC_FFPROBE`, else the sidecars in app/src-tauri/binaries for the
+//! host triple (`node scripts/fetch-sidecars.mjs`), else `ffmpeg` / `ffprobe` on PATH.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const URL: &str = "https://www.youtube.com/watch?v=AAAAAAAAAAA";
+const TITLE: &str = "E2E: test/video";
+const STEM: &str = "E2E test video";
+
+fn host_triple() -> Option<&'static str> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
+        ("x86_64", "macos") => Some("x86_64-apple-darwin"),
+        ("aarch64", "macos") => Some("aarch64-apple-darwin"),
+        _ => None,
+    }
+}
+
+fn runs(p: &Path) -> bool {
+    Command::new(p)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn tool(name: &str, env: &str) -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let candidates = [
+        std::env::var_os(env).map(PathBuf::from),
+        host_triple().map(|t| root.join(format!("app/src-tauri/binaries/{name}-{t}"))),
+        Some(PathBuf::from(name)),
+    ];
+    candidates.into_iter().flatten().find(|p| runs(p))
+}
+
+struct Env {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    dir: tempfile::TempDir,
+    src: PathBuf,
+}
+
+fn setup() -> Option<Env> {
+    setup_with(false)
+}
+
+/// `busy`: a 30 s 1280x720 testsrc2 video instead, which takes seconds to re-encode.
+fn setup_with(busy: bool) -> Option<Env> {
+    let (Some(ffmpeg), Some(ffprobe)) =
+        (tool("ffmpeg", "CC_FFMPEG"), tool("ffprobe", "CC_FFPROBE"))
+    else {
+        eprintln!("skipping: ffmpeg/ffprobe not found");
+        return None;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mp4");
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-v", "error", "-nostdin"]);
+    if busy {
+        cmd.args(["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=30"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=30",
+            ])
+            .args(["-map", "0:v", "-map", "1:a", "-t", "30"]);
+    } else {
+        // 20 s: black for 10 s, then white for 10 s, 640x360 30 fps, with a sine tone.
+        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=10"])
+            .args(["-f", "lavfi", "-i", "color=c=white:s=640x360:r=30:d=10"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=20",
+            ])
+            .args(["-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]"])
+            .args(["-map", "[v]", "-map", "2:a", "-t", "20"]);
+    }
+    let st = cmd
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .args(["-c:a", "aac"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success(), "making the test video failed");
+    Some(Env {
+        ffmpeg,
+        ffprobe,
+        dir,
+        src,
+    })
+}
+
+impl Env {
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    /// Run cc-cli; work folders go under `<tmp>/temp`, outputs under `<tmp>/<out>`.
+    fn cli(&self, out: &str, args: &[&str]) -> Output {
+        let temp = self.path("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-yt-dlp.sh");
+        let o = Command::new(env!("CARGO_BIN_EXE_cc-cli"))
+            .env("FAKE_SRC", &self.src)
+            .env("FAKE_TITLE", TITLE)
+            .args(["--url", URL, "--ytdlp"])
+            .arg(fake)
+            .arg("--ffmpeg")
+            .arg(&self.ffmpeg)
+            .arg("--ffprobe")
+            .arg(&self.ffprobe)
+            .arg("--temp")
+            .arg(&temp)
+            .arg("--out")
+            .arg(self.path(out))
+            .args(args)
+            .output()
+            .unwrap();
+        let empty: Vec<_> = std::fs::read_dir(&temp).unwrap().collect();
+        assert!(empty.is_empty(), "work folder left behind: {empty:?}");
+        o
+    }
+
+    fn outputs(&self, out: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.path(out))
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// (duration secs, video frame count)
+    fn probe(&self, f: &Path) -> (f64, u64) {
+        let o = Command::new(&self.ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+            .args(["-show_entries", "format=duration:stream=nb_read_packets"])
+            .args(["-of", "default=nw=1:nk=1"])
+            .arg(f)
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&o.stdout);
+        let mut it = s.split_whitespace();
+        let frames = it.next().unwrap().parse().unwrap();
+        let dur = it.next().unwrap().parse().unwrap();
+        (dur, frames)
+    }
+
+    /// Mean luma (0..255) of video frame `n`.
+    fn luma(&self, f: &Path, n: u32) -> f64 {
+        let o = Command::new(&self.ffmpeg)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(f)
+            .args(["-vf", &format!("select=eq(n\\,{n}),format=gray")])
+            .args(["-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(!o.stdout.is_empty(), "no frame {n}");
+        o.stdout.iter().map(|&b| f64::from(b)).sum::<f64>() / o.stdout.len() as f64
+    }
+}
+
+fn ok(o: &Output) -> String {
+    let s = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        o.status.success(),
+        "cc-cli failed: {s}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    s
+}
+
+#[test]
+fn joined_with_dissolves_and_fades() {
+    let Some(e) = setup() else { return };
+    // Out of order, `end`, white - black - white, 0.5 s dissolves, fade in/out.
+    let o = e.cli(
+        "out",
+        &[
+            "--ranges",
+            "0:12 - 0:14\\n3-5\n18 - end",
+            "--mode",
+            "joined",
+            "--between",
+            "--fade-in",
+            "--fade-out",
+            "--dissolve",
+            "0.5",
+        ],
+    );
+    let log = ok(&o);
+    assert!(log.contains("[process]") && log.contains("[done]"), "{log}");
+    assert_eq!(e.outputs("out"), [format!("{STEM} - edit.mp4")]);
+    let f = e.path("out").join(format!("{STEM} - edit.mp4"));
+    // 3 x 2 s - 2 x 0.5 s
+    let (dur, frames) = e.probe(&f);
+    assert!((dur - 5.0).abs() < 0.05, "duration {dur}");
+    assert_eq!(frames, 150);
+    let y = |n| e.luma(&f, n);
+    // format=gray gives full-range luma: black ~0, white ~255.
+    let (black, white) = (0.0, 255.0);
+    assert!(y(0) < black + 20.0, "fade in starts black: {}", y(0));
+    assert!((y(30) - white).abs() < 10.0, "white clip: {}", y(30));
+    // First dissolve runs 1.5..2.0 s; its middle (frame 52.5) is half white, half black.
+    let mid = (y(52) + y(53)) / 2.0;
+    assert!(
+        (mid - (black + white) / 2.0).abs() < 25.0,
+        "dissolve mid {mid}"
+    );
+    assert!((y(75) - black).abs() < 10.0, "black clip: {}", y(75));
+    assert!((y(120) - white).abs() < 10.0, "last clip: {}", y(120));
+    assert!(y(149) < black + 30.0, "fade out ends dark: {}", y(149));
+}
+
+#[test]
+fn separate_whole_and_name_collisions() {
+    let Some(e) = setup() else { return };
+    let args = [
+        "--ranges",
+        "18 - end\n0:01-0:02.5",
+        "--fade-in",
+        "--fade-out",
+    ];
+    ok(&e.cli("out", &args));
+    ok(&e.cli("out", &args));
+    ok(&e.cli("out", &[]));
+    assert_eq!(
+        e.outputs("out"),
+        [
+            format!("{STEM} - clip 01 (2).mp4"),
+            format!("{STEM} - clip 01.mp4"),
+            format!("{STEM} - clip 02 (2).mp4"),
+            format!("{STEM} - clip 02.mp4"),
+            format!("{STEM}.mp4"),
+        ]
+    );
+    let dur = |n: &str| e.probe(&e.path("out").join(n)).0;
+    assert!((dur(&format!("{STEM} - clip 01.mp4")) - 2.0).abs() < 0.05);
+    assert!((dur(&format!("{STEM} - clip 02 (2).mp4")) - 1.5).abs() < 0.05);
+    assert!((dur(&format!("{STEM}.mp4")) - 20.0).abs() < 0.05);
+}
+
+#[test]
+fn cancel_while_processing_leaves_nothing() {
+    let Some(e) = setup_with(true) else { return };
+    // One joined job; cancel once ffmpeg has reported some progress.
+    let o = e.cli(
+        "out",
+        &[
+            "--ranges",
+            "1-29\n0-5",
+            "--mode",
+            "joined",
+            "--between",
+            "--cancel-at",
+            "process:55",
+        ],
+    );
+    let log = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(3), "{log}");
+    assert!(
+        log.contains("cancel requested") && log.contains("[cancelled]"),
+        "{log}"
+    );
+    assert!(e.outputs("out").is_empty(), "{:?}", e.outputs("out"));
+}
+
+#[test]
+fn bad_range_is_an_error_without_output() {
+    let Some(e) = setup() else { return };
+    let o = e.cli("out", &["--ranges", "0:15 - 0:25"]);
+    let log = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{log}");
+    assert!(log.contains("after the end of the video"), "{log}");
+    assert!(e.outputs("out").is_empty());
+}

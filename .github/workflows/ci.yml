@@ -159,10 +159,10 @@ jobs:
       - name: Build app crate
         run: cargo build --manifest-path app/src-tauri/Cargo.toml --locked
 
-      - name: Test cc-core and cc-download (with ffmpeg on PATH)
+      - name: Test cc-core, cc-download, cc-job and cc-cli (with ffmpeg on PATH)
         run: |
           ffmpeg -hide_banner -version | head -n 1
-          cargo test --locked -p cc-core -p cc-download
+          cargo test --locked -p cc-core -p cc-download -p cc-job -p cc-cli
 
   audit:
     name: cargo audit
