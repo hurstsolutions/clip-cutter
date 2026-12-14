@@ -125,8 +125,11 @@ impl Pipeline for ToolPipeline {
         stem: &str,
         plan: &EditPlan,
         info: &MediaInfo,
+        work_dir: &Path,
     ) -> Result<Vec<FfmpegJob>, JobError> {
-        Ok(cc_core::build_jobs(input, out_dir, stem, plan, info)?)
+        Ok(cc_core::build_jobs(
+            input, out_dir, stem, plan, info, work_dir,
+        )?)
     }
 
     fn run(
@@ -134,7 +137,7 @@ impl Pipeline for ToolPipeline {
         job: &FfmpegJob,
         cancel: &Arc<AtomicBool>,
         on_progress: &mut dyn FnMut(f32),
-    ) -> Result<(), JobError> {
+    ) -> Result<PathBuf, JobError> {
         Ok(cc_core::run_ffmpeg(
             &self.tools.ffmpeg,
             job,

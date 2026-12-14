@@ -212,6 +212,10 @@ pub struct ProgressEvent {
     pub clip_count: Option<u32>,
     pub message: String,
     pub outputs: Vec<String>,
+    /// Final error events only: the raw tool output behind a short `message`, for a log or a
+    /// "details" disclosure. Not sent when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 /// Download covers 0..50 %.
@@ -358,6 +362,7 @@ pub trait Pipeline {
     fn parse_ranges(&self, text: &str, duration: Duration) -> Result<Vec<TimeRange>, JobError>;
     fn validate_plan(&self, plan: &EditPlan, info: &MediaInfo) -> Result<(), JobError>;
     fn file_stem(&self, title: &str, id: &str) -> String;
+    /// `work_dir` is the job's private work folder, for intermediate files.
     fn build_jobs(
         &self,
         input: &Path,
@@ -365,13 +370,16 @@ pub trait Pipeline {
         stem: &str,
         plan: &EditPlan,
         info: &MediaInfo,
+        work_dir: &Path,
     ) -> Result<Vec<FfmpegJob>, JobError>;
+    /// Returns the path actually written (it can differ from `job.output` if that name was
+    /// taken meanwhile).
     fn run(
         &self,
         job: &FfmpegJob,
         cancel: &Arc<AtomicBool>,
         on_progress: &mut dyn FnMut(f32),
-    ) -> Result<(), JobError>;
+    ) -> Result<PathBuf, JobError>;
 }
 
 /// Where a job runs and reports.
@@ -394,6 +402,7 @@ fn ev(id: u64, stage: Stage, percent: f64, message: impl Into<String>) -> Progre
         clip_count: None,
         message: message.into(),
         outputs: vec![],
+        details: None,
     }
 }
 
@@ -405,14 +414,94 @@ fn check_cancel(c: &AtomicBool) -> Result<(), JobError> {
     }
 }
 
+/// Longest error message shown in the UI.
+pub const MAX_MESSAGE_CHARS: usize = 300;
+/// Longest raw detail kept in [`ProgressEvent::details`].
+const MAX_DETAILS_CHARS: usize = 4000;
+
+/// Short plain-English text for common tool/OS failures found in `raw`.
+fn known_failure(raw: &str) -> Option<&'static str> {
+    let l = raw.to_ascii_lowercase();
+    let has = |pats: &[&str]| pats.iter().any(|p| l.contains(p));
+    Some(
+        if has(&[
+            "no space left on device",
+            "not enough space on the disk",
+            "disk full",
+            "os error 112",
+            "os error 28)",
+        ]) {
+            "There is not enough free disk space. Free up some space (or choose an output folder on another drive) and try again."
+        } else if has(&["read-only file system", "os error 30)"]) {
+            "The output folder is on a read-only drive. Choose another output folder."
+        } else if has(&[
+            "permission denied",
+            "access is denied",
+            "operation not permitted",
+            "os error 13)",
+            "os error 5)",
+            "os error 1)",
+        ]) {
+            "ClipCutter isn't allowed to write there. Choose another output folder (for example in Movies or Videos) and try again."
+        } else if has(&["hardware accelerated av1 decoding", "av1"])
+            && has(&[
+                "failed to get pixel format",
+                "hardware accelerated av1",
+                "function not implemented",
+            ])
+        {
+            "This video is in the AV1 format, which ClipCutter can't decode on this computer."
+        } else {
+            return None;
+        },
+    )
+}
+
+/// Cut `s` to at most `max` characters, ending in "…" when cut.
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// (message for the UI, raw details) for a failure: known failures get a short plain-English
+/// message and keep the raw text as details; others are shown capped at
+/// [`MAX_MESSAGE_CHARS`], with the full text as details when it was cut.
+pub fn user_error(raw: &str) -> (String, Option<String>) {
+    let raw = raw.trim();
+    let details = || Some(cap_chars(raw, MAX_DETAILS_CHARS));
+    if let Some(short) = known_failure(raw) {
+        return (short.to_string(), details());
+    }
+    // Keep the start of the message (it says what failed) on one line.
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let msg = cap_chars(&one_line, MAX_MESSAGE_CHARS);
+    let cut = msg != raw;
+    (msg, if cut { details() } else { None })
+}
+
 /// Run one job to the end and return the final event (done / error / cancelled),
 /// which the caller emits after releasing the job slot. Non-final events go
-/// through `env.emit`. The work folder is always removed before returning.
+/// through `env.emit`. The work folder is always removed before returning, and a
+/// panic anywhere in the steps becomes an error event (so the caller still frees the slot).
 pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> ProgressEvent {
     let id = env.id;
     let mut outputs: Vec<PathBuf> = Vec::new();
     let mut work: Option<tempfile::TempDir> = None;
-    let res = run_steps(p, req, env, &mut work, &mut outputs);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_steps(p, req, env, &mut work, &mut outputs)
+    }))
+    .unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(JobError::Failed(format!("Internal error: {what}")))
+    });
     let cleanup = work.map(|w| {
         let path = w.path().to_path_buf();
         w.close().or_else(|_| std::fs::remove_dir_all(&path))
@@ -432,7 +521,13 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
             ev(id, Stage::Done, 100.0, msg)
         }
         Err(JobError::Cancelled) => ev(id, Stage::Cancelled, 0.0, "Cancelled."),
-        Err(JobError::Failed(m)) => ev(id, Stage::Error, 0.0, m),
+        Err(JobError::Failed(m)) => {
+            let (msg, details) = user_error(&m);
+            ProgressEvent {
+                details,
+                ..ev(id, Stage::Error, 0.0, msg)
+            }
+        }
     };
     if let Some(Err(e)) = cleanup {
         if last.stage == Stage::Done {
@@ -442,6 +537,18 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
     }
     last.outputs = outs;
     last
+}
+
+/// Create and delete a small hidden file, so an unwritable folder fails before the download.
+pub fn check_writable(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = tempfile::Builder::new()
+        .prefix(".ClipCutter-write-test-")
+        .rand_bytes(8)
+        .tempfile_in(dir)?;
+    f.write_all(b"ClipCutter")?;
+    f.as_file().sync_all()?;
+    f.close()
 }
 
 fn run_steps(
@@ -467,6 +574,8 @@ fn run_steps(
 
     std::fs::create_dir_all(&req.output_dir)
         .map_err(|e| JobError::Failed(format!("Cannot create the output folder: {e}")))?;
+    check_writable(&req.output_dir)
+        .map_err(|e| JobError::Failed(format!("Can't write to the output folder: {e}")))?;
     let dir = crate::paths::private_work_dir(&env.temp_parent)
         .map_err(|e| JobError::Failed(format!("Cannot create a temporary folder: {e}")))?;
     let work_path = dir.path().to_path_buf();
@@ -499,7 +608,7 @@ fn run_steps(
     let plan = make_plan(req, ranges);
     p.validate_plan(&plan, &media)?;
     let stem = p.file_stem(&info.title, &info.id);
-    let jobs = p.build_jobs(&input, &req.output_dir, &stem, &plan, &media)?;
+    let jobs = p.build_jobs(&input, &req.output_dir, &stem, &plan, &media, &work_path)?;
     let n = jobs.len();
     for (i, job) in jobs.iter().enumerate() {
         check_cancel(&cancel)?;
@@ -519,10 +628,10 @@ fn run_steps(
         {
             let emit = &mut *env.emit;
             let mut on = |f: f32| send(mk(process_percent(i, n, f)), emit);
-            p.run(job, &cancel, &mut on)?;
+            let written = p.run(job, &cancel, &mut on)?;
+            (env.on_output)(&written);
+            outputs.push(written);
         }
-        (env.on_output)(&job.output);
-        outputs.push(job.output.clone());
     }
     Ok(())
 }
@@ -753,6 +862,7 @@ mod tests {
     struct Fake {
         fail_at: Option<&'static str>,
         cancel_at: Option<&'static str>,
+        panic_at: Option<&'static str>,
         clips: usize,
         work_dirs: RefCell<Vec<PathBuf>>,
         plan: RefCell<Option<EditPlan>>,
@@ -761,6 +871,9 @@ mod tests {
 
     impl Fake {
         fn step(&self, name: &'static str, cancel: &Arc<AtomicBool>) -> Result<(), JobError> {
+            if self.panic_at == Some(name) {
+                panic!("{name} exploded");
+            }
             if self.cancel_at == Some(name) {
                 cancel.store(true, Ordering::SeqCst);
                 return Err(JobError::Cancelled);
@@ -840,10 +953,19 @@ mod tests {
             stem: &str,
             _: &EditPlan,
             _: &MediaInfo,
+            work: &Path,
         ) -> Result<Vec<FfmpegJob>, JobError> {
+            assert!(work.is_dir(), "build gets the job's work folder");
+            assert_eq!(
+                Some(work),
+                self.work_dirs.borrow().last().map(|p| p.as_path())
+            );
             self.step("build", &Arc::new(AtomicBool::new(false)))?;
             Ok((1..=self.clips)
                 .map(|i| FfmpegJob {
+                    prepare: vec![],
+                    work: None,
+                    files: vec![],
                     args: vec![],
                     output: out.join(format!("{stem} - clip {i:02}.mp4")),
                     expected_duration: Duration::from_secs(10),
@@ -855,13 +977,17 @@ mod tests {
             job: &FfmpegJob,
             c: &Arc<AtomicBool>,
             on: &mut dyn FnMut(f32),
-        ) -> Result<(), JobError> {
+        ) -> Result<PathBuf, JobError> {
             on(0.5);
             on(1.0);
             if job.output.to_string_lossy().contains("clip 02") {
                 self.step("run2", c)?;
             }
-            Ok(())
+            // The name was taken meanwhile: run writes "(2)" instead.
+            if job.output.to_string_lossy().contains("clip 03") {
+                return Ok(job.output.with_file_name("Title - clip 03 (2).mp4"));
+            }
+            Ok(job.output.clone())
         }
     }
 
@@ -917,6 +1043,10 @@ mod tests {
         assert_eq!(o.last.percent, 100.0);
         assert_eq!(o.last.outputs.len(), 3);
         assert_eq!(o.registered.len(), 3);
+        // The path run() actually wrote is reported and registered.
+        assert!(o.last.outputs[2].ends_with("Title - clip 03 (2).mp4"));
+        assert!(o.registered[2].ends_with("Title - clip 03 (2).mp4"));
+        assert_eq!(o.last.details, None);
         assert!(o.last.message.contains("3 files"));
         assert!(o
             .events
@@ -997,6 +1127,135 @@ mod tests {
             assert_eq!(o.last.stage, Stage::Cancelled, "{step}");
             assert!(only_out_dir_left(&o), "{step}");
         }
+    }
+
+    #[test]
+    fn runner_panic_becomes_error_event_and_cleans_up() {
+        // Security L1: the caller gets a final event (and so frees the job slot).
+        for step in ["info", "download", "build", "run2"] {
+            let mut f = Fake {
+                clips: 2,
+                panic_at: Some(step),
+                ..Default::default()
+            };
+            let o = run_fake(&mut f);
+            assert_eq!(o.last.stage, Stage::Error, "{step}");
+            assert!(
+                o.last.message.contains("Internal error"),
+                "{}",
+                o.last.message
+            );
+            assert!(o.last.message.contains(&format!("{step} exploded")));
+            assert!(only_out_dir_left(&o), "{step}: temp dir left behind");
+        }
+        // With the slot, as the app uses it.
+        let slot = JobSlot::default();
+        let (id, _) = slot.try_start().unwrap();
+        let mut f = Fake {
+            clips: 1,
+            panic_at: Some("probe"),
+            ..Default::default()
+        };
+        let last = run_fake(&mut f).last;
+        slot.finish(id);
+        assert!(last.stage.is_final());
+        assert!(!slot.is_busy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_output_folder_fails_before_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_parent = tempfile::tempdir().unwrap();
+        let out = temp_parent.path().join("ro");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // root can write anyway; nothing to test then.
+        if check_writable(&out).is_ok() {
+            return;
+        }
+        let f = Fake {
+            clips: 1,
+            ..Default::default()
+        };
+        let mut r = req();
+        r.output_dir = out.to_string_lossy().into_owned();
+        let checked = check_request(&r).unwrap();
+        let mut events = vec![];
+        let mut emit = |e: ProgressEvent| events.push(e);
+        let mut on_output = |_: &Path| {};
+        let mut env = JobEnv {
+            id: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
+            temp_parent: temp_parent.path().to_path_buf(),
+            emit: &mut emit,
+            on_output: &mut on_output,
+        };
+        let last = run_job(&f, &checked, &mut env);
+        assert_eq!(last.stage, Stage::Error);
+        assert!(f.work_dirs.borrow().is_empty(), "nothing downloaded");
+        assert!(events.iter().all(|e| e.stage != Stage::Download));
+        assert!(last.message.len() <= 300 * 4);
+        assert!(
+            last.details
+                .as_deref()
+                .unwrap_or(&last.message)
+                .contains("Can't write to the output folder"),
+            "{last:?}"
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn check_writable_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        check_writable(d.path()).unwrap();
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        assert!(check_writable(&d.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn user_errors_are_short_and_plain() {
+        let cases = [
+            ("ffmpeg failed: [out#0/mp4 @ 0x1] Error writing trailer: No space left on device", "disk space"),
+            ("ffmpeg failed: Error opening output /x.mp4: Permission denied", "isn't allowed"),
+            ("Can't write to the output folder: Access is denied. (os error 5)", "isn't allowed"),
+            ("Can't write to the output folder: Read-only file system (os error 30)", "read-only"),
+            (
+                "ffmpeg failed: [av1 @ 0x7f] Your platform doesn't support hardware accelerated AV1 decoding.\n[av1 @ 0x7f] Failed to get pixel format.",
+                "AV1",
+            ),
+        ];
+        for (raw, want) in cases {
+            let (msg, details) = user_error(raw);
+            assert!(msg.contains(want), "{raw} -> {msg}");
+            assert_eq!(details.as_deref(), Some(raw));
+        }
+        // Unknown short errors pass through unchanged.
+        assert_eq!(
+            user_error("Clip 2 is too short."),
+            ("Clip 2 is too short.".into(), None)
+        );
+        // Long ones are capped, with the full text as details.
+        let long = format!("ffmpeg failed: {}", "x".repeat(2000));
+        let (msg, details) = user_error(&long);
+        assert!(msg.chars().count() <= MAX_MESSAGE_CHARS && msg.ends_with('…'));
+        assert_eq!(details.unwrap(), long);
+        let multi = "ffmpeg failed: line one\n[x] line two";
+        assert_eq!(user_error(multi).0, "ffmpeg failed: line one [x] line two");
+    }
+
+    #[test]
+    fn error_event_carries_details() {
+        let mut f = Fake {
+            clips: 1,
+            fail_at: Some("probe"),
+            ..Default::default()
+        };
+        let o = run_fake(&mut f);
+        assert_eq!(o.last.message, "probe broke");
+        let json = serde_json::to_value(&o.last).unwrap();
+        assert!(json.get("details").is_none(), "no details key when empty");
     }
 
     #[test]

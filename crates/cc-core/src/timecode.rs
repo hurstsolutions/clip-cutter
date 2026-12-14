@@ -8,8 +8,9 @@ const MAX_FIRST_FIELD_DIGITS: usize = 7;
 
 /// Parse one timecode: `SS`, `SS.sss`, `M:SS`, `MM:SS.sss`, `H:MM:SS`, `H:MM:SS.sss`.
 ///
-/// The first field may be any size (`90` is 90 s, `75:00` is 75 min). Later fields must be two
-/// digits and below 60. At most three decimals (millisecond precision).
+/// The first field may be any size (`90` is 90 s, `75:00` is 75 min). Later fields have one or
+/// two digits and are below 60 (`1:2:3` is 1:02:03). At most three decimals (millisecond
+/// precision); the whole part may be left out (`.5`) and a trailing point is allowed (`10.`).
 pub fn parse_timecode(s: &str) -> Result<Duration, CoreError> {
     let t = s.trim();
     let bad = |why: &str| CoreError::BadTimecode(format!("\"{t}\" is not a valid time: {why}"));
@@ -23,17 +24,22 @@ pub fn parse_timecode(s: &str) -> Result<Duration, CoreError> {
     let millis = match frac {
         None => 0,
         Some(f) => {
-            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(bad("expected digits after the decimal point"));
             }
             if f.len() > 3 {
                 return Err(bad("use at most 3 decimals (milliseconds)"));
+            }
+            if f.is_empty() && main.is_empty() {
+                return Err(bad("expected a number like 75, 1:15 or 1:02:03.5"));
             }
             // Pad to three digits: ".5" is 500 ms.
             let padded = format!("{f:0<3}");
             padded.parse::<u64>().map_err(|_| bad("bad decimals"))?
         }
     };
+    // ".5": no whole part means zero seconds.
+    let main = if main.is_empty() { "0" } else { main };
     let fields: Vec<&str> = main.split(':').collect();
     if fields.len() > 3 {
         return Err(bad("use at most H:MM:SS"));
@@ -54,8 +60,8 @@ pub fn parse_timecode(s: &str) -> Result<Duration, CoreError> {
             }
             field.parse().map_err(|_| bad("value is too large"))?
         } else {
-            if field.len() != 2 {
-                return Err(bad(&format!("{unit_name} must have two digits")));
+            if field.len() > 2 {
+                return Err(bad(&format!("{unit_name} must have one or two digits")));
             }
             let v: u64 = field.parse().map_err(|_| bad("bad number"))?;
             if v >= 60 {
@@ -136,14 +142,22 @@ mod tests {
         assert_eq!(parse_timecode("10:00:00").unwrap(), ms(36_000_000));
         assert_eq!(parse_timecode("  3:00  ").unwrap(), ms(180_000));
         assert_eq!(parse_timecode("0:59.999").unwrap(), ms(59_999));
+        // QA #11: single-digit fields, ".5", trailing point.
+        assert_eq!(parse_timecode("1:2:3").unwrap(), ms(3_723_000));
+        assert_eq!(parse_timecode("1:5").unwrap(), ms(65_000));
+        assert_eq!(parse_timecode("0:5.25").unwrap(), ms(5_250));
+        assert_eq!(parse_timecode(".5").unwrap(), ms(500));
+        assert_eq!(parse_timecode("5.").unwrap(), ms(5_000));
+        assert_eq!(parse_timecode("0:10.").unwrap(), ms(10_000));
+        assert_eq!(parse_timecode("1:02:03.").unwrap(), ms(3_723_000));
     }
 
     #[test]
     fn rejects_bad_input() {
         for s in [
-            "", " ", "abc", "1:60", "1:5", "1:005", "60:60", "1:2:3:4", "1:00:60", "1:60:00",
-            "1.2345", "5.", ".5", "-5", "+5", "1:", ":30", "1::30", "1.5:30", "1 30", "1e3", "٣",
-            "12345678", "1:30.", "end",
+            "", " ", "abc", "1:60", "1:005", "60:60", "1:2:3:4", "1:00:60", "1:60:00", "1.2345",
+            ".", "..5", "5..", "1.2.3", "-5", "+5", "1:", ":30", "1::30", "1.5:30", "1 30", "1e3",
+            "٣", "12345678", "end", ":.5", "1:.5", ". 5",
         ] {
             assert!(parse_timecode(s).is_err(), "accepted {s:?}");
         }

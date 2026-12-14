@@ -228,7 +228,8 @@ fn joined_with_dissolves_and_fades() {
     );
     assert!((y(75) - black).abs() < 10.0, "black clip: {}", y(75));
     assert!((y(120) - white).abs() < 10.0, "last clip: {}", y(120));
-    assert!(y(149) < black + 30.0, "fade out ends dark: {}", y(149));
+    // QA #6: the fade out reaches black on the last frame.
+    assert!(y(149) < black + 3.0, "fade out ends black: {}", y(149));
 }
 
 #[test]
@@ -292,4 +293,71 @@ fn bad_range_is_an_error_without_output() {
     assert_eq!(o.status.code(), Some(1), "{log}");
     assert!(log.contains("after the end of the video"), "{log}");
     assert!(e.outputs("out").is_empty());
+}
+
+#[test]
+fn relaxed_grammar_and_end_clamped_to_real_duration() {
+    let Some(e) = setup() else { return };
+    // U+2212 minus as separator, ".5" and "0:2." forms, single-digit fields, and an end 0.4 s
+    // past the real 20 s (YouTube's rounded duration): clamped, not an error.
+    let o = e.cli(
+        "out",
+        &["--ranges", "0:0:18 \u{2212} 20.4\n.5 - 0:2.", "--fade-out"],
+    );
+    let log = ok(&o);
+    assert!(log.contains("[done]"), "{log}");
+    let f1 = e.path("out").join(format!("{STEM} - clip 01.mp4"));
+    let f2 = e.path("out").join(format!("{STEM} - clip 02.mp4"));
+    let (d1, n1) = e.probe(&f1);
+    let (d2, n2) = e.probe(&f2);
+    assert!((d1 - 2.0).abs() < 0.05 && n1 == 60, "{d1} {n1}");
+    assert!((d2 - 1.5).abs() < 0.05 && n2 == 45, "{d2} {n2}");
+    assert!(e.luma(&f1, 59) < 3.0);
+    // More than 0.5 s past the end is still an error.
+    let o = e.cli("out2", &["--ranges", "18 - 20.6"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(e.outputs("out2").is_empty());
+}
+
+#[test]
+fn joined_many_ranges_with_dissolves() {
+    let Some(e) = setup() else { return };
+    // 20 ranges: the multi-pass joiner keeps exact length and leaves no temp files.
+    let ranges: String = (0..20)
+        .map(|k| format!("{}-{}\\n", k % 18, k % 18 + 2))
+        .collect();
+    let o = e.cli(
+        "out",
+        &[
+            "--ranges",
+            &ranges,
+            "--mode",
+            "joined",
+            "--between",
+            "--fade-in",
+            "--fade-out",
+            "--dissolve",
+            "0.4",
+        ],
+    );
+    let log = ok(&o);
+    let mut last = 0.0;
+    for l in log.lines().filter(|l| l.starts_with("[process]")) {
+        let pct: f64 = l[9..]
+            .trim_start()
+            .split('%')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pct >= last, "progress went back: {l}");
+        last = pct;
+    }
+    let f = e.path("out").join(format!("{STEM} - edit.mp4"));
+    let (dur, frames) = e.probe(&f);
+    // 20 x 2 s - 19 x 0.4 s = 32.4 s
+    assert_eq!(frames, 20 * 60 - 19 * 12);
+    assert!((dur - 32.4).abs() < 0.05, "{dur}");
+    assert_eq!(e.outputs("out"), [format!("{STEM} - edit.mp4")]);
 }

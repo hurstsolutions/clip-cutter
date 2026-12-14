@@ -14,7 +14,8 @@
 //! `--cancel-at` requests cancel (like the app's Cancel button) as soon as a
 //! progress event of that stage at or above PERCENT is seen (for testing).
 //!
-//! Prints one line per progress event, then `output: <path>` per file.
+//! Prints one line per progress event, then `details: <raw error>` if any, then
+//! `output: <path>` per file.
 //! Exit status: 0 done, 1 error, 2 bad arguments, 3 cancelled.
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -214,6 +215,9 @@ fn main() -> ExitCode {
     };
     let last = job::run_job(&pipeline, &checked, &mut env);
     println!("{}", line(&last));
+    if let Some(d) = &last.details {
+        println!("details: {d}");
+    }
     for o in &last.outputs {
         println!("output: {o}");
     }
