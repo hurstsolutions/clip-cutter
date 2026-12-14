@@ -305,7 +305,10 @@ fn error_mapping() {
         e => panic!("{e:?}"),
     }
     match map_error("ERROR: unable to download video data: HTTP Error 403: Forbidden") {
-        DlError::Ytdlp(m) => assert!(m.contains("403") && m.contains("Updating yt-dlp")),
+        DlError::Ytdlp(m) => assert_eq!(
+            m,
+            "unable to download video data: HTTP Error 403: Forbidden. Updating yt-dlp often fixes this."
+        ),
         e => panic!("{e:?}"),
     }
     assert_eq!(

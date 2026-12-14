@@ -324,10 +324,11 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
         "Unable to extract",
         "nsig extraction failed",
     ]) {
-        return DlError::Ytdlp(format!(
-            "{} Updating yt-dlp often fixes this.",
-            last_error_line(stderr)
-        ));
+        let mut msg = last_error_line(stderr);
+        if !msg.ends_with(['.', '!', '?']) {
+            msg.push('.');
+        }
+        return DlError::Ytdlp(format!("{msg} Updating yt-dlp often fixes this."));
     }
     DlError::Ytdlp(last_error_line(stderr))
 }
