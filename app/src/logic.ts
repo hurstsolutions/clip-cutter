@@ -116,11 +116,18 @@ export interface RangesSummary {
   error: boolean;
 }
 
-export function rangesSummary(rangesText: string, check: RangesCheck | null): RangesSummary {
+export const LENGTH_UNKNOWN = "Length unknown — ranges will be checked after download";
+
+/**
+ * `lengthKnown` false: yt-dlp reported no duration (premieres, some former
+ * live streams), so `check` was a syntax-only check and `end` has no real value.
+ */
+export function rangesSummary(rangesText: string, check: RangesCheck | null, lengthKnown = true): RangesSummary {
   if (rangesText.trim() === "") return { text: "No ranges: the whole video will be saved.", error: false };
   if (!check) return { text: "Checking…", error: false };
   if (!check.ok) return { text: check.error || "These ranges are not valid.", error: true };
   const n = check.ranges.length;
+  if (!lengthKnown) return { text: `${n} ${n === 1 ? "range" : "ranges"}. ${LENGTH_UNKNOWN}.`, error: false };
   const total = check.ranges.reduce((acc, r) => acc + Math.max(0, r.end - r.start), 0);
   return { text: `${n} ${n === 1 ? "range" : "ranges"}, total ${formatDuration(total)}`, error: false };
 }

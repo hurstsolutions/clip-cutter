@@ -119,6 +119,14 @@ describe("rangesSummary", () => {
     });
     expect(rangesSummary("x", null).text).toBe("Checking…");
   });
+  it("does not show a total when the length is unknown", () => {
+    const ok = { ok: true, ranges: [{ start: 60, end: 360000 }], error: null };
+    expect(rangesSummary("1:00 - end", ok, false)).toEqual({
+      text: "1 range. Length unknown — ranges will be checked after download.",
+      error: false,
+    });
+    expect(rangesSummary("x", { ok: false, ranges: [], error: "bad" }, false).error).toBe(true);
+  });
 });
 
 describe("formatProgress", () => {

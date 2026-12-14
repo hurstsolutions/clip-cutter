@@ -4,7 +4,7 @@ pub use cc_job::{job, paths};
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -13,15 +13,26 @@ use tauri_plugin_dialog::DialogExt;
 use job::{JobRequest, JobSlot, RangesCheck, VideoInfoDto};
 use paths::OutputRegistry;
 use pipeline::{Sidecars, ToolPipeline};
+use state::{OutputDirs, ToolCache};
+
+mod state;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
+
+/// Placeholder length for a syntax-only range check when the real length is
+/// not known yet (before the download, or when yt-dlp reports none): `end`
+/// resolves to it. The job checks the ranges again against the downloaded video.
+const UNKNOWN_LENGTH: std::time::Duration = std::time::Duration::from_secs(100 * 3600);
 
 #[derive(Default)]
 struct AppState {
     slot: Arc<JobSlot>,
     outputs: Arc<OutputRegistry>,
-    /// Serialises yt-dlp updates with each other.
-    updating: std::sync::Mutex<()>,
+    output_dirs: OutputDirs,
+    tools: ToolCache,
+    /// Held while yt-dlp is updated, while the sidecars are located (which can
+    /// rewrite the updatable yt-dlp copy) and while start_job reserves the slot.
+    updating: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -31,12 +42,23 @@ struct ToolVersions {
     ffmpeg: Option<String>,
 }
 
-fn sidecars(app: &AppHandle) -> Result<Sidecars, String> {
+fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("cannot find the app data folder: {e}"))?;
     Sidecars::locate(&paths::exe_dir()?, &data_dir)
+}
+
+/// The sidecars, located on first use (normally already at startup). Blocks
+/// while a yt-dlp update runs if they are not cached yet: call it off the main thread.
+fn sidecars(app: &AppHandle) -> Result<Sidecars, String> {
+    let st = app.state::<AppState>();
+    if let Some(t) = st.tools.cached() {
+        return Ok(t);
+    }
+    let guard = st.updating.lock().unwrap_or_else(|e| e.into_inner());
+    st.tools.get_or_locate(&guard, || locate_sidecars(app))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -48,8 +70,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 #[tauri::command]
 async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String> {
     let url = cc_download::validate_url(&url).map_err(|e| e.to_string())?;
-    let tools = sidecars(&app)?;
     blocking(move || {
+        let tools = sidecars(&app)?;
         let never = Arc::new(AtomicBool::new(false));
         cc_download::fetch_info(&tools.ytdlp, tools.deno.as_deref(), &url, &never)
             .map(|v| job::video_info_dto(&v))
@@ -58,8 +80,9 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
     .await?
 }
 
-#[tauri::command]
-fn check_ranges(text: String, duration_secs: f64) -> RangesCheck {
+/// Ranges against the video length; with an unknown length (`durationSecs`
+/// 0 or missing from yt-dlp) only the syntax is checked.
+fn ranges_for(text: &str, duration_secs: f64) -> RangesCheck {
     if text.len() > job::MAX_RANGES_TEXT_LEN {
         return RangesCheck {
             ok: false,
@@ -67,10 +90,13 @@ fn check_ranges(text: String, duration_secs: f64) -> RangesCheck {
             error: Some("The ranges text is too long.".into()),
         };
     }
-    job::ranges_check(cc_core::parse_ranges(
-        &text,
-        job::duration_from_secs(duration_secs),
-    ))
+    let duration = job::duration_from_secs(duration_secs).unwrap_or(UNKNOWN_LENGTH);
+    job::ranges_check(cc_core::parse_ranges(text, Some(duration)))
+}
+
+#[tauri::command]
+fn check_ranges(text: String, duration_secs: f64) -> RangesCheck {
+    ranges_for(&text, duration_secs)
 }
 
 #[tauri::command]
@@ -79,45 +105,50 @@ fn start_job(
     state: State<'_, AppState>,
     request: JobRequest,
 ) -> Result<u64, String> {
+    state.output_dirs.check(&request.output_dir)?;
     let checked = job::check_request(&request)?;
     // Fail fast on things the user can fix before anything is downloaded.
     cc_download::validate_url(&checked.url).map_err(|e| e.to_string())?;
-    // Syntax check only: the real length is not known yet, so `end` resolves against a
-    // placeholder; the job checks the ranges again against the downloaded video.
-    cc_core::parse_ranges(
-        &checked.ranges_text,
-        Some(std::time::Duration::from_secs(100 * 3600)),
-    )
-    .map_err(|e| e.to_string())?;
-    let tools = sidecars(&app)?;
+    // Syntax check only: the real length is not known yet.
+    cc_core::parse_ranges(&checked.ranges_text, Some(UNKNOWN_LENGTH)).map_err(|e| e.to_string())?;
 
-    let _no_update = state
+    let no_update = state
         .updating
         .try_lock()
         .map_err(|_| "Wait for the yt-dlp update to finish.".to_string())?;
+    let tools = state
+        .tools
+        .get_or_locate(&no_update, || locate_sidecars(&app))?;
     let (id, cancel) = state.slot.try_start()?;
+    drop(no_update);
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("clipcutter-job-{id}"))
         .spawn(move || {
-            let pipeline = ToolPipeline { tools };
             let emitter = app.clone();
-            let mut emit = |e: job::ProgressEvent| {
-                let _ = emitter.emit(PROGRESS_EVENT, e);
-            };
-            let mut on_output = |p: &std::path::Path| outputs.add(p);
-            let mut env = job::JobEnv {
+            state::run_guarded(
+                &slot,
                 id,
-                cancel,
-                temp_parent: std::env::temp_dir(),
-                emit: &mut emit,
-                on_output: &mut on_output,
-            };
-            let last = job::run_job(&pipeline, &checked, &mut env);
-            // Free the slot first so the UI can start the next job as soon as it sees this event.
-            slot.finish(id);
-            let _ = app.emit(PROGRESS_EVENT, last);
+                || {
+                    let pipeline = ToolPipeline { tools };
+                    let mut emit = |e: job::ProgressEvent| {
+                        let _ = emitter.emit(PROGRESS_EVENT, e);
+                    };
+                    let mut on_output = |p: &std::path::Path| outputs.add(p);
+                    let mut env = job::JobEnv {
+                        id,
+                        cancel,
+                        temp_parent: std::env::temp_dir(),
+                        emit: &mut emit,
+                        on_output: &mut on_output,
+                    };
+                    job::run_job(&pipeline, &checked, &mut env)
+                },
+                |last| {
+                    let _ = app.emit(PROGRESS_EVENT, last);
+                },
+            );
         });
     if let Err(e) = spawned {
         state.slot.finish(id);
@@ -134,9 +165,11 @@ fn cancel_job(state: State<'_, AppState>, job_id: u64) {
 #[tauri::command]
 fn default_output_dir(app: AppHandle) -> Result<String, String> {
     let p = app.path();
-    paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
+    let dir = paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
         .map(|d| d.to_string_lossy().into_owned())
-        .ok_or_else(|| "Cannot find your Videos folder.".to_string())
+        .ok_or_else(|| "Cannot find your Videos folder.".to_string())?;
+    app.state::<AppState>().output_dirs.allow(&dir);
+    Ok(dir)
 }
 
 #[tauri::command]
@@ -149,10 +182,14 @@ async fn pick_output_dir(app: AppHandle) -> Result<Option<String>, String> {
         .blocking_pick_folder();
     match picked {
         None => Ok(None),
-        Some(fp) => fp
-            .into_path()
-            .map(|p| Some(p.to_string_lossy().into_owned()))
-            .map_err(|e| e.to_string()),
+        Some(fp) => {
+            let dir = fp
+                .into_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?;
+            app.state::<AppState>().output_dirs.allow(&dir);
+            Ok(Some(dir))
+        }
     }
 }
 
@@ -167,32 +204,49 @@ fn reveal_output(state: State<'_, AppState>, path: String) -> Result<(), String>
 
 #[tauri::command]
 async fn tool_versions(app: AppHandle) -> Result<ToolVersions, String> {
-    let tools = sidecars(&app)?;
-    blocking(move || ToolVersions {
-        yt_dlp: cc_download::ytdlp_version(&tools.ytdlp).ok(),
-        ffmpeg: pipeline::ffmpeg_version(&tools.ffmpeg),
+    blocking(move || {
+        let tools = sidecars(&app)?;
+        let st = app.state::<AppState>();
+        Ok(ToolVersions {
+            yt_dlp: st
+                .tools
+                .ytdlp_version(|| cc_download::ytdlp_version(&tools.ytdlp).ok()),
+            ffmpeg: st
+                .tools
+                .ffmpeg_version(|| pipeline::ffmpeg_version(&tools.ffmpeg)),
+        })
     })
-    .await
+    .await?
 }
 
 #[tauri::command]
 async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
-    let tools = sidecars(&app)?;
-    if !tools.ytdlp_updatable {
-        return Err("yt-dlp cannot be updated: the app data folder is not writable.".into());
-    }
-    let app2 = app.clone();
     blocking(move || {
-        let st = app2.state::<AppState>();
-        // start_job holds this lock while it reserves the job slot, so the two cannot race.
-        let _guard = st
+        let st = app.state::<AppState>();
+        // start_job holds this lock while it reserves the job slot, so the two cannot race;
+        // locating the sidecars (which may rewrite the yt-dlp copy) holds it too.
+        let guard = st
             .updating
             .try_lock()
             .map_err(|_| "An update is already running.".to_string())?;
         if st.slot.is_busy() {
             return Err("Wait for the current job to finish before updating yt-dlp.".to_string());
         }
-        cc_download::update_ytdlp(&tools.ytdlp).map_err(|e| e.to_string())
+        let tools = st.tools.get_or_locate(&guard, || locate_sidecars(&app))?;
+        if !tools.ytdlp_updatable {
+            return Err("yt-dlp cannot be updated: the app data folder is not writable.".into());
+        }
+        match cc_download::update_ytdlp(&tools.ytdlp) {
+            Ok(v) => {
+                st.tools.set_ytdlp_version(Some(v.clone()));
+                Ok(v)
+            }
+            Err(e) => {
+                // The copy may be broken now: locate (and re-copy) again next time.
+                st.tools.invalidate();
+                Err(e.to_string())
+            }
+        }
     })
     .await?
 }
@@ -201,6 +255,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(|app| {
+            // Locate the sidecars and prepare the updatable yt-dlp copy once, off the main thread.
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("clipcutter-sidecars".into())
+                .spawn(move || {
+                    let _ = sidecars(&handle);
+                })?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             video_info,
             check_ranges,
@@ -214,4 +278,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipCutter");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_with_unknown_length_are_checked_for_syntax_only() {
+        // yt-dlp reported no duration: the UI sends 0.
+        let r = ranges_for("1:00 - end\n0:10 - 0:20", 0.0);
+        assert!(r.ok, "{:?}", r.error);
+        assert_eq!(r.ranges.len(), 2);
+        assert!(!ranges_for("1:00 - 0:30", 0.0).ok);
+        assert!(!ranges_for("nonsense", f64::NAN).ok);
+        // A known length still bounds the ranges.
+        let r = ranges_for("1:00 - 5:00", 120.0);
+        assert!(!r.ok);
+        assert!(ranges_for("1:00 - end", 120.0).ok);
+        assert!(!ranges_for(&"1".repeat(job::MAX_RANGES_TEXT_LEN + 1), 0.0).ok);
+    }
 }

@@ -3,6 +3,7 @@ import type { Api } from "./api";
 import { errorText } from "./api";
 import {
   JobTracker,
+  LENGTH_UNKNOWN,
   buildRequest,
   controlStates,
   fileName,
@@ -105,7 +106,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.update.disabled = !c.update;
     el.load.textContent = state.loading ? "Loading…" : "Load";
     el.folder.textContent = state.outputDir || "–";
-    const sum = rangesSummary(state.rangesText, state.ranges);
+    const sum = rangesSummary(state.rangesText, state.ranges, state.video?.durationSecs != null);
     el.rangesStatus.textContent = state.video || state.rangesText.trim() === "" ? sum.text : "Load a video to check the ranges.";
     el.rangesStatus.classList.toggle("error", sum.error);
     el.ranges.setAttribute("aria-invalid", sum.error ? "true" : "false");
@@ -125,6 +126,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       return;
     }
     try {
+      // 0 = unknown length: Rust then checks the syntax only (no upper bound).
       const res = await api.checkRanges(state.rangesText, state.video.durationSecs ?? 0);
       if (seq !== rangesSeq) return;
       state.ranges = res;
@@ -162,7 +164,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       state.video = info;
       loadedUrl = url;
       el.title.textContent = info.title;
-      el.duration.textContent = info.durationSecs != null ? `Length ${formatDuration(info.durationSecs)}` : "Length unknown";
+      el.duration.textContent = info.durationSecs != null ? `Length ${formatDuration(info.durationSecs)}` : LENGTH_UNKNOWN;
       if (info.thumbnail) {
         el.thumb.src = info.thumbnail;
         el.thumb.hidden = false;
