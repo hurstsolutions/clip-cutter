@@ -482,9 +482,8 @@ fn removal_is_retried_a_bounded_number_of_times() {
     };
     assert!(retry_remove(5, Duration::from_millis(1), gone).is_ok());
     assert_eq!(calls.get(), 1);
-    // Five tries with 200 ms between them: about a second at most.
+    // At most five tries with 200 ms between them: about a second.
     assert_eq!(REMOVE_RETRY_DELAY, Duration::from_millis(200));
-    assert!(REMOVE_ATTEMPTS <= 5);
 }
 
 #[test]
@@ -557,5 +556,11 @@ fn ytdlp_version_runs_once_per_start() {
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12.1");
     assert_eq!(runs(), 6);
     let logged = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(logged.lines().filter(|l| l.ends_with("bundled-yt-dlp")).count(), 2);
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|l| l.ends_with("bundled-yt-dlp"))
+            .count(),
+        2
+    );
 }

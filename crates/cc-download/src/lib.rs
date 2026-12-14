@@ -586,7 +586,9 @@ pub fn remove_dir_all_retry(p: &Path) -> std::io::Result<()> {
 
 /// Remove a file, retrying like [`remove_dir_all_retry`].
 pub fn remove_file_retry(p: &Path) -> std::io::Result<()> {
-    retry_remove(REMOVE_ATTEMPTS, REMOVE_RETRY_DELAY, || std::fs::remove_file(p))
+    retry_remove(REMOVE_ATTEMPTS, REMOVE_RETRY_DELAY, || {
+        std::fs::remove_file(p)
+    })
 }
 
 fn remove_dir_retry(p: &Path) {

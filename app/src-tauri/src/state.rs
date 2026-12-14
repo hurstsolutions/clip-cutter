@@ -396,7 +396,11 @@ mod tests {
             fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError> {
                 cc_download::validate_url(url).map_err(|e| JobError::Failed(e.to_string()))
             }
-            fn fetch_info(&self, url: &VideoUrl, _: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
+            fn fetch_info(
+                &self,
+                url: &VideoUrl,
+                _: &Arc<AtomicBool>,
+            ) -> Result<VideoInfo, JobError> {
                 Ok(VideoInfo {
                     id: url.id.clone(),
                     title: "t".into(),
@@ -476,7 +480,11 @@ mod tests {
             root: &Path,
             cleanup: Duration,
             ignore_cancel: bool,
-        ) -> (mpsc::Receiver<ProgressEvent>, PathBuf, std::thread::JoinHandle<()>) {
+        ) -> (
+            mpsc::Receiver<ProgressEvent>,
+            PathBuf,
+            std::thread::JoinHandle<()>,
+        ) {
             let (id, cancel) = slot.try_start().unwrap();
             exit.job_started(id);
             let (work_tx, work_rx) = mpsc::channel();
@@ -545,7 +553,10 @@ mod tests {
             assert_eq!(exit.request(&slot), ExitDecision::Hold);
             let t = Instant::now();
             assert!(exit.stop_and_wait(&slot, Duration::from_secs(10)));
-            assert!(t.elapsed() >= Duration::from_millis(300), "waited for the cleanup");
+            assert!(
+                t.elapsed() >= Duration::from_millis(300),
+                "waited for the cleanup"
+            );
             // The cleanup is complete by the time the wait returns.
             assert!(!work.exists(), "work folder removed: {}", work.display());
             assert!(!slot.is_busy());

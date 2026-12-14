@@ -16,6 +16,7 @@ use pipeline::{Sidecars, ToolPipeline};
 use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
 
 mod state;
+mod sweep_shim;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
 
@@ -167,10 +168,26 @@ fn cancel_job(state: State<'_, AppState>, job_id: u64) {
     state.slot.cancel(job_id);
 }
 
+fn default_dir(app: &AppHandle) -> Option<PathBuf> {
+    let p = app.path();
+    paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
+}
+
+/// How old leftovers of an interrupted job (work folders in temp, hidden part
+/// files in the output folder) must be before the startup sweep removes them.
+const SWEEP_OLDER_THAN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Remove what a crashed or killed run left behind. Runs on its own thread at startup.
+fn sweep_stale_files(app: &AppHandle) {
+    let output_dirs: Vec<PathBuf> = default_dir(app).into_iter().collect();
+    // SWEEP: replace `sweep_shim::sweep_stale` with `cc_job::sweep_stale` and
+    // delete src/sweep_shim.rs once cc-job has it.
+    sweep_shim::sweep_stale(&std::env::temp_dir(), &output_dirs, SWEEP_OLDER_THAN);
+}
+
 #[tauri::command]
 fn default_output_dir(app: AppHandle) -> Result<String, String> {
-    let p = app.path();
-    let dir = paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
+    let dir = default_dir(&app)
         .map(|d| d.to_string_lossy().into_owned())
         .ok_or_else(|| "Cannot find your Videos folder.".to_string())?;
     app.state::<AppState>().output_dirs.allow(&dir);
@@ -295,6 +312,10 @@ pub fn run() {
                 .spawn(move || {
                     let _ = sidecars(&handle);
                 })?;
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("clipcutter-sweep".into())
+                .spawn(move || sweep_stale_files(&handle))?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
