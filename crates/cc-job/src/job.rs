@@ -501,9 +501,14 @@ fn cap_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// (message for the UI, raw details) for a failure: known failures get a short plain-English
-/// message and keep the raw text as details; others are shown capped at
-/// [`MAX_MESSAGE_CHARS`], with the full text as details when it was cut.
+/// How cc-core's errors carrying ffmpeg's / ffprobe's own output start.
+const FFMPEG_FAILED: &str = "ffmpeg failed:";
+const FFPROBE_FAILED: &str = "ffprobe failed:";
+
+/// (message for the UI, raw details) for a failure: known failures, and ffmpeg's or ffprobe's
+/// own error output, get a short plain-English message and keep the raw text as details;
+/// others are shown capped at [`MAX_MESSAGE_CHARS`], with the full text as details when it
+/// was cut.
 pub fn user_error(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim();
     let details = || Some(cap_chars(raw, MAX_DETAILS_CHARS));
@@ -511,6 +516,22 @@ pub fn user_error(raw: &str) -> (String, Option<String>) {
     let ours = raw.starts_with(DISK_FULL_PREFIX);
     if let Some(short) = known_failure(raw).filter(|_| !ours) {
         return (short.to_string(), details());
+    }
+    // A tool's own error output (cc-core's Ffmpeg / Probe errors) is for the details only.
+    if raw.starts_with(FFMPEG_FAILED) {
+        return (
+            "Processing the video failed: ffmpeg stopped with an error (see the details)."
+                .to_string(),
+            details(),
+        );
+    }
+    if raw.starts_with(FFPROBE_FAILED) {
+        return (
+            "The downloaded video could not be read: ffprobe stopped with an error (see the \
+             details)."
+                .to_string(),
+            details(),
+        );
     }
     // Keep the start of the message (it says what failed) on one line.
     let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1348,12 +1369,61 @@ mod tests {
             ("Clip 2 is too short.".into(), None)
         );
         // Long ones are capped, with the full text as details.
-        let long = format!("ffmpeg failed: {}", "x".repeat(2000));
+        let long = format!("Something odd: {}", "x".repeat(2000));
         let (msg, details) = user_error(&long);
         assert!(msg.chars().count() <= MAX_MESSAGE_CHARS && msg.ends_with('…'));
         assert_eq!(details.unwrap(), long);
-        let multi = "ffmpeg failed: line one\n[x] line two";
-        assert_eq!(user_error(multi).0, "ffmpeg failed: line one [x] line two");
+        let multi = "Something odd: line one\n line two";
+        assert_eq!(user_error(multi).0, "Something odd: line one line two");
+    }
+
+    /// QA: a failed joined edit showed ffmpeg's raw text ("[Parsed_xfade_0 @ 0x...] First
+    /// input link main frame rate ...") as the message. Every error carrying ffmpeg's or
+    /// ffprobe's own output gets a plain sentence; the raw text goes to the details.
+    #[test]
+    fn tool_output_goes_to_details() {
+        let ffmpeg_errors = [
+            CoreError::Ffmpeg(
+                "[Parsed_xfade_0 @ 0x7f] First input link main frame rate (60/1) do not match \
+                 the corresponding second input link xfade frame rate (30/1)\n\
+                 [fc#0 @ 0x7f] Error reinitializing filters!"
+                    .into(),
+            ),
+            CoreError::Ffmpeg(
+                "Nothing was written into output file, because at least one of its streams \
+                 received no packets."
+                    .into(),
+            ),
+            CoreError::Ffmpeg("short".into()),
+            CoreError::Ffmpeg("could not start ffmpeg: No such file or directory".into()),
+        ];
+        for e in ffmpeg_errors {
+            let JobError::Failed(raw) = JobError::from(e) else {
+                panic!("not a failure")
+            };
+            let (msg, details) = user_error(&raw);
+            assert_eq!(
+                msg,
+                "Processing the video failed: ffmpeg stopped with an error (see the details)."
+            );
+            assert_eq!(details.as_deref(), Some(raw.as_str()));
+        }
+        let JobError::Failed(raw) = JobError::from(CoreError::Probe("Invalid data".into())) else {
+            panic!("not a failure")
+        };
+        let (msg, details) = user_error(&raw);
+        assert!(
+            msg.starts_with("The downloaded video could not be read"),
+            "{msg}"
+        );
+        assert_eq!(details.as_deref(), Some("ffprobe failed: Invalid data"));
+        // Our own plain sentences (cc-core's Io errors) are shown as they are.
+        let JobError::Failed(raw) =
+            JobError::from(CoreError::Io("Cannot write a temporary file: x".into()))
+        else {
+            panic!("not a failure")
+        };
+        assert_eq!(user_error(&raw), (raw.clone(), None));
     }
 
     #[test]

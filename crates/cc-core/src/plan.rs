@@ -260,6 +260,27 @@ impl Args {
         self.push("-i");
         self.push(input.as_os_str());
     }
+    /// Input cut from `start_us` for `len_us` microseconds.
+    fn input_us(&mut self, input: &Path, start_us: u64, len_us: u64) {
+        self.push("-ss");
+        self.push(secs_us(start_us));
+        self.push("-t");
+        self.push(secs_us(len_us));
+        self.push("-i");
+        self.push(input.as_os_str());
+    }
+    /// One of our intermediates. A short piece of detailed video can be larger than
+    /// ffmpeg's default probe size (5 MB); probe it whole so its parameters are read right.
+    fn intermediate_input(&mut self, input: &Path) {
+        self.extend(["-probesize", "2000000000", "-analyzeduration", "600000000"]);
+        self.push("-i");
+        self.push(input.as_os_str());
+    }
+    /// A filter graph (`-filter_complex`); each one given is a separate graph.
+    fn graph(&mut self, g: String) {
+        self.push("-filter_complex");
+        self.push(g);
+    }
     fn map(&mut self, v: &str, a: Option<&str>) {
         self.push("-map");
         self.push(format!("[{v}]"));
@@ -580,8 +601,7 @@ fn clip_job(
         fc.push_str(&fades("afade", ends, samples_us(samples), d_ms));
         fc.push_str("[a]");
     }
-    a.push("-filter_complex");
-    a.push(fc);
+    a.graph(fc);
     a.map("v", audio_of(info).then_some("a"));
     a.encode(audio_of(info));
     single(a, output, Duration::from_micros(total_us))
@@ -596,6 +616,144 @@ struct Segment {
     file: PathBuf,
     frames: u64,
     samples: u64,
+}
+
+/// Frames decoded before a piece that starts inside its clip (whole frames, so the piece's
+/// frames line up with the clip's frame grid): the frames around the cut are picked from the
+/// same source frames as when the clip is decoded from its start.
+const PIECE_LEAD_MS: u64 = 1000;
+/// Read past a piece's end (when it ends inside its clip), for the same reason.
+const PIECE_SLACK_MS: u64 = 200;
+
+/// One clip of a joined edit, written as pieces (head, body, tail) in passes of their own:
+/// one decoder and one encoder per pass, so memory does not grow with the clip's length.
+struct Clip<'a> {
+    input: &'a Path,
+    info: &'a MediaInfo,
+    rate: Rate,
+    audio: bool,
+    start_ms: u64,
+    len_ms: u64,
+    /// Frames in the clip.
+    frames: u64,
+    /// The clip's first frame on the output timeline.
+    s0: u64,
+}
+
+impl Clip<'_> {
+    /// Clip-local audio sample at the start of clip-local frame `f`.
+    fn ls(&self, f: u64) -> u64 {
+        self.rate.samples(self.s0 + f) - self.rate.samples(self.s0)
+    }
+
+    /// Pass writing clip-local frames `f0..f1` (and their samples) to `file`. It seeks to a
+    /// whole frame up to [`PIECE_LEAD_MS`] before `f0`, normalises from there exactly as a
+    /// pass over the whole clip would, and drops the lead.
+    fn piece(
+        &self,
+        f0: u64,
+        f1: u64,
+        compact: bool,
+        threads: &str,
+        file: PathBuf,
+    ) -> (FfmpegStep, Segment) {
+        let rate = self.rate;
+        let g = f0 - f0.min(rate.frames(PIECE_LEAD_MS));
+        let from_us = rate.micros(g);
+        let clip_us = self.len_ms.saturating_mul(1000);
+        let until = f1 + rate.frames(PIECE_SLACK_MS);
+        let end_us = if until >= self.frames {
+            clip_us
+        } else {
+            rate.micros(until).min(clip_us)
+        };
+        let mut a = Args::new();
+        a.push("-n");
+        a.input_us(
+            self.input,
+            self.start_ms.saturating_mul(1000) + from_us,
+            end_us.saturating_sub(from_us).max(1000),
+        );
+        let mut fc = format!(
+            "{},trim=start_frame={},setpts=PTS-STARTPTS[v]",
+            norm_video(self.info, rate, f1 - g),
+            f0 - g
+        );
+        if self.audio {
+            let base = self.ls(g);
+            fc.push_str(&format!(
+                ";{},atrim=start_sample={},asetpts=PTS-STARTPTS[a]",
+                norm_audio(self.ls(f1) - base),
+                self.ls(f0) - base
+            ));
+        }
+        // One graph: a stream with no packets in the range (audio that ended earlier) is
+        // padded by `apad`; in a graph of its own, ffmpeg 7.1 waits for it forever.
+        a.graph(fc);
+        a.map("v", self.audio.then_some("a"));
+        a.intermediate(self.audio, compact, threads, &file);
+        let step = FfmpegStep {
+            args: a.0,
+            expected_duration: Duration::from_micros(rate.micros(f1 - f0)),
+            remove_after: vec![],
+        };
+        let seg = Segment {
+            file,
+            frames: f1 - f0,
+            samples: self.ls(f1) - self.ls(f0),
+        };
+        (step, seg)
+    }
+}
+
+/// Pass rendering the dissolve from `tail` (end of one clip) to `head` (start of the next)
+/// into `file`, then deleting both. Each input is put on the exact frame grid (`fps`) before
+/// `xfade`: the frame rate ffmpeg guesses for a short, large intermediate can be wrong (a
+/// detailed 1080p tail is bigger than the default probe size and read as 60 fps), and
+/// `xfade` refuses inputs whose rates differ.
+fn dissolve_step(
+    rate: Rate,
+    audio: bool,
+    tail: Segment,
+    head: Segment,
+    file: PathBuf,
+) -> (FfmpegStep, Segment) {
+    debug_assert_eq!((tail.frames, tail.samples), (head.frames, head.samples));
+    let dk = tail.frames;
+    let r = rate.arg();
+    // Two cloned frames past the end, cut off again by `trim`: at the end of its inputs
+    // `xfade` behind `fps` sometimes (under load) dropped the last frame, one frame short.
+    const PAD: &str = "tpad=stop=2:stop_mode=clone";
+    let mut a = Args::new();
+    a.push("-n");
+    a.intermediate_input(&tail.file);
+    a.intermediate_input(&head.file);
+    let mut fc = format!(
+        "[0:v]fps={r},{PAD}[x0];[1:v]fps={r},{PAD}[x1];\
+         [x0][x1]xfade=transition=fade:duration={}:offset=0,trim=end_frame={dk},format=yuv420p[v]",
+        secs_us(rate.micros(dk))
+    );
+    if audio {
+        fc.push_str(&format!(
+            ";[0:a]afade=t=out:ns={}:curve=tri[a0];[1:a]afade=t=in:ns={}:curve=tri[a1];\
+             [a0][a1]amix=inputs=2:normalize=0:duration=longest[a]",
+            tail.samples, head.samples
+        ));
+    }
+    a.graph(fc);
+    a.map("v", audio.then_some("a"));
+    a.intermediate(audio, false, "2", &file);
+    let step = FfmpegStep {
+        args: a.0,
+        expected_duration: Duration::from_micros(rate.micros(dk)),
+        remove_after: vec![tail.file, head.file],
+    };
+    let seg = Segment {
+        file,
+        frames: dk,
+        samples: tail.samples.max(head.samples),
+    };
+    (step, seg)
 }
 
 /// Where each clip of a joined edit lies on the output timeline, in frames: clip `i` covers
@@ -689,13 +847,15 @@ fn joined_timeline(
     Ok(tl)
 }
 
-/// Joined edit of two or more ranges, in passes so that at most two clips are decoded at a
-/// time (memory stays flat however many ranges there are):
+/// Joined edit of two or more ranges, in passes that each decode at most two short inputs or
+/// one long one and write one file, so memory stays flat however long and however many the
+/// clips are:
 ///
-/// 1. per clip: cut, normalise (frame rate, size, padding) and split into head (dissolve in),
-///    body and tail (dissolve out) intermediates;
-/// 2. per dissolve: `xfade` tail i with head i+1 into a transition intermediate, then delete
-///    the tail and head (only bodies and transitions stay on disk);
+/// 1. per clip: cut and normalise (frame rate, size, padding) its head (dissolve in), body
+///    and tail (dissolve out), each in a pass of its own ([`Clip::piece`]);
+/// 2. per dissolve, as soon as its head exists: `xfade` tail i with head i+1 into a
+///    transition intermediate, then delete the tail and head (only bodies and transitions
+///    stay on disk);
 /// 3. final: the concat demuxer plays body 1, transition 1, body 2, ... one file at a time;
 ///    fades go on the whole timeline and the result is encoded once.
 ///
@@ -726,132 +886,52 @@ fn joined_job(
         }
     };
     let mut prepare = Vec::new();
-    let mut heads: Vec<Option<Segment>> = Vec::with_capacity(n);
-    let mut tails: Vec<Option<Segment>> = Vec::with_capacity(n);
-    let mut bodies: Vec<Option<Segment>> = Vec::with_capacity(n);
+    let mut order: Vec<Segment> = Vec::new();
+    // Tail of the previous clip, waiting for the head of this one.
+    let mut pending_tail: Option<Segment> = None;
     for (i, r) in ranges.iter().enumerate() {
         let start = to_millis(r.start);
         let len = to_millis(r.end).saturating_sub(start);
         let (s0, k) = (tl.start[i], tl.end[i] - tl.start[i]);
         let head = overlap(i);
         let tail = if i + 1 < n { overlap(i + 1) } else { 0 };
-        // Local sample at the start of local frame f.
-        let ls = |f: u64| gs(s0 + f) - gs(s0);
-        // (kind, first frame, end frame, threads)
-        let mut parts: Vec<(&str, u64, u64, &str)> = Vec::new();
+        let clip = Clip {
+            input,
+            info,
+            rate,
+            audio,
+            start_ms: start,
+            len_ms: len,
+            frames: k,
+            s0,
+        };
         if head > 0 {
-            parts.push(("head", 0, head, "2"));
+            let file = work.join(format!("clip{:02}-head.nut", i + 1));
+            let (step, h) = clip.piece(0, head, false, "2", file);
+            prepare.push(step);
+            let Some(t) = pending_tail.take() else {
+                unreachable!("a dissolve has a tail before it");
+            };
+            let file = work.join(format!("dissolve{i:02}.nut"));
+            let (step, seg) = dissolve_step(rate, audio, t, h, file);
+            prepare.push(step);
+            order.push(seg);
         }
         if k - tail > head {
-            parts.push(("body", head, k - tail, "4"));
-        }
-        if tail > 0 {
-            parts.push(("tail", k - tail, k, "2"));
-        }
-        let m = parts.len();
-        let mut fc = norm_video(info, rate, k);
-        fc.push_str(&format!(",split={m}"));
-        for j in 0..m {
-            fc.push_str(&format!("[s{j}]"));
-        }
-        if audio {
-            fc.push(';');
-            fc.push_str(&norm_audio(ls(k)));
-            fc.push_str(&format!(",asplit={m}"));
-            for j in 0..m {
-                fc.push_str(&format!("[t{j}]"));
-            }
-        }
-        for (j, &(_, f0, f1, _)) in parts.iter().enumerate() {
-            fc.push_str(&format!(
-                ";[s{j}]trim=start_frame={f0}:end_frame={f1},setpts=PTS-STARTPTS[v{j}]"
-            ));
-            if audio {
-                fc.push_str(&format!(
-                    ";[t{j}]atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS[a{j}]",
-                    ls(f0),
-                    ls(f1)
-                ));
-            }
-        }
-        let mut a = Args::new();
-        a.push("-n");
-        a.input(input, Some((start, len)));
-        a.push("-filter_complex");
-        a.push(fc);
-        let (mut h, mut b, mut t) = (None, None, None);
-        for (j, &(kind, f0, f1, threads)) in parts.iter().enumerate() {
-            let file = work.join(format!("clip{:02}-{kind}.nut", i + 1));
-            let (vl, al) = (format!("v{j}"), format!("a{j}"));
-            a.map(&vl, audio.then_some(al.as_str()));
-            a.intermediate(audio, kind == "body", threads, &file);
-            let seg = Segment {
-                file,
-                frames: f1 - f0,
-                samples: ls(f1) - ls(f0),
-            };
-            match kind {
-                "head" => h = Some(seg),
-                "body" => b = Some(seg),
-                _ => t = Some(seg),
-            }
-        }
-        prepare.push(FfmpegStep {
-            args: a.0,
-            expected_duration: Duration::from_micros(rate.micros(k)),
-            remove_after: vec![],
-        });
-        heads.push(h);
-        bodies.push(b);
-        tails.push(t);
-    }
-
-    // Pass 2: transitions, and the final order of segments.
-    let mut order: Vec<Segment> = Vec::new();
-    for i in 0..n {
-        let dk = overlap(i);
-        if dk > 0 {
-            let (Some(tail), Some(head)) = (tails[i - 1].take(), heads[i].take()) else {
-                unreachable!("dissolve pieces are made for every overlap");
-            };
-            debug_assert_eq!((tail.frames, tail.samples), (head.frames, head.samples));
-            let file = work.join(format!("dissolve{:02}.nut", i));
-            let mut fc = format!(
-                "[0:v][1:v]xfade=transition=fade:duration={}:offset=0,trim=end_frame={dk},format=yuv420p[v]",
-                secs_us(rate.micros(dk))
-            );
-            if audio {
-                fc.push_str(&format!(
-                    ";[0:a]afade=t=out:ns={}:curve=tri[a0];[1:a]afade=t=in:ns={}:curve=tri[a1];\
-                     [a0][a1]amix=inputs=2:normalize=0:duration=longest[a]",
-                    tail.samples, head.samples
-                ));
-            }
-            let mut a = Args::new();
-            a.push("-n");
-            a.input(&tail.file, None);
-            a.input(&head.file, None);
-            a.push("-filter_complex");
-            a.push(fc);
-            a.map("v", audio.then_some("a"));
-            a.intermediate(audio, false, "2", &file);
-            prepare.push(FfmpegStep {
-                args: a.0,
-                expected_duration: Duration::from_micros(rate.micros(dk)),
-                remove_after: vec![tail.file, head.file],
-            });
-            order.push(Segment {
-                file,
-                frames: dk,
-                samples: tail.samples.max(head.samples),
-            });
-        }
-        if let Some(b) = bodies[i].take() {
+            let file = work.join(format!("clip{:02}-body.nut", i + 1));
+            let (step, b) = clip.piece(head, k - tail, true, "4", file);
+            prepare.push(step);
             order.push(b);
         }
+        if tail > 0 {
+            let file = work.join(format!("clip{:02}-tail.nut", i + 1));
+            let (step, t) = clip.piece(k - tail, k, false, "2", file);
+            prepare.push(step);
+            pending_tail = Some(t);
+        }
     }
 
-    // Pass 3: concat list (relative names, so the demuxer's safe mode accepts it).
+    // Final pass: concat list (relative names, so the demuxer's safe mode accepts it).
     let mut list = String::from("ffconcat version 1.0\n");
     for s in &order {
         let name = s.file.file_name().unwrap_or_default().to_string_lossy();
@@ -868,26 +948,28 @@ fn joined_job(
         end: plan.transitions.fade_out,
     };
     let list_path = work.join("list.ffconcat");
-    let mut fc = format!(
-        "[0:v]settb={}/{},setpts=N,fps={}{}[v]",
-        rate.d,
-        rate.n,
-        rate.arg(),
-        vfades(ends, frames, rate.frames(d_ms))
-    );
-    if audio {
-        fc.push_str(&format!(
-            ";[0:a]asetpts=N/SR/TB{}[a]",
-            fades("afade", ends, samples_us(samples), d_ms)
-        ));
-    }
     let mut a = Args::new();
     // Every segment has the same format; a change would restart the filters (and N), so make
     // it an error instead.
     a.extend(["-reinit_filter", "0", "-f", "concat", "-safe", "1"]);
     a.input(&list_path, None);
-    a.push("-filter_complex");
-    a.push(fc);
+    // Video and audio in separate graphs: in one graph, ffmpeg buffered decoded video while
+    // it waited for audio from the concatenated intermediates (memory grew by about 70 MB per
+    // second of 1080p, 2.9 GB for a 40 s clip). Every intermediate has audio when the source
+    // has, so the audio graph always gets samples.
+    a.graph(format!(
+        "[0:v]settb={}/{},setpts=N,fps={}{}[v]",
+        rate.d,
+        rate.n,
+        rate.arg(),
+        vfades(ends, frames, rate.frames(d_ms))
+    ));
+    if audio {
+        a.graph(format!(
+            "[0:a]asetpts=N/SR/TB{}[a]",
+            fades("afade", ends, samples_us(samples), d_ms)
+        ));
+    }
     a.map("v", audio.then_some("a"));
     a.encode(audio);
     Ok(FfmpegJob {
@@ -947,7 +1029,8 @@ pub fn estimate_disk_use(
         };
         usage.output = usage.output.saturating_add(out);
         // Peak in the work folder: every body and dissolve (the final timeline) plus the
-        // pieces of the clip being cut (heads and tails are deleted after their dissolve).
+        // piece being cut (at most one tail and one head wait for their dissolve, and are
+        // deleted after it).
         let work = match j.prepare.iter().map(|s| s.expected_duration).max() {
             Some(longest) => bytes(
                 j.expected_duration.saturating_add(longest),
@@ -1016,10 +1099,20 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect()
     }
+    /// The value after `key`; for `-filter_complex`, every graph joined with `;`.
     fn arg_after(j: &FfmpegJob, key: &str) -> String {
         let a = args_str(j);
-        let i = a.iter().position(|x| x == key).unwrap();
-        a[i + 1].clone()
+        let vals: Vec<String> = a
+            .windows(2)
+            .filter(|w| w[0] == key)
+            .map(|w| w[1].clone())
+            .collect();
+        assert!(!vals.is_empty(), "no {key}");
+        if key == "-filter_complex" {
+            vals.join(";")
+        } else {
+            vals[0].clone()
+        }
     }
     fn out_dir() -> PathBuf {
         std::env::temp_dir().join(format!("cc-core-plan-nonexistent-{}", std::process::id()))
@@ -1450,11 +1543,35 @@ mod tests {
         assert_eq!(j.expected_duration, sec(8.0));
         let work_sub = j.work.clone().unwrap();
         assert_eq!(work_sub.parent().unwrap(), work());
-        // 3 clip passes + 2 dissolves; each pass opens at most two inputs.
-        assert_eq!(j.prepare.len(), 5);
+        // Per clip a pass per piece (head, body, tail: one decoder and one encoder each), and
+        // each dissolve as soon as its head exists, so at most one tail and one head wait:
+        // body 1, tail 1, head 2, dissolve 1, body 2, tail 2, head 3, dissolve 2, body 3.
         let strs = |a: &[OsString]| -> Vec<String> {
             a.iter().map(|s| s.to_string_lossy().into_owned()).collect()
         };
+        let outs: Vec<String> = j
+            .prepare
+            .iter()
+            .map(|s| {
+                let a = strs(&s.args);
+                let name = Path::new(a.last().unwrap()).file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(
+            outs,
+            [
+                "clip01-body.nut",
+                "clip01-tail.nut",
+                "clip02-head.nut",
+                "dissolve01.nut",
+                "clip02-body.nut",
+                "clip02-tail.nut",
+                "clip03-head.nut",
+                "dissolve02.nut",
+                "clip03-body.nut"
+            ]
+        );
         for s in &j.prepare {
             let a = strs(&s.args);
             assert!(a.iter().filter(|x| *x == "-i").count() <= 2);
@@ -1463,26 +1580,71 @@ mod tests {
                 .iter()
                 .filter(|x| x.ends_with(".nut"))
                 .all(|x| x.starts_with(&*work_sub.to_string_lossy())));
+            // One graph (a stream with no packets in range must not stall it), one output.
+            assert_eq!(a.iter().filter(|x| *x == "-filter_complex").count(), 1);
+            assert_eq!(a.iter().filter(|x| *x == "-f").count(), 1);
         }
-        let middle = strs(&j.prepare[1].args);
-        let fc = &middle[middle.iter().position(|x| x == "-filter_complex").unwrap() + 1];
-        assert!(
-            fc.contains("trim=end_frame=90,setpts=N,fps=30/1,split=3[s0][s1][s2]"),
-            "{fc}"
+        let graphs = |k: usize| -> Vec<String> {
+            let a = strs(&j.prepare[k].args);
+            let fc = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+            fc.split(";[0:a]").map(str::to_string).collect()
+        };
+        let after = |k: usize, key: &str| -> String {
+            let a = strs(&j.prepare[k].args);
+            a[a.iter().position(|x| x == key).unwrap() + 1].clone()
+        };
+        // Body 2 (frames 15..75 of 90): from the clip's start, the head dropped; read up to
+        // 0.2 s past its end.
+        assert_eq!(
+            (after(4, "-ss"), after(4, "-t")),
+            ("5.000000".into(), "2.700000".into())
         );
-        assert!(fc.contains("[s0]trim=start_frame=0:end_frame=15,"), "{fc}");
-        assert!(fc.contains("[s1]trim=start_frame=15:end_frame=75,"), "{fc}");
-        assert!(fc.contains("[s2]trim=start_frame=75:end_frame=90,"), "{fc}");
+        let g = graphs(4);
         assert!(
-            fc.contains("[t1]atrim=start_sample=24000:end_sample=120000,"),
-            "{fc}"
+            g[0].ends_with(
+                "trim=end_frame=75,setpts=N,fps=30/1,trim=start_frame=15,setpts=PTS-STARTPTS[v]"
+            ),
+            "{g:?}"
         );
-        let first = strs(&j.prepare[0].args);
-        assert!(first.iter().any(|x| x.contains("split=2[s0][s1]")));
-        let dissolve = strs(&j.prepare[3].args);
-        assert!(dissolve.iter().any(|x| x.starts_with(
-            "[0:v][1:v]xfade=transition=fade:duration=0.500000:offset=0,trim=end_frame=15"
-        )));
+        assert!(
+            g[1].ends_with(
+                "atrim=end_sample=120000,atrim=start_sample=24000,asetpts=PTS-STARTPTS[a]"
+            ),
+            "{g:?}"
+        );
+        // Tail 2 (frames 75..90): seeks to a whole frame 1 s before it (frame 45) instead of
+        // decoding the clip again, and reads to the clip's end.
+        assert_eq!(
+            (after(5, "-ss"), after(5, "-t")),
+            ("6.500000".into(), "1.500000".into())
+        );
+        let g = graphs(5);
+        assert!(
+            g[0].contains("trim=end_frame=45,setpts=N,fps=30/1,trim=start_frame=30,"),
+            "{g:?}"
+        );
+        assert!(
+            g[1].contains("atrim=end_sample=72000,atrim=start_sample=48000,"),
+            "{g:?}"
+        );
+        // Head 2 (frames 0..15): only its own part of the clip (plus slack) is read.
+        assert_eq!(
+            (after(2, "-ss"), after(2, "-t")),
+            ("5.000000".into(), "0.700000".into())
+        );
+        assert!(graphs(2)[0].contains("trim=end_frame=15,setpts=N,fps=30/1,trim=start_frame=0,"));
+        // Dissolves put both inputs on the frame grid (a large intermediate's guessed rate
+        // can be wrong) and probe the whole intermediate.
+        let g = graphs(3);
+        assert!(
+            g[0].starts_with(
+                "[0:v]fps=30/1,tpad=stop=2:stop_mode=clone[x0];\
+                 [1:v]fps=30/1,tpad=stop=2:stop_mode=clone[x1];\
+                 [x0][x1]xfade=transition=fade:duration=0.500000:offset=0,trim=end_frame=15"
+            ),
+            "{g:?}"
+        );
+        assert_eq!(after(3, "-probesize"), "2000000000");
         // Final pass: concat of body 1, dissolve 1, body 2, dissolve 2, body 3.
         assert_eq!(j.files.len(), 1);
         let (list_path, list) = &j.files[0];
@@ -1501,6 +1663,14 @@ mod tests {
             "[0:v]settb=1/30,setpts=N,fps=30/1,fade=t=in:start_frame=0:nb_frames=15,\
              fade=t=out:start_frame=224:nb_frames=15[v];\
              [0:a]asetpts=N/SR/TB,afade=t=in:st=0:d=0.500,afade=t=out:st=7.500000:d=0.500[a]"
+        );
+        // Final pass: video and audio in separate graphs (memory).
+        assert_eq!(
+            args_str(j)
+                .iter()
+                .filter(|x| *x == "-filter_complex")
+                .count(),
+            2
         );
         assert_eq!(arg_after(j, "-f"), "concat");
         assert_eq!(arg_after(j, "-safe"), "1");
@@ -1735,7 +1905,8 @@ mod tests {
         i.fps = (25, 1);
         validate_plan(&p, &i).unwrap();
         let j = &bj("T", &p, &i).unwrap()[0];
-        assert_eq!(j.prepare.len(), 5);
+        // Body, tail; head, dissolve, tail (no body); head, dissolve, body.
+        assert_eq!(j.prepare.len(), 8);
         // A clip shorter than a frame (1 fps source) is rejected up front, precisely.
         let p = plan(
             vec![r(0.0, 3.0), r(10.0, 10.25), r(20.0, 23.0)],
@@ -1769,34 +1940,33 @@ mod tests {
         );
         let j = &bj("T", &p, &info(true)).unwrap()[0];
         let w = j.work.clone().unwrap();
-        for s in &j.prepare[..3] {
-            assert!(s.remove_after.is_empty());
+        for (k, s) in j.prepare.iter().enumerate() {
+            if k != 3 && k != 7 {
+                assert!(s.remove_after.is_empty());
+            }
         }
         assert_eq!(
             j.prepare[3].remove_after,
             [w.join("clip01-tail.nut"), w.join("clip02-head.nut")]
         );
         assert_eq!(
-            j.prepare[4].remove_after,
+            j.prepare[7].remove_after,
             [w.join("clip02-tail.nut"), w.join("clip03-head.nut")]
         );
         // Lighter intermediates: bodies CRF 12 veryfast, the short pieces CRF 10 ultrafast;
         // lossless FLAC audio.
-        let a: Vec<String> = j.prepare[1]
-            .args
-            .iter()
-            .map(|x| x.to_string_lossy().into_owned())
-            .collect();
-        let all = |k: &str| -> Vec<String> {
-            a.iter()
-                .enumerate()
-                .filter(|(_, x)| *x == k)
-                .map(|(i, _)| a[i + 1].clone())
-                .collect()
-        };
-        assert_eq!(all("-crf"), ["10", "12", "10"]);
-        assert_eq!(all("-preset"), ["ultrafast", "veryfast", "ultrafast"]);
-        assert_eq!(all("-c:a"), ["flac", "flac", "flac"]);
+        for (k, s) in j.prepare.iter().enumerate() {
+            let a: Vec<String> = s
+                .args
+                .iter()
+                .map(|x| x.to_string_lossy().into_owned())
+                .collect();
+            let val = |key: &str| a[a.iter().position(|x| x == key).unwrap() + 1].clone();
+            let body = [0, 4, 8].contains(&k);
+            assert_eq!(val("-crf"), if body { "12" } else { "10" });
+            assert_eq!(val("-preset"), if body { "veryfast" } else { "ultrafast" });
+            assert_eq!(val("-c:a"), "flac");
+        }
     }
 
     /// QA: 853x481 and 1919x1079 failed with "width not divisible by 2" in every re-encode.
@@ -1949,11 +2119,11 @@ mod tests {
         let p = plan(vec![], OutputMode::Separate, false, false, false, 0.5);
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
         assert_eq!(u.output, src + DISK_MARGIN);
-        // Joined: the final timeline (5 x 3 - 4 x 0.5 = 13 s) plus one clip's pieces (3 s),
+        // Joined: the final timeline (5 x 3 - 4 x 0.5 = 13 s) plus the longest piece (2.5 s),
         // at 4x the source rate plus FLAC/PCM audio.
         let p = plan(many(5), OutputMode::Joined, false, false, true, 0.5);
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
-        assert_eq!(u.work, 16 * 4 * MB + 16 * 192_000 + DISK_MARGIN);
+        assert_eq!(u.work, 62 * MB + 15_500 * 192 + DISK_MARGIN);
         assert!(u.output > 13 * 2 * MB, "{u:?}");
     }
 }
