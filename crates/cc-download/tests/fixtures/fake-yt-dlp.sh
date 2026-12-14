@@ -11,6 +11,11 @@
 for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_LOG.tmp"; done
 cat "$FAKE_LOG.tmp" >> "$FAKE_LOG.all"
 mv "$FAKE_LOG.tmp" "$FAKE_LOG"
+# The temp folder variables yt-dlp got, and a PyInstaller-like leftover in it.
+printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$TMPDIR" "$TMP" "$TEMP" > "$FAKE_LOG.env"
+if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ]; then
+  mkdir -p "$TMPDIR/_MEI$$" && : > "$TMPDIR/_MEI$$/libpython.so"
+fi
 
 work=""; url=""; prev=""; after_dd=0; want_version=0; want_update=0
 for a in "$@"; do

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the bundled yt-dlp only (see scripts/macos-sign-sidecars.sh).
+  yt-dlp_macos is a PyInstaller one-file build: it unpacks libpython and the
+  extension modules into a temp folder and loads them. They are ad-hoc signed
+  (no Team ID), which library validation under the hardened runtime rejects.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

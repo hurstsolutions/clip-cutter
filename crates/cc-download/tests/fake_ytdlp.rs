@@ -46,6 +46,16 @@ impl Fake {
             .collect()
     }
 
+    /// TMPDIR, TMP and TEMP as the fake saw them (must all be equal).
+    fn temp_env(&self) -> PathBuf {
+        let env = std::fs::read_to_string(self.dir.path().join("argv.txt.env")).unwrap();
+        let vals: Vec<&str> = env.lines().map(|l| l.split_once('=').unwrap().1).collect();
+        assert_eq!(vals.len(), 3, "{env}");
+        assert!(vals.iter().all(|v| *v == vals[0]), "{env}");
+        assert!(!vals[0].is_empty(), "{env}");
+        PathBuf::from(vals[0])
+    }
+
     fn grandchild_pid(&self) -> Option<i32> {
         std::fs::read_to_string(self.dir.path().join("pid"))
             .ok()?
@@ -217,6 +227,17 @@ fn download_ok_with_progress() {
         Path::new(&after("--paths")),
         work.path().canonicalize().unwrap()
     );
+    // yt-dlp's temp folder was inside the work folder and is gone with its
+    // `_MEI*` leftover.
+    assert_eq!(
+        f.temp_env(),
+        work.path().canonicalize().unwrap().join(".tmp")
+    );
+    let left: Vec<_> = std::fs::read_dir(work.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(format!("{ID}.mp4"))]);
 }
 
 #[test]
@@ -301,8 +322,11 @@ fn download_cancel_kills_and_cleans() {
     assert_eq!(
         std::fs::read_dir(work.path()).unwrap().count(),
         0,
-        "partials removed"
+        "partials and the killed yt-dlp's temp leftovers removed"
     );
+    assert!(f
+        .temp_env()
+        .starts_with(work.path().canonicalize().unwrap()));
     if let Some(pid) = f.grandchild_pid() {
         let t = Instant::now();
         while alive(pid) && t.elapsed() < Duration::from_secs(5) {
@@ -374,4 +398,42 @@ fn updatable_copy_lifecycle() {
     std::fs::write(&copy, "#!/bin/sh\nexit 1\n").unwrap();
     ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+}
+
+#[test]
+fn info_and_version_use_a_private_temp_folder_that_is_removed() {
+    let f = Fake::new("info_ok");
+    fetch_info(&f.exe, None, &url(), &never()).unwrap();
+    let tmp = f.temp_env();
+    assert!(tmp
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("clipcutter-ytdlp-"));
+    assert!(!tmp.exists(), "{} left behind", tmp.display());
+    ytdlp_version(&f.exe).unwrap();
+    let tmp2 = f.temp_env();
+    assert_ne!(tmp, tmp2);
+    assert!(!tmp2.exists());
+}
+
+#[test]
+fn updatable_copy_concurrent_and_no_temp_leftovers() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("info_ok", "2026.01.01");
+    let copy = data.path().join("bin").join("yt-dlp");
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| ensure_updatable_copy(&bundled.exe, data.path())))
+            .collect();
+        for h in hs {
+            assert_eq!(h.join().unwrap().unwrap(), copy);
+        }
+    });
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    let names: Vec<String> = std::fs::read_dir(data.path().join("bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["yt-dlp"], "temp files left: {names:?}");
 }

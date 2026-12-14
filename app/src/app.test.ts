@@ -90,6 +90,24 @@ describe("app", () => {
     expect($<HTMLButtonElement>("start").disabled).toBe(true);
   });
 
+  it("allows starting when yt-dlp reports no length", async () => {
+    const api = fakeApi({
+      videoInfo: vi.fn(async () => ({ id: "dQw4w9WgXcQ", title: "Premiere", durationSecs: null, thumbnail: null })),
+      checkRanges: vi.fn(async () => ({ ok: true, ranges: [{ start: 60, end: 360000 }], error: null })),
+    });
+    await mountApp(document, api, { debounceMs: 0 });
+    await loadVideo();
+    expect($("video-duration").textContent).toBe("Length unknown — ranges will be checked after download");
+    const ta = $<HTMLTextAreaElement>("ranges");
+    ta.value = "1:00 - end";
+    ta.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 5));
+    await flush();
+    expect(api.checkRanges).toHaveBeenLastCalledWith("1:00 - end", 0);
+    expect($("ranges-status").textContent).toBe("1 range. Length unknown — ranges will be checked after download.");
+    expect($<HTMLButtonElement>("start").disabled).toBe(false);
+  });
+
   it("runs a job, shows progress and outputs as text", async () => {
     let handler: (e: ProgressEvent) => void = () => {};
     const api = fakeApi({

@@ -353,6 +353,45 @@ fn info_parsing() {
 }
 
 #[test]
+fn info_duration_is_bounded() {
+    let parse = |d: &str| {
+        parse_info(&format!(r#"{{"id":"dQw4w9WgXcQ","duration":{d}}}"#), &url())
+            .unwrap()
+            .duration
+    };
+    // Used to panic in Duration::from_secs_f64.
+    assert_eq!(parse("1e20"), None);
+    assert_eq!(parse("1e308"), None);
+    assert_eq!(parse("1e9"), None);
+    assert_eq!(parse("-1"), None);
+    assert_eq!(parse("0"), Some(Duration::ZERO));
+    assert_eq!(parse("86400.5"), Some(Duration::from_secs_f64(86400.5)));
+    assert_eq!(duration_from_json(f64::NAN), None);
+    assert_eq!(duration_from_json(f64::INFINITY), None);
+}
+
+#[test]
+fn format_selector_never_picks_av1() {
+    let alts: Vec<&str> = FORMAT.split('/').collect();
+    assert_eq!(alts.len(), 5, "{FORMAT}");
+    // H.264 + AAC first, then VP9.
+    assert!(alts[0].starts_with("bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]"));
+    assert!(alts[1].starts_with("bv*[vcodec^=vp]"));
+    for alt in &alts {
+        // The video part of every alternative must pin a non-AV1 codec or exclude AV1.
+        let video = alt.split('+').next().unwrap();
+        assert!(
+            video.contains("[vcodec^=avc1]")
+                || video.contains("[vcodec^=vp]")
+                || video.contains("[vcodec!^=av01]"),
+            "{alt} may select AV1"
+        );
+        assert!(!video.contains("?"), "{alt}: unknown codecs must not pass");
+    }
+    assert!(!FORMAT.contains(char::is_whitespace));
+}
+
+#[test]
 fn versions() {
     assert!(looks_like_version("2026.12.12"));
     assert!(looks_like_version("2026.12.12.232415"));

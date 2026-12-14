@@ -72,6 +72,22 @@ pub(crate) fn command(program: &Path) -> Command {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Point the child's temp folder (and its children's) at `dir`. TMPDIR is
+/// what POSIX programs and the PyInstaller bootloader read on macOS/Linux;
+/// TMP and TEMP are what `GetTempPath` reads on Windows.
+///
+/// Why not stop yt-dlp gracefully on Windows instead: the only console
+/// signal that lets a PyInstaller app clean up is CTRL_BREAK via
+/// `GenerateConsoleCtrlEvent`, which needs the child in a new process group
+/// *and* attached to the caller's console. The app is a GUI process without a
+/// console and starts children with CREATE_NO_WINDOW, so the event cannot be
+/// delivered; killing the tree is the only reliable stop.
+pub(crate) fn set_temp_dir(cmd: &mut Command, dir: &Path) {
+    for var in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(var, dir);
+    }
+}
+
 /// Spawn, retrying briefly on ETXTBSY (a freshly copied executable can still
 /// be open for writing in a child that another thread is forking).
 fn spawn(cmd: &mut Command) -> io::Result<Child> {
