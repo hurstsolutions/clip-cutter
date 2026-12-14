@@ -173,7 +173,9 @@ fn download_args_are_safe() {
     assert_safe(&a);
     let js = a.iter().position(|x| x == "--js-runtimes").unwrap();
     assert_eq!(a[js - 1], "--no-js-runtimes");
-    assert_eq!(a[js + 1], "deno:/opt/deno/deno");
+    // `std::path::absolute` adds the current drive on Windows (`D:\\opt\\deno\\deno`).
+    let deno_abs = std::path::absolute("/opt/deno/deno").unwrap();
+    assert_eq!(a[js + 1], format!("deno:{}", deno_abs.display()));
     let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
     assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
     assert_eq!(after("--paths"), "/tmp/w%(id)s");
