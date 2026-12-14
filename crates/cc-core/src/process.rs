@@ -625,6 +625,12 @@ pub fn run_ffmpeg(
         report(((done + f64::from(f) * w) / total).min(0.999) as f32)
     })
     .map_err(|e| locate_disk_full(e, out_place))?;
+    // Only ever publish a regular file (never a link that replaced ours).
+    if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(CoreError::Ffmpeg(
+            "Could not save the output file: the temporary file was replaced.".into(),
+        ));
+    }
     let path = publish(part, &job.output).map_err(|e| locate_disk_full(e, out_place))?;
     drop(part_dir);
     report(1.0);

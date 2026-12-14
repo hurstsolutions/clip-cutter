@@ -811,6 +811,23 @@ fn final_pass_writes_hidden_temp_file() {
     assert!(mode.starts_with("drwx------"), "{mode}");
     assert_eq!(listing(&out), ["x.mp4"]);
     assert_eq!(std::fs::read(out.join("x.mp4")).unwrap(), b"DATA\n");
+
+    // A link put in place of the part file is never published (or followed by us).
+    let victim = t.0.join("victim.txt");
+    std::fs::write(&victim, b"ORIG").unwrap();
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a; do last=$a; done\nrm -f \"$last\"; ln -s '{}' \"$last\"\n",
+            victim.display()
+        ),
+    )
+    .unwrap();
+    let job = endless_job(vec![], out.join("y.mp4"));
+    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap_err();
+    assert!(e.to_string().contains("replaced"), "{e}");
+    assert_eq!(listing(&out), ["x.mp4"]);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"ORIG");
 }
 
 /// Cancel during the intermediate passes of a joined edit removes everything.
