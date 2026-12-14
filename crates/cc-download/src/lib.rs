@@ -171,10 +171,18 @@ pub fn validate_url(s: &str) -> Result<VideoUrl, DlError> {
 
 /// Prefer H.264 + AAC (mp4/m4a) at up to 1080p: they merge into mp4 without
 /// re-encoding and play everywhere (QuickTime cannot play VP9/AV1, and the
-/// "no ranges" mode remuxes without re-encoding). Then any codec up to 1080p,
-/// then a single pre-merged file (capped first, then anything).
-const FORMAT: &str =
-    "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b";
+/// "no ranges" mode remuxes without re-encoding). Then VP9 (or VP8) up to
+/// 1080p, then any other video codec up to 1080p, then a single pre-merged
+/// file (capped first, then anything).
+///
+/// AV1 is excluded from every alternative: the bundled ffmpeg has no AV1
+/// decoder, so an AV1 download could not be cut. A format whose codec yt-dlp
+/// does not know is excluded too (`!^=` without `?` fails on a missing field).
+pub(crate) const FORMAT: &str = "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]\
+/bv*[vcodec^=vp][height<=1080]+ba\
+/bv*[vcodec!^=av01][height<=1080]+ba\
+/b[vcodec!^=av01][height<=1080]\
+/b[vcodec!^=av01]";
 const PROGRESS_TEMPLATE: &str =
     "download:CCPROG %(progress.status)s %(progress.downloaded_bytes)s \
 %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.fragment_index)s \
@@ -472,10 +480,85 @@ impl ProgressTracker {
 // Running yt-dlp
 // ---------------------------------------------------------------------------
 
-fn ytdlp_command(ytdlp: &Path, args: &[OsString]) -> std::process::Command {
+/// `tmp`: the folder yt-dlp (and the deno and ffmpeg it starts) use as their
+/// temp folder; see [`TempRedirect`].
+fn ytdlp_command(ytdlp: &Path, args: &[OsString], tmp: Option<&Path>) -> std::process::Command {
     let mut cmd = process::command(ytdlp);
     cmd.args(args);
+    if let Some(tmp) = tmp {
+        process::set_temp_dir(&mut cmd, tmp);
+    }
     cmd
+}
+
+/// A private temp folder for one yt-dlp run, removed afterwards.
+///
+/// The PyInstaller builds of yt-dlp unpack themselves into `_MEI*` /
+/// `_MEIxxxx` folders under the temp folder and remove them on exit; when yt-dlp
+/// is killed (cancel, timeout) that folder is left behind. With TEMP / TMP /
+/// TMPDIR pointing here the leftovers are deleted with this folder. Children
+/// of yt-dlp (deno, ffmpeg) inherit the variables.
+struct TempRedirect {
+    path: Option<PathBuf>,
+    /// Owned folder (fetch_info, run_simple); `None` for a subfolder of a
+    /// caller's work folder.
+    _owned: Option<tempfile::TempDir>,
+}
+
+impl TempRedirect {
+    /// A fresh private folder in the OS temp folder. Falls back to no
+    /// redirect if it cannot be created.
+    fn new() -> Self {
+        match tempfile::Builder::new()
+            .prefix("clipcutter-ytdlp-")
+            .rand_bytes(12)
+            .tempdir()
+        {
+            Ok(d) => Self {
+                path: Some(d.path().to_path_buf()),
+                _owned: Some(d),
+            },
+            Err(_) => Self {
+                path: None,
+                _owned: None,
+            },
+        }
+    }
+
+    /// `<work>/.tmp`, inside the caller's private work folder.
+    fn in_work(work: &Path) -> Self {
+        let p = work.join(YTDLP_TMP_DIR);
+        let path = std::fs::create_dir_all(&p).ok().map(|_| p);
+        Self { path, _owned: None }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for TempRedirect {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            remove_dir_retry(p);
+        }
+    }
+}
+
+/// Name of yt-dlp's temp folder inside the download work folder.
+pub(crate) const YTDLP_TMP_DIR: &str = ".tmp";
+
+/// Remove a folder; on Windows files of a just-killed process can stay locked
+/// for a moment, so retry briefly.
+fn remove_dir_retry(p: &Path) {
+    for i in 0..20 {
+        match std::fs::remove_dir_all(p) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if i < 19 && cfg!(windows) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return,
+        }
+    }
 }
 
 fn no_cancel() -> Arc<AtomicBool> {
@@ -490,7 +573,8 @@ pub fn fetch_info(
     url: &VideoUrl,
     cancel: &Arc<AtomicBool>,
 ) -> Result<VideoInfo, DlError> {
-    let cmd = ytdlp_command(ytdlp, &info_args(url, deno));
+    let tmp = TempRedirect::new();
+    let cmd = ytdlp_command(ytdlp, &info_args(url, deno), tmp.path());
     let limits = Limits {
         timeout: Some(INFO_TIMEOUT),
         idle_timeout: None,
@@ -546,10 +630,7 @@ pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlErro
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| id.clone());
-    let duration = raw
-        .duration
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .map(Duration::from_secs_f64);
+    let duration = raw.duration.and_then(duration_from_json);
     let thumbnail = raw.thumbnail.filter(|t| t.starts_with("https://"));
     Ok(VideoInfo {
         id,
@@ -557,6 +638,16 @@ pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlErro
         duration,
         thumbnail,
     })
+}
+
+/// Longest duration taken from yt-dlp's JSON (about 31 years). Anything
+/// larger, negative or not finite is treated as unknown; this also keeps
+/// `Duration::from_secs_f64` from panicking on values such as 1e20.
+const MAX_DURATION_SECS: f64 = 1.0e9;
+
+pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
+    (secs.is_finite() && (0.0..MAX_DURATION_SECS).contains(&secs))
+        .then(|| Duration::from_secs_f64(secs))
 }
 
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
@@ -579,7 +670,8 @@ pub fn download(
             work.display()
         )));
     }
-    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work));
+    let tmp = TempRedirect::in_work(&work);
+    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work), tmp.path());
     let limits = Limits {
         timeout: None,
         idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT),
@@ -601,6 +693,7 @@ pub fn download(
             reported = Some(PathBuf::from(path.trim()));
         }
     });
+    drop(tmp);
     let done = match result {
         Ok(d) => d,
         Err(e) => {
@@ -650,7 +743,8 @@ fn remove_partials(work: &Path, id: &str) {
 
 /// Run a short yt-dlp command (no URL); returns all output lines if it succeeded.
 fn run_simple(ytdlp: &Path, args: &[&str], timeout: Duration) -> Result<String, DlError> {
-    let cmd = ytdlp_command(ytdlp, &os(args));
+    let tmp = TempRedirect::new();
+    let cmd = ytdlp_command(ytdlp, &os(args), tmp.path());
     let limits = Limits {
         timeout: Some(timeout),
         idle_timeout: None,
@@ -715,20 +809,33 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
             }
         }
     }
-    // Write next to the target and rename, so a half-written copy is never run.
-    let tmp = bin.join(format!(".{}.tmp", exe_name()));
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::copy(bundled, &tmp).map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
+    // Write to a fresh, uniquely named file next to the target and rename it
+    // over the target, so a half-written copy is never run and two callers can
+    // not write the same temp file. The app also never runs this concurrently
+    // with `update_ytdlp` (it holds its update lock).
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", exe_name()))
+        .suffix(".tmp")
+        .tempfile_in(&bin)
+        .map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
+    let mut src =
+        std::fs::File::open(bundled).map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
+    std::io::copy(&mut src, tmp.as_file_mut())
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
             .map_err(|e| DlError::Io(format!("chmod yt-dlp: {e}")))?;
     }
-    std::fs::rename(&tmp, &copy).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        DlError::Io(format!("install yt-dlp: {e}"))
-    })?;
+    // On error the temp file is removed when `tmp` is dropped. The returned
+    // handle is closed right away so the file is not open for writing when run.
+    drop(
+        tmp.persist(&copy)
+            .map_err(|e| DlError::Io(format!("install yt-dlp: {}", e.error)))?,
+    );
     Ok(copy)
 }
 
