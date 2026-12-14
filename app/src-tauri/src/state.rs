@@ -147,6 +147,7 @@ fn internal_error(id: u64, what: &str) -> ProgressEvent {
         clip_count: None,
         message: format!("ClipCutter hit an internal error ({what}). Please try again."),
         outputs: vec![],
+        details: None,
     }
 }
 
@@ -265,6 +266,7 @@ mod tests {
             clip_count: None,
             message: "Done".into(),
             outputs: vec!["/o/a.mp4".into()],
+            details: None,
         };
         let mut got = None;
         run_guarded(&slot, id, || done.clone(), |e| got = Some(e));
