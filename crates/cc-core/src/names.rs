@@ -13,16 +13,29 @@ const RESERVED: &[&str] = &[
     "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
-/// Bidi controls and invisible format characters that can disguise a name (e.g. "gpj.exe").
+/// Characters that render as nothing and can disguise or blank a name: every Unicode
+/// Default_Ignorable_Code_Point (bidi controls, zero-width characters, variation selectors,
+/// tags, Hangul fillers, ...) plus the Braille blank and the other format controls.
 fn is_invisible_format(c: char) -> bool {
     matches!(c,
-        '\u{061C}'            // Arabic letter mark
+        '\u{00AD}'                 // soft hyphen
+        | '\u{034F}'               // combining grapheme joiner
+        | '\u{061C}'               // Arabic letter mark
+        | '\u{115F}'..='\u{1160}' // Hangul choseong/jungseong fillers
+        | '\u{17B4}'..='\u{17B5}' // Khmer inherent vowels
+        | '\u{180B}'..='\u{180F}' // Mongolian variation selectors, vowel separator
         | '\u{200B}'..='\u{200F}' // zero-width space/joiners, LRM, RLM
         | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
-        | '\u{2060}'..='\u{2064}' // word joiner, invisible operators
-        | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
-        | '\u{FEFF}'          // BOM / zero-width no-break space
-        | '\u{FFF9}'..='\u{FFFB}' // interlinear annotation
+        | '\u{2060}'..='\u{206F}' // word joiner, invisible operators, LRI..PDI, deprecated
+        | '\u{2800}'               // Braille pattern blank
+        | '\u{3164}'               // Hangul filler
+        | '\u{FE00}'..='\u{FE0F}' // variation selectors
+        | '\u{FEFF}'               // BOM / zero-width no-break space
+        | '\u{FFA0}'               // halfwidth Hangul filler
+        | '\u{FFF0}'..='\u{FFFB}' // unassigned specials, interlinear annotation
+        | '\u{1BCA0}'..='\u{1BCA3}' // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}' // musical symbol format controls
+        | '\u{E0000}'..='\u{E0FFF}' // tags, variation selectors supplement
     )
 }
 
@@ -147,6 +160,32 @@ mod tests {
         assert_eq!(s("evil\u{202E}4pm.exe"), "evil4pm.exe");
         assert_eq!(s("\u{2066}x\u{2069}\u{200F}y\u{200B}z\u{FEFF}"), "xyz");
         assert_eq!(s("\u{061C}a\u{200E}"), "a");
+    }
+
+    #[test]
+    fn default_ignorables_and_fillers_dropped() {
+        // QA security L4: each of these alone must fall back to the id.
+        for c in [
+            '\u{180E}',
+            '\u{FE0F}',
+            '\u{034F}',
+            '\u{3164}',
+            '\u{115F}',
+            '\u{2800}',
+            '\u{E0001}',
+            '\u{00AD}',
+            '\u{FFA0}',
+            '\u{1160}',
+            '\u{206F}',
+            '\u{E0100}',
+            '\u{1D173}',
+        ] {
+            let t: String = std::iter::repeat_n(c, 3).collect();
+            assert_eq!(s(&t), "dQw4w9WgXcQ", "U+{:04X}", c as u32);
+            assert_eq!(s(&format!("a{c}b")), "ab", "U+{:04X}", c as u32);
+        }
+        assert_eq!(s("\u{2764}\u{FE0F} love"), "\u{2764} love");
+        assert_eq!(s("\u{3164} \u{2800} . \u{200B}"), "dQw4w9WgXcQ");
     }
 
     #[test]

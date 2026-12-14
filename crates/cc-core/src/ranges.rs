@@ -2,7 +2,24 @@
 use std::time::Duration;
 
 use crate::timecode::{format_timecode, parse_timecode};
-use crate::{CoreError, TimeRange, MAX_RANGES, MIN_RANGE};
+use crate::{CoreError, TimeRange, END_TOLERANCE, MAX_RANGES, MIN_RANGE};
+
+/// Range separators besides "to": hyphen-minus, en and em dash, minus sign, hyphen,
+/// non-breaking hyphen, figure dash, small/fullwidth hyphen-minus and small em dash.
+fn is_dash(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '–'
+            | '—'
+            | '\u{2212}'
+            | '\u{2010}'
+            | '\u{2011}'
+            | '\u{2012}'
+            | '\u{FE58}'
+            | '\u{FE63}'
+            | '\u{FF0D}'
+    )
+}
 
 /// Parse the ranges text box. `duration` resolves `end` and is used for bounds checks when given.
 pub fn parse_ranges(text: &str, duration: Option<Duration>) -> Result<Vec<TimeRange>, CoreError> {
@@ -29,10 +46,7 @@ pub fn parse_ranges(text: &str, duration: Option<Duration>) -> Result<Vec<TimeRa
 
 /// Split `start - end` on the single separator. Returns trimmed (start, end).
 fn split_range(item: &str) -> Result<(&str, &str), String> {
-    let dashes: Vec<(usize, char)> = item
-        .char_indices()
-        .filter(|(_, c)| matches!(c, '-' | '–' | '—'))
-        .collect();
+    let dashes: Vec<(usize, char)> = item.char_indices().filter(|(_, c)| is_dash(*c)).collect();
     let lower = item.to_ascii_lowercase();
     let to_pos: Vec<usize> = lower.match_indices("to").map(|(i, _)| i).collect();
     let expected = || format!("expected \"start - end\" (for example 1:20 - 1:45), got \"{item}\"");
@@ -68,13 +82,15 @@ fn parse_one(item: &str, duration: Option<Duration>) -> Result<TimeRange, String
                 format_timecode(total)
             ));
         }
-        if end > total {
+        if end > total + END_TOLERANCE {
             return Err(format!(
                 "end {end_s} is after the end of the video ({})",
                 format_timecode(total)
             ));
         }
     }
+    // YouTube rounds the duration it shows: an end up to 0.5 s past the real end means the end.
+    let end = duration.map_or(end, |total| end.min(total));
     if end < start {
         return Err(format!("end {end_s} is before start {start_s}"));
     }
@@ -121,6 +137,11 @@ mod tests {
             "10 TO 20",
             "  10 -20  ",
             "10\u{2013}20",
+            "10\u{2212}20",
+            "0:10 \u{2212} 0:20",
+            "10\u{2014}20",
+            "10 \u{2010} 20",
+            "10\u{FF0D}20",
         ] {
             assert_eq!(parse_ranges(t, None).unwrap(), want, "{t}");
         }
@@ -172,10 +193,16 @@ mod tests {
     fn bounds_against_duration() {
         let d = Some(s(60.0));
         assert_eq!(parse_ranges("0:50 - 1:00", d).unwrap(), vec![r(50.0, 60.0)]);
+        // Up to 0.5 s past the end is clamped (YouTube's rounded duration).
         assert_eq!(
-            err("0:50 - 1:00.001", d),
-            "Line 1: end 1:00.001 is after the end of the video (1:00)"
+            parse_ranges("0:50 - 1:00.001\n0:59 - 1:00.5", d).unwrap(),
+            vec![r(50.0, 60.0), r(59.0, 60.0)]
         );
+        assert_eq!(
+            err("0:50 - 1:00.501", d),
+            "Line 1: end 1:00.501 is after the end of the video (1:00)"
+        );
+        assert!(err("1:00.2 - 1:00.4", d).contains("start 1:00.2 is not before"));
         assert!(err("1:00 - end", d).contains("start 1:00 is not before the end"));
         assert!(err("2:00 - 1:00", d).contains("start 2:00"));
         // Without a duration no bounds check.
@@ -209,6 +236,14 @@ mod tests {
         assert!(err(&too_many, None).contains("too many ranges (at most 50)"));
         let one_line: String = (0..51).map(|i| format!("{i}-{i}.5,")).collect();
         assert!(err(&one_line, None).starts_with("Line 1: too many"));
+    }
+
+    #[test]
+    fn relaxed_timecodes_qa11() {
+        assert_eq!(
+            parse_ranges("1:2:3 \u{2212} 1:2:4.5\n.5 - 0:10.", None).unwrap(),
+            vec![r(3723.0, 3724.5), r(0.5, 10.0)]
+        );
     }
 
     #[test]

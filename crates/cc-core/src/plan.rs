@@ -7,8 +7,8 @@ use std::time::Duration;
 use crate::names::{sanitize_file_stem, unique_output_path};
 use crate::timecode::{format_secs, format_timecode, secs_arg_ms, to_millis};
 use crate::{
-    CoreError, EditPlan, FfmpegJob, MediaInfo, OutputMode, TimeRange, MAX_DISSOLVE, MAX_RANGES,
-    MIN_DISSOLVE, MIN_RANGE,
+    CoreError, EditPlan, FfmpegJob, FfmpegStep, MediaInfo, OutputMode, TimeRange, END_TOLERANCE,
+    MAX_DISSOLVE, MAX_RANGES, MIN_DISSOLVE, MIN_RANGE,
 };
 
 /// Which ends of a clip receive a fade or dissolve.
@@ -18,7 +18,8 @@ struct Ends {
     end: bool,
 }
 
-/// The clips a plan produces, in output order. No ranges means the whole video.
+/// The clips a plan produces, in output order. No ranges means the whole video. Ends up to
+/// [`END_TOLERANCE`] past the media duration are clamped to it.
 fn effective_ranges(plan: &EditPlan, info: &MediaInfo) -> Vec<TimeRange> {
     if plan.ranges.is_empty() {
         vec![TimeRange {
@@ -26,7 +27,13 @@ fn effective_ranges(plan: &EditPlan, info: &MediaInfo) -> Vec<TimeRange> {
             end: info.duration,
         }]
     } else {
-        plan.ranges.clone()
+        plan.ranges
+            .iter()
+            .map(|r| TimeRange {
+                start: r.start,
+                end: r.end.min(info.duration),
+            })
+            .collect()
     }
 }
 
@@ -78,18 +85,22 @@ pub fn validate_plan(plan: &EditPlan, info: &MediaInfo) -> Result<(), CoreError>
         ));
     }
     for (i, r) in plan.ranges.iter().enumerate() {
-        if r.end <= r.start {
-            return bad(format!("{}: end is not after start.", clip_label(i, r)));
-        }
-        if r.end - r.start < MIN_RANGE {
-            return bad(format!("{} is shorter than 0.1 s.", clip_label(i, r)));
-        }
-        if r.end > info.duration {
+        if r.end > info.duration + END_TOLERANCE {
             return bad(format!(
                 "{} ends after the end of the video ({}).",
                 clip_label(i, r),
                 format_timecode(info.duration)
             ));
+        }
+        let r = &TimeRange {
+            start: r.start,
+            end: r.end.min(info.duration),
+        };
+        if r.end <= r.start {
+            return bad(format!("{}: end is not after start.", clip_label(i, r)));
+        }
+        if r.end - r.start < MIN_RANGE {
+            return bad(format!("{} is shorter than 0.1 s.", clip_label(i, r)));
         }
     }
 
@@ -159,14 +170,71 @@ fn joined_length_ms(lens: &[u64], d: u64) -> Option<u64> {
     xfade_offsets(lens, d).map(|(_, total)| total)
 }
 
+/// Audio sample rate of re-encoded clips (silence padding and joins are sample exact).
+const AUDIO_RATE: u64 = 48_000;
+/// Frame rate for joined edits when the input's rate is unknown or out of bounds.
+const FALLBACK_RATE: (u32, u32) = (30, 1);
+/// Largest frame size the black background source is made for.
+const MAX_DIM: u32 = 16_384;
+
+/// A frame rate is used only when it is between 1 and 240 fps (a hostile file could claim
+/// anything).
+pub(crate) fn valid_rate(r: (u32, u32)) -> Option<(u32, u32)> {
+    let (n, d) = (u64::from(r.0), u64::from(r.1));
+    (d > 0 && n >= d && n <= 240 * d).then_some(r)
+}
+
+/// A constant frame rate `n/d` and conversions between frames, samples and time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rate {
+    n: u64,
+    d: u64,
+}
+
+impl Rate {
+    fn new((n, d): (u32, u32)) -> Self {
+        Self {
+            n: u64::from(n),
+            d: u64::from(d),
+        }
+    }
+    fn arg(self) -> String {
+        format!("{}/{}", self.n, self.d)
+    }
+    /// Frames in `ms` milliseconds, rounded to nearest, at least 1.
+    fn frames(self, ms: u64) -> u64 {
+        let (n, d) = (u128::from(self.n), u128::from(self.d));
+        ((u128::from(ms) * n * 2 + d * 1000) / (d * 2000)).max(1) as u64
+    }
+    /// Audio samples (at [`AUDIO_RATE`]) in `k` frames, rounded to nearest.
+    fn samples(self, k: u64) -> u64 {
+        let (n, d) = (u128::from(self.n), u128::from(self.d));
+        ((u128::from(k) * u128::from(AUDIO_RATE) * d * 2 + n) / (2 * n)) as u64
+    }
+    /// Microseconds in `k` frames, rounded down.
+    fn micros(self, k: u64) -> u64 {
+        (u128::from(k) * u128::from(self.d) * 1_000_000 / u128::from(self.n)) as u64
+    }
+}
+
+/// Seconds with six decimals.
+fn secs_us(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+fn samples_us(s: u64) -> u64 {
+    s * 1_000_000 / AUDIO_RATE
+}
+
 struct Args(Vec<OsString>);
 
 impl Args {
     fn new() -> Self {
         let mut a = Args(Vec::new());
-        // -n: never overwrite. Progress goes to stdout as key=value lines.
+        // Progress goes to stdout as key=value lines. Overwrite behaviour is set per pass:
+        // intermediates use -n, the final output -y on a temp file run_ffmpeg creates.
         a.extend(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error"]);
-        a.extend(["-progress", "pipe:1", "-n"]);
+        a.extend(["-progress", "pipe:1"]);
         a
     }
     fn push(&mut self, s: impl Into<OsString>) {
@@ -185,7 +253,16 @@ impl Args {
         self.push("-i");
         self.push(input.as_os_str());
     }
-    fn encode(&mut self, has_audio: bool, output: &Path) {
+    fn map(&mut self, v: &str, a: Option<&str>) {
+        self.push("-map");
+        self.push(format!("[{v}]"));
+        if let Some(a) = a {
+            self.push("-map");
+            self.push(format!("[{a}]"));
+        }
+    }
+    /// Final encode; the output file is appended by run_ffmpeg.
+    fn encode(&mut self, has_audio: bool) {
         self.extend([
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
         ]);
@@ -193,7 +270,29 @@ impl Args {
             self.extend(["-c:a", "aac", "-b:a", "192k"]);
         }
         self.extend(["-movflags", "+faststart"]);
-        self.push(output.as_os_str());
+    }
+    /// Near-lossless intermediate: fast, low-memory H.264 (headers repeated on keyframes so
+    /// segments from different runs concatenate) and PCM audio, in NUT (exact time bases).
+    fn intermediate(&mut self, has_audio: bool, threads: &str, out: &Path) {
+        self.extend([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            threads,
+            "-bsf:v",
+            "dump_extra=freq=keyframe",
+        ]);
+        if has_audio {
+            self.extend(["-c:a", "pcm_s16le"]);
+        }
+        self.extend(["-f", "nut"]);
+        self.push(out.as_os_str());
     }
 }
 
@@ -207,13 +306,92 @@ fn absolute(p: &Path, what: &str) -> Result<PathBuf, CoreError> {
     Ok(abs)
 }
 
-/// Build the ffmpeg jobs for a plan. Output paths are made unique at build time.
+fn dims_ok(info: &MediaInfo) -> bool {
+    (1..=MAX_DIM).contains(&info.width) && (1..=MAX_DIM).contains(&info.height)
+}
+
+/// Filter chain from `[0:v]` giving exactly `k` frames at `rate` from time 0: the range's
+/// frames over a black background, so a video stream that ends early keeps its last frame and
+/// one with no frame in the range is black. Without a known frame size, `tpad` clones the
+/// last frame instead.
+fn norm_video(info: &MediaInfo, rate: Rate, k: u64) -> String {
+    let r = rate.arg();
+    if dims_ok(info) {
+        format!(
+            "[0:v]fps={r},format=yuv420p[src];color=c=black:s={}x{}:r={r},format=yuv420p[bg];\
+             [bg][src]overlay=eof_action=repeat:format=yuv420,trim=end_frame={k},setpts=N,fps={r}",
+            info.width, info.height
+        )
+    } else {
+        format!(
+            "[0:v]fps={r},format=yuv420p,tpad=stop=-1:stop_mode=clone,trim=end_frame={k},setpts=N"
+        )
+    }
+}
+
+/// Filter chain from `[0:a]` giving exactly `samples` samples at 48 kHz from time 0, with
+/// silence where the audio stream has none (before its start or after its end).
+fn norm_audio(samples: u64) -> String {
+    format!("[0:a]aresample={AUDIO_RATE}:async=1:first_pts=0,apad,atrim=end_sample={samples}")
+}
+
+/// `,fade=t=in:st=0:d=D,fade=t=out:st=S:d=D` (or `afade`) for the ends that need it. `last_us`
+/// is when the fade out must be complete (the audio's end).
+fn fades(filter: &str, ends: Ends, last_us: u64, d_ms: u64) -> String {
+    let mut s = String::new();
+    let ds = secs_arg_ms(d_ms);
+    if ends.start {
+        s.push_str(&format!(",{filter}=t=in:st=0:d={ds}"));
+    }
+    if ends.end {
+        let st = last_us.saturating_sub(d_ms * 1000);
+        s.push_str(&format!(",{filter}=t=out:st={}:d={ds}", secs_us(st)));
+    }
+    s
+}
+
+/// Video fades counted in frames (`total` frames, fades of `dn` frames): exact for any frame
+/// rate, and the fade out reaches black on the last frame.
+fn vfades(ends: Ends, total: u64, dn: u64) -> String {
+    let mut s = String::new();
+    if ends.start {
+        s.push_str(&format!(",fade=t=in:start_frame=0:nb_frames={dn}"));
+    }
+    if ends.end {
+        s.push_str(&format!(
+            ",fade=t=out:start_frame={}:nb_frames={dn}",
+            total.saturating_sub(dn + 1)
+        ));
+    }
+    s
+}
+
+/// Random lowercase hex, for names that must not collide.
+pub(crate) fn random_tag() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u32(std::process::id());
+    h.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    format!("{:016x}", h.finish())
+}
+
+/// Build the ffmpeg jobs for a plan. Output paths are made unique at build time (and again
+/// when the file is moved into place). `work_dir` is a private folder for intermediate files
+/// (joined edits of two or more ranges); it must exist when the jobs run.
 pub fn build_jobs(
     input: &Path,
     out_dir: &Path,
     stem: &str,
     plan: &EditPlan,
     info: &MediaInfo,
+    work_dir: &Path,
 ) -> Result<Vec<FfmpegJob>, CoreError> {
     validate_plan(plan, info)?;
     let input = absolute(input, "input")?;
@@ -230,7 +408,6 @@ pub fn build_jobs(
         taken.insert(p.clone());
         p
     };
-    let d_ms = to_millis(plan.transitions.duration);
     let audio = info.has_audio;
 
     // No ranges: whole video, remuxed unless fades are on.
@@ -243,12 +420,7 @@ pub fn build_jobs(
             a.extend(["-map", "0:a:0"]);
         }
         a.extend(["-c", "copy", "-movflags", "+faststart"]);
-        a.push(output.as_os_str());
-        return Ok(vec![FfmpegJob {
-            args: a.0,
-            output,
-            expected_duration: info.duration,
-        }]);
+        return Ok(vec![single(a, output, info.duration)]);
     }
 
     let ranges = effective_ranges(plan, info);
@@ -256,9 +428,6 @@ pub fn build_jobs(
         let n = ranges.len();
         let mut jobs = Vec::with_capacity(n);
         for (i, r) in ranges.iter().enumerate() {
-            let start = to_millis(r.start);
-            let len = to_millis(r.end).saturating_sub(start);
-            let ends = clip_ends(plan, i, n);
             let name = if plan.ranges.is_empty() {
                 stem.clone()
             } else if plan.mode == OutputMode::Joined {
@@ -267,178 +436,288 @@ pub fn build_jobs(
                 format!("{stem} - clip {:02}", i + 1)
             };
             let output = output_for(name);
-            let mut a = Args::new();
-            a.input(&input, Some((start, len)));
-            let mut fc = format!("[0:v]{}", trim_video(len, None));
-            fc.push_str(&fades("fade", ends, len, d_ms));
-            fc.push_str("[v]");
-            if audio {
-                fc.push_str(&format!(";[0:a]{}", trim_audio(len, false)));
-                fc.push_str(&fades("afade", ends, len, d_ms));
-                fc.push_str("[a]");
-            }
-            a.push("-filter_complex");
-            a.push(fc);
-            map_outputs(&mut a, audio);
-            a.encode(audio, &output);
-            jobs.push(FfmpegJob {
-                args: a.0,
+            jobs.push(clip_job(
+                &input,
+                r,
+                clip_ends(plan, i, n),
+                plan,
+                info,
                 output,
-                expected_duration: Duration::from_millis(len),
-            });
+            ));
         }
         return Ok(jobs);
     }
-
-    // Joined, two or more ranges. One input per range (fast input seeking, and no frame
-    // buffering when ranges are out of order), each trimmed and normalised.
     let output = output_for(format!("{stem} - edit"));
-    let lens: Vec<u64> = ranges
-        .iter()
-        .map(|r| to_millis(r.end).saturating_sub(to_millis(r.start)))
-        .collect();
+    joined_job(&input, &ranges, plan, info, output, work_dir).map(|j| vec![j])
+}
+
+fn single(args: Args, output: PathBuf, expected: Duration) -> FfmpegJob {
+    FfmpegJob {
+        prepare: vec![],
+        work: None,
+        files: vec![],
+        args: args.0,
+        output,
+        expected_duration: expected,
+    }
+}
+
+/// One clip, cut, padded to its exact length (both streams) and faded, in one run.
+fn clip_job(
+    input: &Path,
+    r: &TimeRange,
+    ends: Ends,
+    plan: &EditPlan,
+    info: &MediaInfo,
+    output: PathBuf,
+) -> FfmpegJob {
+    let start = to_millis(r.start);
+    let len = to_millis(r.end).saturating_sub(start);
+    let d_ms = to_millis(plan.transitions.duration);
     let mut a = Args::new();
-    for (r, &len) in ranges.iter().zip(&lens) {
-        a.input(&input, Some((to_millis(r.start), len)));
-    }
-    let fps = (info.fps.0 > 0 && info.fps.1 > 0).then_some(info.fps);
-    let mut parts = Vec::new();
-    for (i, &len) in lens.iter().enumerate() {
-        parts.push(format!("[{i}:v]{}[v{i}]", trim_video(len, Some(fps))));
-        if audio {
-            parts.push(format!("[{i}:a]{}[a{i}]", trim_audio(len, true)));
+    a.input(input, Some((start, len)));
+    let (mut fc, samples, total_us) = match valid_rate(info.fps).map(Rate::new) {
+        Some(rate) => {
+            let k = rate.frames(len);
+            let mut v = norm_video(info, rate, k);
+            v.push_str(&vfades(ends, k, rate.frames(d_ms)));
+            (v, rate.samples(k), rate.micros(k))
         }
-    }
-    let total;
-    if plan.transitions.between {
-        let (offsets, t) = xfade_offsets(&lens, d_ms)
-            .ok_or_else(|| CoreError::BadPlan("Clips are too short for the dissolve.".into()))?;
-        total = t;
-        let d = secs_arg_ms(d_ms);
-        let (mut pv, mut pa) = ("v0".to_string(), "a0".to_string());
-        for (k, off) in offsets.iter().enumerate() {
-            let i = k + 1;
-            let (ov, oa) = (format!("vx{i}"), format!("ax{i}"));
-            parts.push(format!(
-                "[{pv}][v{i}]xfade=transition=fade:duration={d}:offset={}[{ov}]",
-                secs_arg_ms(*off)
-            ));
-            if audio {
-                parts.push(format!("[{pa}][a{i}]acrossfade=d={d}:c1=tri:c2=tri[{oa}]"));
-            }
-            (pv, pa) = (ov, oa);
-        }
-        parts.push(format!(
-            "[{pv}]{}[v]",
-            final_fades("fade", plan, total, d_ms)
-        ));
-        if audio {
-            parts.push(format!(
-                "[{pa}]{}[a]",
-                final_fades("afade", plan, total, d_ms)
-            ));
-        }
-    } else {
-        total = lens.iter().sum();
-        let inputs: String = (0..lens.len())
-            .map(|i| {
-                if audio {
-                    format!("[v{i}][a{i}]")
-                } else {
-                    format!("[v{i}]")
-                }
-            })
-            .collect();
-        let a_flag = u8::from(audio);
-        parts.push(format!(
-            "{inputs}concat=n={}:v=1:a={a_flag}[vc]{}",
-            lens.len(),
-            if audio { "[ac]" } else { "" }
-        ));
-        parts.push(format!("[vc]{}[v]", final_fades("fade", plan, total, d_ms)));
-        if audio {
-            parts.push(format!(
-                "[ac]{}[a]",
-                final_fades("afade", plan, total, d_ms)
-            ));
-        }
+        // Unknown rate: keep source timing, cut by time.
+        None => (
+            format!(
+                "[0:v]format=yuv420p,trim=end={},setpts=PTS-STARTPTS{}",
+                secs_arg_ms(len),
+                fades("fade", ends, len * 1000, d_ms)
+            ),
+            len * AUDIO_RATE / 1000,
+            len * 1000,
+        ),
+    };
+    fc.push_str("[v]");
+    if audio_of(info) {
+        fc.push(';');
+        fc.push_str(&norm_audio(samples));
+        fc.push_str(&fades("afade", ends, samples_us(samples), d_ms));
+        fc.push_str("[a]");
     }
     a.push("-filter_complex");
-    a.push(parts.join(";"));
-    map_outputs(&mut a, audio);
-    a.encode(audio, &output);
-    Ok(vec![FfmpegJob {
-        args: a.0,
-        output,
-        expected_duration: Duration::from_millis(total),
-    }])
+    a.push(fc);
+    a.map("v", audio_of(info).then_some("a"));
+    a.encode(audio_of(info));
+    single(a, output, Duration::from_micros(total_us))
 }
 
-fn map_outputs(a: &mut Args, audio: bool) {
-    a.extend(["-map", "[v]"]);
-    if audio {
-        a.extend(["-map", "[a]"]);
-    }
+fn audio_of(info: &MediaInfo) -> bool {
+    info.has_audio
 }
 
-/// `fps`: `None` for separate clips (keep source timing), `Some(rate)` when joining.
-/// Joined segments are padded (last frame cloned) and cut again to exactly `len`:
-/// a range ending at `end` can be longer than the video stream when the audio
-/// is longer (the container duration is the longer stream), and xfade offsets
-/// assume every segment has its full length.
-fn trim_video(len: u64, fps: Option<Option<(u32, u32)>>) -> String {
-    let l = secs_arg_ms(len);
-    let mut s = format!("trim=duration={l},setpts=PTS-STARTPTS");
-    if let Some(rate) = fps {
-        if let Some((n, d)) = rate {
-            s.push_str(&format!(",fps={n}/{d}"));
+/// A piece of the joined timeline: an intermediate file with its exact length.
+struct Segment {
+    file: PathBuf,
+    frames: u64,
+    samples: u64,
+}
+
+/// Joined edit of two or more ranges, in passes so that at most two clips are decoded at a
+/// time (memory stays flat however many ranges there are):
+///
+/// 1. per clip: cut, normalise (frame rate, size, padding) and split into head (dissolve in),
+///    body and tail (dissolve out) intermediates;
+/// 2. per dissolve: `xfade` tail i with head i+1 into a transition intermediate;
+/// 3. final: the concat demuxer plays body 1, transition 1, body 2, ... one file at a time;
+///    fades go on the whole timeline and the result is encoded once.
+fn joined_job(
+    input: &Path,
+    ranges: &[TimeRange],
+    plan: &EditPlan,
+    info: &MediaInfo,
+    output: PathBuf,
+    work_dir: &Path,
+) -> Result<FfmpegJob, CoreError> {
+    let audio = audio_of(info);
+    let rate = Rate::new(valid_rate(info.fps).unwrap_or(FALLBACK_RATE));
+    let d_ms = to_millis(plan.transitions.duration);
+    let dk = if plan.transitions.between {
+        rate.frames(d_ms)
+    } else {
+        0
+    };
+    let work = absolute(work_dir, "work folder")?.join(format!("clipcutter-edit-{}", random_tag()));
+    let n = ranges.len();
+    let mut prepare = Vec::new();
+    // (tail, head) file pairs per clip, filled in pass 1.
+    let mut heads: Vec<Option<Segment>> = Vec::with_capacity(n);
+    let mut tails: Vec<Option<Segment>> = Vec::with_capacity(n);
+    let mut bodies: Vec<Option<Segment>> = Vec::with_capacity(n);
+    for (i, r) in ranges.iter().enumerate() {
+        let start = to_millis(r.start);
+        let len = to_millis(r.end).saturating_sub(start);
+        let k = rate.frames(len);
+        let head = if i > 0 { dk } else { 0 };
+        let tail = if i + 1 < n { dk } else { 0 };
+        if head + tail > k {
+            return Err(CoreError::BadPlan(format!(
+                "{} is too short for the dissolve.",
+                clip_label(i, r)
+            )));
         }
-        // Pad and cut before settb, in the frame-rate time base, so the cut is frame exact.
-        s.push_str(&format!(
-            ",tpad=stop=-1:stop_mode=clone,trim=duration={l},settb=AVTB,format=yuv420p"
+        // (kind, first frame, end frame, threads)
+        let mut parts: Vec<(&str, u64, u64, &str)> = Vec::new();
+        if head > 0 {
+            parts.push(("head", 0, head, "2"));
+        }
+        if k - tail > head {
+            parts.push(("body", head, k - tail, "4"));
+        }
+        if tail > 0 {
+            parts.push(("tail", k - tail, k, "2"));
+        }
+        let m = parts.len();
+        let mut fc = norm_video(info, rate, k);
+        fc.push_str(&format!(",split={m}"));
+        for j in 0..m {
+            fc.push_str(&format!("[s{j}]"));
+        }
+        if audio {
+            fc.push(';');
+            fc.push_str(&norm_audio(rate.samples(k)));
+            fc.push_str(&format!(",asplit={m}"));
+            for j in 0..m {
+                fc.push_str(&format!("[t{j}]"));
+            }
+        }
+        for (j, &(_, f0, f1, _)) in parts.iter().enumerate() {
+            fc.push_str(&format!(
+                ";[s{j}]trim=start_frame={f0}:end_frame={f1},setpts=PTS-STARTPTS[v{j}]"
+            ));
+            if audio {
+                fc.push_str(&format!(
+                    ";[t{j}]atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS[a{j}]",
+                    rate.samples(f0),
+                    rate.samples(f1)
+                ));
+            }
+        }
+        let mut a = Args::new();
+        a.push("-n");
+        a.input(input, Some((start, len)));
+        a.push("-filter_complex");
+        a.push(fc);
+        let (mut h, mut b, mut t) = (None, None, None);
+        for (j, &(kind, f0, f1, threads)) in parts.iter().enumerate() {
+            let file = work.join(format!("clip{:02}-{kind}.nut", i + 1));
+            let (vl, al) = (format!("v{j}"), format!("a{j}"));
+            a.map(&vl, audio.then_some(al.as_str()));
+            a.intermediate(audio, threads, &file);
+            let seg = Segment {
+                file,
+                frames: f1 - f0,
+                samples: rate.samples(f1) - rate.samples(f0),
+            };
+            match kind {
+                "head" => h = Some(seg),
+                "body" => b = Some(seg),
+                _ => t = Some(seg),
+            }
+        }
+        prepare.push(FfmpegStep {
+            args: a.0,
+            expected_duration: Duration::from_micros(rate.micros(k)),
+        });
+        heads.push(h);
+        bodies.push(b);
+        tails.push(t);
+    }
+
+    // Pass 2: transitions, and the final order of segments.
+    let mut order: Vec<Segment> = Vec::new();
+    for i in 0..n {
+        if i > 0 && dk > 0 {
+            let (Some(tail), Some(head)) = (tails[i - 1].take(), heads[i].take()) else {
+                unreachable!("dissolve pieces are made for every neighbour");
+            };
+            let file = work.join(format!("dissolve{:02}.nut", i));
+            let mut fc = format!(
+                "[0:v][1:v]xfade=transition=fade:duration={}:offset=0,trim=end_frame={dk},format=yuv420p[v]",
+                secs_us(rate.micros(dk))
+            );
+            if audio {
+                fc.push_str(&format!(
+                    ";[0:a]afade=t=out:ns={}:curve=tri[a0];[1:a]afade=t=in:ns={}:curve=tri[a1];\
+                     [a0][a1]amix=inputs=2:normalize=0:duration=longest[a]",
+                    tail.samples, head.samples
+                ));
+            }
+            let mut a = Args::new();
+            a.push("-n");
+            a.input(&tail.file, None);
+            a.input(&head.file, None);
+            a.push("-filter_complex");
+            a.push(fc);
+            a.map("v", audio.then_some("a"));
+            a.intermediate(audio, "2", &file);
+            prepare.push(FfmpegStep {
+                args: a.0,
+                expected_duration: Duration::from_micros(rate.micros(dk)),
+            });
+            order.push(Segment {
+                file,
+                frames: dk,
+                samples: tail.samples.max(head.samples),
+            });
+        }
+        if let Some(b) = bodies[i].take() {
+            order.push(b);
+        }
+    }
+
+    // Pass 3: concat list (relative names, so the demuxer's safe mode accepts it).
+    let mut list = String::from("ffconcat version 1.0\n");
+    for s in &order {
+        let name = s.file.file_name().unwrap_or_default().to_string_lossy();
+        list.push_str(&format!(
+            "file '{name}'\nduration {}\n",
+            secs_us(rate.micros(s.frames))
         ));
     }
-    s
-}
-
-/// `pad`: when joining, pad with silence and cut again to exactly `len` (see [`trim_video`]).
-fn trim_audio(len: u64, pad: bool) -> String {
-    let l = secs_arg_ms(len);
-    let mut s = format!("atrim=duration={l},asetpts=PTS-STARTPTS");
-    if pad {
-        s.push_str(&format!(",apad,atrim=duration={l}"));
-    }
-    s
-}
-
-/// `,fade=t=in:st=0:d=D,fade=t=out:st=L-D:d=D` (or `afade`) for the ends that need it.
-fn fades(filter: &str, ends: Ends, len: u64, d: u64) -> String {
-    let mut s = String::new();
-    let ds = secs_arg_ms(d);
-    if ends.start {
-        s.push_str(&format!(",{filter}=t=in:st=0:d={ds}"));
-    }
-    if ends.end {
-        s.push_str(&format!(
-            ",{filter}=t=out:st={}:d={ds}",
-            secs_arg_ms(len.saturating_sub(d))
-        ));
-    }
-    s
-}
-
-/// Fades on the joined result; `anull`/`null` when none.
-fn final_fades(filter: &str, plan: &EditPlan, total: u64, d: u64) -> String {
+    let frames: u64 = order.iter().map(|s| s.frames).sum();
+    let samples: u64 = order.iter().map(|s| s.samples).sum();
     let ends = Ends {
         start: plan.transitions.fade_in,
         end: plan.transitions.fade_out,
     };
-    let s = fades(filter, ends, total, d);
-    match s.strip_prefix(',') {
-        Some(rest) => rest.to_string(),
-        None if filter == "afade" => "anull".into(),
-        None => "null".into(),
+    let list_path = work.join("list.ffconcat");
+    let mut fc = format!(
+        "[0:v]settb={}/{},setpts=N,fps={}{}[v]",
+        rate.d,
+        rate.n,
+        rate.arg(),
+        vfades(ends, frames, rate.frames(d_ms))
+    );
+    if audio {
+        fc.push_str(&format!(
+            ";[0:a]asetpts=N/SR/TB{}[a]",
+            fades("afade", ends, samples_us(samples), d_ms)
+        ));
     }
+    let mut a = Args::new();
+    // Every segment has the same format; a change would restart the filters (and N), so make
+    // it an error instead.
+    a.extend(["-reinit_filter", "0", "-f", "concat", "-safe", "1"]);
+    a.input(&list_path, None);
+    a.push("-filter_complex");
+    a.push(fc);
+    a.map("v", audio.then_some("a"));
+    a.encode(audio);
+    Ok(FfmpegJob {
+        prepare,
+        work: Some(work),
+        files: vec![(list_path, list)],
+        args: a.0,
+        output,
+        expected_duration: Duration::from_micros(rate.micros(frames)),
+    })
 }
 
 #[cfg(test)]
@@ -732,11 +1011,39 @@ mod tests {
         assert!(e.to_string().starts_with("The video is 1 s long"), "{e}");
     }
 
+    fn work() -> PathBuf {
+        out_dir().join("work")
+    }
+    fn bj(stem: &str, p: &EditPlan, i: &MediaInfo) -> Result<Vec<FfmpegJob>, CoreError> {
+        build_jobs(&input(), &out_dir(), stem, p, i, &work())
+    }
+
+    #[test]
+    fn rate_math() {
+        let r30 = Rate::new((30, 1));
+        assert_eq!(r30.frames(3000), 90);
+        assert_eq!(r30.frames(500), 15);
+        assert_eq!(r30.frames(10), 1, "at least one frame");
+        assert_eq!(r30.samples(15), 24_000);
+        assert_eq!(r30.micros(15), 500_000);
+        let ntsc = Rate::new((30000, 1001));
+        assert_eq!(ntsc.frames(3000), 90);
+        assert_eq!(ntsc.samples(1), 1602); // 1601.6
+        assert_eq!(ntsc.micros(30000), 1_001_000_000);
+        let pal = Rate::new((25, 1));
+        assert_eq!(pal.frames(500), 13); // 12.5 rounds up
+        assert_eq!(valid_rate((30, 1)), Some((30, 1)));
+        assert_eq!(valid_rate((240, 1)), Some((240, 1)));
+        assert_eq!(valid_rate((241, 1)), None);
+        assert_eq!(valid_rate((1, 2)), None);
+        assert_eq!(valid_rate((0, 1)), None);
+        assert_eq!(valid_rate((u32::MAX, 1)), None);
+        assert_eq!(valid_rate((1, 0)), None);
+    }
+
     #[test]
     fn whole_video_remux() {
-        let jobs = build_jobs(
-            &input(),
-            &out_dir(),
+        let jobs = bj(
             "My: Title",
             &plan(vec![], OutputMode::Separate, false, false, true, 1.0),
             &info(true),
@@ -746,13 +1053,12 @@ mod tests {
         let j = &jobs[0];
         assert_eq!(j.output, out_dir().join("My Title.mp4"));
         assert_eq!(j.expected_duration, sec(60.0));
+        assert!(j.prepare.is_empty() && j.work.is_none());
         let a = args_str(j);
         assert_eq!(arg_after(j, "-c"), "copy");
         assert!(!a.contains(&"-filter_complex".to_string()));
         assert!(a.windows(2).any(|w| w == ["-map", "0:a:0"]));
-        let jobs = build_jobs(
-            &input(),
-            &out_dir(),
+        let jobs = bj(
             "t",
             &plan(vec![], OutputMode::Joined, false, false, false, 1.0),
             &info(false),
@@ -771,15 +1077,18 @@ mod tests {
             false,
             1.0,
         );
-        let j = &build_jobs(&input(), &out_dir(), "t", &p, &info(true)).unwrap()[0];
+        let j = &bj("t", &p, &info(true)).unwrap()[0];
         let a = args_str(j);
-        for f in ["-nostdin", "-hide_banner", "-nostats", "-n"] {
+        for f in ["-nostdin", "-hide_banner", "-nostats"] {
             assert!(a.contains(&f.to_string()), "{f}");
         }
+        // The output (a temp file) and -y are added by run_ffmpeg, never here.
         assert!(!a.contains(&"-y".to_string()));
+        assert!(!a
+            .iter()
+            .any(|x| x.ends_with(".mp4") && x != &input().to_string_lossy()));
         assert_eq!(arg_after(j, "-progress"), "pipe:1");
         assert_eq!(arg_after(j, "-i"), input().to_string_lossy());
-        assert_eq!(a.last().unwrap(), &j.output.to_string_lossy());
         assert!(Path::new(&arg_after(j, "-i")).is_absolute());
         for (k, v) in [
             ("-c:v", "libx264"),
@@ -799,6 +1108,7 @@ mod tests {
             "t",
             &p,
             &info(true),
+            Path::new("-work"),
         )
         .unwrap()[0];
         assert!(Path::new(&arg_after(j, "-i")).is_absolute());
@@ -806,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn separate_with_fades() {
+    fn separate_with_fades_pads_both_streams() {
         let p = plan(
             vec![r(1.0, 4.0), r(10.5, 20.0)],
             OutputMode::Separate,
@@ -815,25 +1125,32 @@ mod tests {
             true,
             0.5,
         );
-        let jobs = build_jobs(&input(), &out_dir(), "Title", &p, &info(true)).unwrap();
+        let jobs = bj("Title", &p, &info(true)).unwrap();
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].output, out_dir().join("Title - clip 01.mp4"));
         assert_eq!(jobs[1].output, out_dir().join("Title - clip 02.mp4"));
         assert_eq!(jobs[1].expected_duration, sec(9.5));
         assert_eq!(arg_after(&jobs[1], "-ss"), "10.500");
         assert_eq!(arg_after(&jobs[1], "-t"), "9.500");
+        // 285 frames at 30 fps; fade out ends on the last frame (QA #6); audio 456000 samples.
         assert_eq!(
             arg_after(&jobs[1], "-filter_complex"),
-            "[0:v]trim=duration=9.500,setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.500,fade=t=out:st=9.000:d=0.500[v];\
-             [0:a]atrim=duration=9.500,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.500,afade=t=out:st=9.000:d=0.500[a]"
+            "[0:v]fps=30/1,format=yuv420p[src];color=c=black:s=320x240:r=30/1,format=yuv420p[bg];\
+             [bg][src]overlay=eof_action=repeat:format=yuv420,trim=end_frame=285,setpts=N,fps=30/1,\
+             fade=t=in:start_frame=0:nb_frames=15,fade=t=out:start_frame=269:nb_frames=15[v];\
+             [0:a]aresample=48000:async=1:first_pts=0,apad,atrim=end_sample=456000,\
+             afade=t=in:st=0:d=0.500,afade=t=out:st=9.000000:d=0.500[a]"
         );
+        assert!(jobs
+            .iter()
+            .all(|j| j.prepare.is_empty() && j.work.is_none()));
         let a = args_str(&jobs[0]);
         assert!(a.windows(2).any(|w| w == ["-map", "[v]"]));
         assert!(a.windows(2).any(|w| w == ["-map", "[a]"]));
     }
 
     #[test]
-    fn separate_no_audio() {
+    fn separate_unknown_rate_or_size() {
         let p = plan(
             vec![r(1.0, 4.0)],
             OutputMode::Separate,
@@ -842,17 +1159,32 @@ mod tests {
             false,
             0.5,
         );
-        let j = &build_jobs(&input(), &out_dir(), "T", &p, &info(false)).unwrap()[0];
+        let mut i = info(false);
+        i.fps = (0, 1);
+        let j = &bj("T", &p, &i).unwrap()[0];
         assert_eq!(
             arg_after(j, "-filter_complex"),
-            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fade=t=out:st=2.500:d=0.500[v]"
+            "[0:v]format=yuv420p,trim=end=3.000,setpts=PTS-STARTPTS,fade=t=out:st=2.500000:d=0.500[v]"
         );
         let a = args_str(j);
         assert!(!a.iter().any(|x| x == "[a]" || x == "-c:a"));
+        // Absurd rate (security L5): treated as unknown.
+        i.fps = (100_000, 1);
+        assert!(!arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex").contains("fps="));
+        // Unknown size: tpad clones the last frame instead of the black background.
+        let mut i = info(false);
+        i.width = 0;
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(
+            fc.starts_with(
+                "[0:v]fps=30/1,format=yuv420p,tpad=stop=-1:stop_mode=clone,trim=end_frame=90"
+            ),
+            "{fc}"
+        );
     }
 
     #[test]
-    fn joined_dissolves() {
+    fn joined_dissolves_in_passes() {
         let p = plan(
             vec![r(0.0, 3.0), r(5.0, 8.0), r(1.0, 4.0)],
             OutputMode::Joined,
@@ -861,29 +1193,68 @@ mod tests {
             true,
             0.5,
         );
-        let jobs = build_jobs(&input(), &out_dir(), "T", &p, &info(true)).unwrap();
+        let jobs = bj("T", &p, &info(true)).unwrap();
         assert_eq!(jobs.len(), 1);
         let j = &jobs[0];
         assert_eq!(j.output, out_dir().join("T - edit.mp4"));
         assert_eq!(j.expected_duration, sec(8.0));
-        assert_eq!(args_str(j).iter().filter(|x| *x == "-i").count(), 3);
-        let fc = arg_after(j, "-filter_complex");
-        let want = [
-            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v0]",
-            "[0:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a0]",
-            "[1:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v1]",
-            "[1:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a1]",
-            "[2:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30/1,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v2]",
-            "[2:a]atrim=duration=3.000,asetpts=PTS-STARTPTS,apad,atrim=duration=3.000[a2]",
-            "[v0][v1]xfade=transition=fade:duration=0.500:offset=2.500[vx1]",
-            "[a0][a1]acrossfade=d=0.500:c1=tri:c2=tri[ax1]",
-            "[vx1][v2]xfade=transition=fade:duration=0.500:offset=5.000[vx2]",
-            "[ax1][a2]acrossfade=d=0.500:c1=tri:c2=tri[ax2]",
-            "[vx2]fade=t=in:st=0:d=0.500,fade=t=out:st=7.500:d=0.500[v]",
-            "[ax2]afade=t=in:st=0:d=0.500,afade=t=out:st=7.500:d=0.500[a]",
-        ]
-        .join(";");
-        assert_eq!(fc, want);
+        let work_sub = j.work.clone().unwrap();
+        assert_eq!(work_sub.parent().unwrap(), work());
+        // 3 clip passes + 2 dissolves; each pass opens at most two inputs.
+        assert_eq!(j.prepare.len(), 5);
+        let strs = |a: &[OsString]| -> Vec<String> {
+            a.iter().map(|s| s.to_string_lossy().into_owned()).collect()
+        };
+        for s in &j.prepare {
+            let a = strs(&s.args);
+            assert!(a.iter().filter(|x| *x == "-i").count() <= 2);
+            assert!(a.contains(&"-n".to_string()));
+            assert!(a
+                .iter()
+                .filter(|x| x.ends_with(".nut"))
+                .all(|x| x.starts_with(&*work_sub.to_string_lossy())));
+        }
+        let middle = strs(&j.prepare[1].args);
+        let fc = &middle[middle.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(
+            fc.contains("trim=end_frame=90,setpts=N,fps=30/1,split=3[s0][s1][s2]"),
+            "{fc}"
+        );
+        assert!(fc.contains("[s0]trim=start_frame=0:end_frame=15,"), "{fc}");
+        assert!(fc.contains("[s1]trim=start_frame=15:end_frame=75,"), "{fc}");
+        assert!(fc.contains("[s2]trim=start_frame=75:end_frame=90,"), "{fc}");
+        assert!(
+            fc.contains("[t1]atrim=start_sample=24000:end_sample=120000,"),
+            "{fc}"
+        );
+        let first = strs(&j.prepare[0].args);
+        assert!(first.iter().any(|x| x.contains("split=2[s0][s1]")));
+        let dissolve = strs(&j.prepare[3].args);
+        assert!(dissolve.iter().any(|x| x.starts_with(
+            "[0:v][1:v]xfade=transition=fade:duration=0.500000:offset=0,trim=end_frame=15"
+        )));
+        // Final pass: concat of body 1, dissolve 1, body 2, dissolve 2, body 3.
+        assert_eq!(j.files.len(), 1);
+        let (list_path, list) = &j.files[0];
+        assert_eq!(list_path.parent().unwrap(), work_sub);
+        assert_eq!(
+            list,
+            "ffconcat version 1.0\n\
+             file 'clip01-body.nut'\nduration 2.500000\n\
+             file 'dissolve01.nut'\nduration 0.500000\n\
+             file 'clip02-body.nut'\nduration 2.000000\n\
+             file 'dissolve02.nut'\nduration 0.500000\n\
+             file 'clip03-body.nut'\nduration 2.500000\n"
+        );
+        assert_eq!(
+            arg_after(j, "-filter_complex"),
+            "[0:v]settb=1/30,setpts=N,fps=30/1,fade=t=in:start_frame=0:nb_frames=15,\
+             fade=t=out:start_frame=224:nb_frames=15[v];\
+             [0:a]asetpts=N/SR/TB,afade=t=in:st=0:d=0.500,afade=t=out:st=7.500000:d=0.500[a]"
+        );
+        assert_eq!(arg_after(j, "-f"), "concat");
+        assert_eq!(arg_after(j, "-safe"), "1");
+        assert_eq!(arg_after(j, "-reinit_filter"), "0");
     }
 
     #[test]
@@ -898,18 +1269,22 @@ mod tests {
         );
         let mut i = info(false);
         i.fps = (30000, 1001);
-        let j = &build_jobs(&input(), &out_dir(), "T", &p, &i).unwrap()[0];
-        assert_eq!(j.expected_duration, sec(5.5));
+        let j = &bj("T", &p, &i).unwrap()[0];
+        // 90 + 75 frames at 29.97.
+        assert_eq!(j.expected_duration, Duration::from_micros(5_505_500));
+        assert_eq!(j.prepare.len(), 2);
         assert_eq!(
             arg_after(j, "-filter_complex"),
-            "[0:v]trim=duration=3.000,setpts=PTS-STARTPTS,fps=30000/1001,tpad=stop=-1:stop_mode=clone,trim=duration=3.000,settb=AVTB,format=yuv420p[v0];\
-             [1:v]trim=duration=2.500,setpts=PTS-STARTPTS,fps=30000/1001,tpad=stop=-1:stop_mode=clone,trim=duration=2.500,settb=AVTB,format=yuv420p[v1];\
-             [v0][v1]concat=n=2:v=1:a=0[vc];[vc]null[v]"
+            "[0:v]settb=1001/30000,setpts=N,fps=30000/1001[v]"
         );
+        assert!(j.files[0]
+            .1
+            .contains("file 'clip02-body.nut'\nduration 2.502500\n"));
+        assert!(!args_str(j).iter().any(|x| x.contains("[a]")));
     }
 
     #[test]
-    fn joined_concat_with_audio() {
+    fn joined_unknown_rate_uses_30() {
         let p = plan(
             vec![r(0.0, 3.0), r(5.0, 7.5)],
             OutputMode::Joined,
@@ -918,14 +1293,18 @@ mod tests {
             false,
             1.0,
         );
-        let j = &build_jobs(&input(), &out_dir(), "T", &p, &info(true)).unwrap()[0];
+        let mut i = info(true);
+        i.fps = (0, 1);
+        let j = &bj("T", &p, &i).unwrap()[0];
         let fc = arg_after(j, "-filter_complex");
         assert!(
-            fc.contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][ac]"),
+            fc.starts_with(
+                "[0:v]settb=1/30,setpts=N,fps=30/1,fade=t=out:start_frame=134:nb_frames=30[v]"
+            ),
             "{fc}"
         );
         assert!(
-            fc.ends_with("[vc]fade=t=out:st=4.500:d=1.000[v];[ac]afade=t=out:st=4.500:d=1.000[a]"),
+            fc.ends_with("[0:a]asetpts=N/SR/TB,afade=t=out:st=4.500000:d=1.000[a]"),
             "{fc}"
         );
     }
@@ -940,8 +1319,9 @@ mod tests {
             true,
             0.5,
         );
-        let j = &build_jobs(&input(), &out_dir(), "T", &p, &info(true)).unwrap()[0];
+        let j = &bj("T", &p, &info(true)).unwrap()[0];
         assert_eq!(j.output, out_dir().join("T - edit.mp4"));
+        assert!(j.prepare.is_empty());
         assert!(!arg_after(j, "-filter_complex").contains("xfade"));
         assert_eq!(j.expected_duration, sec(3.0));
     }
@@ -949,9 +1329,14 @@ mod tests {
     #[test]
     fn whole_video_with_fades_reencodes() {
         let p = plan(vec![], OutputMode::Joined, true, true, false, 1.0);
-        let j = &build_jobs(&input(), &out_dir(), "T", &p, &info(true)).unwrap()[0];
+        let j = &bj("T", &p, &info(true)).unwrap()[0];
         assert_eq!(j.output, out_dir().join("T.mp4"));
-        assert!(arg_after(j, "-filter_complex").contains("fade=t=out:st=59.000:d=1.000"));
+        let fc = arg_after(j, "-filter_complex");
+        assert!(
+            fc.contains("fade=t=out:start_frame=1769:nb_frames=30"),
+            "{fc}"
+        );
+        assert!(fc.contains("afade=t=out:st=59.000000:d=1.000"), "{fc}");
         assert_eq!(arg_after(j, "-c:v"), "libx264");
     }
 
@@ -966,9 +1351,46 @@ mod tests {
             1.0,
         );
         assert!(matches!(
-            build_jobs(&input(), &out_dir(), "T", &p, &info(true)),
+            bj("T", &p, &info(true)),
             Err(CoreError::BadPlan(_))
         ));
+    }
+
+    #[test]
+    fn end_slightly_past_duration_is_clamped() {
+        // QA: YouTube's rounded duration can be up to 0.5 s longer than the file.
+        let p = plan(
+            vec![r(55.0, 60.4)],
+            OutputMode::Separate,
+            false,
+            false,
+            false,
+            1.0,
+        );
+        let j = &bj("T", &p, &info(true)).unwrap()[0];
+        assert_eq!(arg_after(j, "-t"), "5.000");
+        assert_eq!(j.expected_duration, sec(5.0));
+        let p = plan(
+            vec![r(55.0, 60.501)],
+            OutputMode::Separate,
+            false,
+            false,
+            false,
+            1.0,
+        );
+        assert!(validate_plan(&p, &info(true)).is_err());
+        let p = plan(
+            vec![r(59.95, 60.3)],
+            OutputMode::Separate,
+            false,
+            false,
+            false,
+            1.0,
+        );
+        assert!(validate_plan(&p, &info(true))
+            .unwrap_err()
+            .to_string()
+            .contains("shorter than 0.1 s"));
     }
 
     #[test]
@@ -981,7 +1403,7 @@ mod tests {
             false,
             1.0,
         );
-        let j = &build_jobs(&input(), &out_dir(), "///", &p, &info(true)).unwrap()[0];
+        let j = &bj("///", &p, &info(true)).unwrap()[0];
         assert_eq!(j.output, out_dir().join("video - clip 01.mp4"));
     }
 }
