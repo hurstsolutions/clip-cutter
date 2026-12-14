@@ -23,50 +23,50 @@
       }
     },
     "ffmpeg": {
-      "version": "n8.1.2 (shaka-project/static-ffmpeg-binaries release n8.1.2-1)",
+      "version": "n7.1 (shaka-project/static-ffmpeg-binaries release n7.1-2)",
       "license": "GPL-3.0-or-later (built with --enable-gpl --enable-version3; includes x264, x265)",
       "homepage": "https://github.com/shaka-project/static-ffmpeg-binaries",
-      "source": "https://github.com/FFmpeg/FFmpeg/tree/n8.1.2 ; build recipe and dependency versions: https://github.com/shaka-project/static-ffmpeg-binaries/tree/n8.1.2-1",
+      "source": "https://github.com/FFmpeg/FFmpeg/tree/n7.1 ; build recipe and dependency versions: https://github.com/shaka-project/static-ffmpeg-binaries/tree/n7.1-2",
       "artifacts": {
         "macos-arm64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffmpeg-osx-arm64",
-          "sha256": "e7b9fcd97f95f333512d6e8b8ac24d9dbc08f189f36047695499bd7b57214b22"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffmpeg-osx-arm64",
+          "sha256": "2888bb707bdc25d44e3eaf23c061db7549fc26995a5cbb359ad04465b6522f96"
         },
         "macos-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffmpeg-osx-x64",
-          "sha256": "62c87854d851f202fc4a29bdda0fe7b6ebcddd37b863482ce1bdc81151b03fe4"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffmpeg-osx-x64",
+          "sha256": "72bcfcd47dac126f9b0b025487785e53c9d8c0fda7a4cd49363641b52d40809b"
         },
         "windows-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffmpeg-win-x64.exe",
-          "sha256": "4044b3924c977ad31229d504c5d5b8685f9553124fbaff6e9c99048b42830341"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffmpeg-win-x64.exe",
+          "sha256": "14736a2c4fb21cbcabb9900cbe37e037c2a40303b948b98c27d76bd1f9c5b827"
         },
         "linux-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffmpeg-linux-x64",
-          "sha256": "9eac5b2b5076db5ff853a6fa0dcd6b8de7d0cac8481eadda6c47cd935825f1ee"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffmpeg-linux-x64",
+          "sha256": "c656811eecb083e3e0e8ee706a572fd919d275ba5ab34eb9f4762302afce4270"
         }
       }
     },
     "ffprobe": {
-      "version": "n8.1.2 (shaka-project/static-ffmpeg-binaries release n8.1.2-1)",
+      "version": "n7.1 (shaka-project/static-ffmpeg-binaries release n7.1-2)",
       "license": "GPL-3.0-or-later (built with --enable-gpl --enable-version3; includes x264, x265)",
       "homepage": "https://github.com/shaka-project/static-ffmpeg-binaries",
-      "source": "https://github.com/FFmpeg/FFmpeg/tree/n8.1.2 ; build recipe and dependency versions: https://github.com/shaka-project/static-ffmpeg-binaries/tree/n8.1.2-1",
+      "source": "https://github.com/FFmpeg/FFmpeg/tree/n7.1 ; build recipe and dependency versions: https://github.com/shaka-project/static-ffmpeg-binaries/tree/n7.1-2",
       "artifacts": {
         "macos-arm64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffprobe-osx-arm64",
-          "sha256": "ded4c698b8ff38d0bc1fd30fcc5e768dc46f58bc15a8dfd61f98615ba49cde5c"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffprobe-osx-arm64",
+          "sha256": "f0732ba94dba86654cf2e4d528a273afa49477ad8c2a6aacfc1e898503d7d717"
         },
         "macos-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffprobe-osx-x64",
-          "sha256": "d530823f480a3c7eb6334f18a00197d1e9f1070e86172b9aa89c4bf4022bd879"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffprobe-osx-x64",
+          "sha256": "cdaf5ff8fcb063b633928fb3b4abc36a054131df688500f686a58204e1453a27"
         },
         "windows-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffprobe-win-x64.exe",
-          "sha256": "fc37ca23d31ee08bb8f7e108edf3822f6ef3efc1a8d306bbe0b779190230710b"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffprobe-win-x64.exe",
+          "sha256": "a1fa3eda04a67691e44ab0ccc06fa7e091b951eb1f50fd0a786dd20ef0e41d3f"
         },
         "linux-x64": {
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffprobe-linux-x64",
-          "sha256": "065d3c56926052a76e884c4e4b51b7d95248da9391ab7effdcca6b94ceab98cf"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n7.1-2/ffprobe-linux-x64",
+          "sha256": "31c308c383fc0be13c5b8d83e98eb4acca7011f2f79eec8dc57a2a04796255e5"
         }
       }
     },
