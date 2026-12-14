@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use cc_core::{CoreError, EditPlan, FfmpegJob, MediaInfo, OutputMode, TimeRange, Transitions};
 use cc_download::{DlError, VideoInfo, VideoUrl};
+
+use crate::disk::DISK_FULL_PREFIX;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_URL_LEN: usize = 2048;
@@ -67,7 +69,9 @@ pub fn check_request(req: &JobRequest) -> Result<CheckedRequest, String> {
     } else {
         DEFAULT_DISSOLVE
     };
-    let out = req.output_dir.trim();
+    // Used exactly as given (security N4): no trimming, so the folder checked is the folder
+    // written to.
+    let out = req.output_dir.as_str();
     if out.is_empty() {
         return Err("Choose an output folder.".into());
     }
@@ -423,38 +427,68 @@ const MAX_DETAILS_CHARS: usize = 4000;
 fn known_failure(raw: &str) -> Option<&'static str> {
     let l = raw.to_ascii_lowercase();
     let has = |pats: &[&str]| pats.iter().any(|p| l.contains(p));
-    Some(
-        if has(&[
-            "no space left on device",
-            "not enough space on the disk",
-            "disk full",
-            "os error 112",
-            "os error 28)",
-        ]) {
-            "There is not enough free disk space. Free up some space (or choose an output folder on another drive) and try again."
-        } else if has(&["read-only file system", "os error 30)"]) {
-            "The output folder is on a read-only drive. Choose another output folder."
-        } else if has(&[
-            "permission denied",
-            "access is denied",
-            "operation not permitted",
-            "os error 13)",
-            "os error 5)",
-            "os error 1)",
-        ]) {
-            "ClipCutter isn't allowed to write there. Choose another output folder (for example in Movies or Videos) and try again."
-        } else if has(&["hardware accelerated av1 decoding", "av1"])
-            && has(&[
-                "failed to get pixel format",
-                "hardware accelerated av1",
-                "function not implemented",
-            ])
-        {
-            "This video is in the AV1 format, which ClipCutter can't decode on this computer."
-        } else {
-            return None;
-        },
-    )
+    Some(if mentions_disk_full(raw) {
+        "A drive is full (the one with the temporary folder or the one with the output folder). Free up some space and try again."
+    } else if has(&["read-only file system", "os error 30)"]) {
+        "The output folder is on a read-only drive. Choose another output folder."
+    } else if has(&[
+        "permission denied",
+        "access is denied",
+        "operation not permitted",
+        "os error 13)",
+        "os error 5)",
+        "os error 1)",
+    ]) {
+        "ClipCutter isn't allowed to write there. Choose another output folder (for example in Movies or Videos) and try again."
+    } else if has(&["hardware accelerated av1 decoding", "av1"])
+        && has(&[
+            "failed to get pixel format",
+            "hardware accelerated av1",
+            "function not implemented",
+        ])
+    {
+        "This video is in the AV1 format, which ClipCutter can't decode on this computer."
+    } else {
+        return None;
+    })
+}
+
+/// True if `raw` says a drive is full.
+fn mentions_disk_full(raw: &str) -> bool {
+    let l = raw.to_ascii_lowercase();
+    [
+        "no space left on device",
+        "not enough space on the disk",
+        "disk full",
+        "disk quota exceeded",
+        "os error 112)",
+        "os error 28)",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+}
+
+/// A disk-full failure while writing into `dir` becomes a message saying which folder's drive
+/// is full (`temp`: the temporary folder, else the output folder). Others pass through.
+fn locate_disk_full(e: JobError, temp: bool, dir: &Path) -> JobError {
+    match e {
+        JobError::Failed(m) if !m.starts_with(DISK_FULL_PREFIX) && mentions_disk_full(&m) => {
+            JobError::Failed(if temp {
+                format!(
+                    "{DISK_FULL_PREFIX} for the temporary files: the drive with the temporary \
+                     folder ({}) is full. Free up space on that drive and try again.",
+                    dir.display()
+                )
+            } else {
+                format!(
+                    "{DISK_FULL_PREFIX} in the output folder ({}): its drive is full. Free up \
+                     space there or choose an output folder on another drive, and try again.",
+                    dir.display()
+                )
+            })
+        }
+        e => e,
+    }
 }
 
 /// Cut `s` to at most `max` characters, ending in "…" when cut.
@@ -473,7 +507,9 @@ fn cap_chars(s: &str, max: usize) -> String {
 pub fn user_error(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim();
     let details = || Some(cap_chars(raw, MAX_DETAILS_CHARS));
-    if let Some(short) = known_failure(raw) {
+    // Our own disk-space messages already say which drive; show them as they are.
+    let ours = raw.starts_with(DISK_FULL_PREFIX);
+    if let Some(short) = known_failure(raw).filter(|_| !ours) {
         return (short.to_string(), details());
     }
     // Keep the start of the message (it says what failed) on one line.
@@ -572,12 +608,23 @@ fn run_steps(
     let info = p.fetch_info(&url, &cancel)?;
     check_cancel(&cancel)?;
 
-    std::fs::create_dir_all(&req.output_dir)
-        .map_err(|e| JobError::Failed(format!("Cannot create the output folder: {e}")))?;
-    check_writable(&req.output_dir)
-        .map_err(|e| JobError::Failed(format!("Can't write to the output folder: {e}")))?;
-    let dir = crate::paths::private_work_dir(&env.temp_parent)
-        .map_err(|e| JobError::Failed(format!("Cannot create a temporary folder: {e}")))?;
+    let out_full = |e: JobError| locate_disk_full(e, false, &req.output_dir);
+    let temp_full = |e: JobError| locate_disk_full(e, true, &env.temp_parent);
+    std::fs::create_dir_all(&req.output_dir).map_err(|e| {
+        out_full(JobError::Failed(format!(
+            "Cannot create the output folder: {e}"
+        )))
+    })?;
+    check_writable(&req.output_dir).map_err(|e| {
+        out_full(JobError::Failed(format!(
+            "Can't write to the output folder: {e}"
+        )))
+    })?;
+    let dir = crate::paths::private_work_dir(&env.temp_parent).map_err(|e| {
+        temp_full(JobError::Failed(format!(
+            "Cannot create a temporary folder: {e}"
+        )))
+    })?;
     let work_path = dir.path().to_path_buf();
     *work = Some(dir);
 
@@ -596,7 +643,8 @@ fn run_steps(
                 emit,
             );
         };
-        p.download(&url, &work_path, &cancel, &mut on)?
+        p.download(&url, &work_path, &cancel, &mut on)
+            .map_err(temp_full)?
     };
     check_cancel(&cancel)?;
 
@@ -609,6 +657,11 @@ fn run_steps(
     p.validate_plan(&plan, &media)?;
     let stem = p.file_stem(&info.title, &info.id);
     let jobs = p.build_jobs(&input, &req.output_dir, &stem, &plan, &media, &work_path)?;
+    // Fail now rather than after an hour of encoding if a drive is too full.
+    let src_bytes = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
+    let need = cc_core::estimate_disk_use(&jobs, src_bytes, media.duration);
+    crate::disk::check_space(need, &work_path, &req.output_dir, &crate::disk::free_space)
+        .map_err(JobError::Failed)?;
     let n = jobs.len();
     for (i, job) in jobs.iter().enumerate() {
         check_cancel(&cancel)?;
@@ -928,6 +981,8 @@ mod tests {
                 width: 640,
                 height: 360,
                 fps: (30, 1),
+                sar: (1, 1),
+                full_range: false,
             })
         }
         fn parse_ranges(&self, text: &str, d: Duration) -> Result<Vec<TimeRange>, JobError> {
@@ -1215,9 +1270,64 @@ mod tests {
     }
 
     #[test]
+    fn disk_full_messages_say_which_folder() {
+        let raw = JobError::Failed(
+            "ERROR: unable to write data: [Errno 28] No space left on device".into(),
+        );
+        let JobError::Failed(m) = locate_disk_full(raw, true, Path::new("/tmp")) else {
+            panic!()
+        };
+        assert!(
+            m.starts_with("Not enough free disk space for the temporary files"),
+            "{m}"
+        );
+        assert!(m.contains("(/tmp)"));
+        // Shown as is (not replaced by the generic text), whether from here or cc-core.
+        assert_eq!(user_error(&m).0, m);
+        let core = cc_core::CoreError::DiskFull(
+            "Not enough free disk space in the output folder (/o): its drive is full.".into(),
+        );
+        let JobError::Failed(m) = JobError::from(core) else {
+            panic!()
+        };
+        assert_eq!(
+            user_error(&m).0,
+            "Not enough free disk space in the output folder (/o): its drive is full."
+        );
+        let JobError::Failed(m) = locate_disk_full(
+            JobError::Failed("Disk quota exceeded".into()),
+            false,
+            Path::new("/o"),
+        ) else {
+            panic!()
+        };
+        assert!(
+            m.starts_with("Not enough free disk space in the output folder (/o)"),
+            "{m}"
+        );
+        assert_eq!(
+            locate_disk_full(JobError::Failed("other".into()), false, Path::new("/o")),
+            JobError::Failed("other".into())
+        );
+    }
+
+    /// Security N4: the output folder is used exactly as given, never trimmed into another.
+    #[test]
+    fn output_dir_is_not_trimmed() {
+        let mut r = req();
+        r.output_dir = format!("{} ", r.output_dir);
+        assert_eq!(
+            check_request(&r).unwrap().output_dir,
+            PathBuf::from(r.output_dir.clone())
+        );
+        r.output_dir = " /out".into();
+        assert!(check_request(&r).unwrap_err().contains("full path"));
+    }
+
+    #[test]
     fn user_errors_are_short_and_plain() {
         let cases = [
-            ("ffmpeg failed: [out#0/mp4 @ 0x1] Error writing trailer: No space left on device", "disk space"),
+            ("ffmpeg failed: [out#0/mp4 @ 0x1] Error writing trailer: No space left on device", "drive is full"),
             ("ffmpeg failed: Error opening output /x.mp4: Permission denied", "isn't allowed"),
             ("Can't write to the output folder: Access is denied. (os error 5)", "isn't allowed"),
             ("Can't write to the output folder: Read-only file system (os error 30)", "read-only"),

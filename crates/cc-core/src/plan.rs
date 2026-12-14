@@ -139,6 +139,12 @@ pub fn validate_plan(plan: &EditPlan, info: &MediaInfo) -> Result<(), CoreError>
             }
         }
     }
+    // Same frame math as the build, when the frame rate is known (after the download).
+    if joined(plan) {
+        if let Some(rate) = valid_rate(info.fps).map(Rate::new) {
+            joined_timeline(plan, &ranges, rate)?;
+        }
+    }
     if plan.mode == OutputMode::Joined {
         let lens: Vec<u64> = ranges.iter().map(|r| to_millis(r.end - r.start)).collect();
         let d = if dissolves(plan) {
@@ -222,8 +228,9 @@ fn secs_us(us: u64) -> String {
     format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
 }
 
+/// Microseconds in `s` samples at [`AUDIO_RATE`], rounded down (no overflow for any `s`).
 fn samples_us(s: u64) -> u64 {
-    s * 1_000_000 / AUDIO_RATE
+    u64::try_from(u128::from(s) * 1_000_000 / u128::from(AUDIO_RATE)).unwrap_or(u64::MAX)
 }
 
 struct Args(Vec<OsString>);
@@ -271,16 +278,27 @@ impl Args {
         }
         self.extend(["-movflags", "+faststart"]);
     }
-    /// Near-lossless intermediate: fast, low-memory H.264 (headers repeated on keyframes so
-    /// segments from different runs concatenate) and PCM audio, in NUT (exact time bases).
-    fn intermediate(&mut self, has_audio: bool, threads: &str, out: &Path) {
+    /// Near-lossless intermediate, in NUT (exact time bases), with headers repeated on
+    /// keyframes so segments from different runs (and settings) concatenate, and lossless,
+    /// sample-exact FLAC audio. `compact`: the long-lived bodies, at CRF 12 "veryfast"
+    /// (about half the size of CRF 10 "ultrafast", which matters for temporary disk space;
+    /// the final output loses about 1 dB PSNR, still far above its own CRF 18). The short
+    /// heads, tails and dissolves stay CRF 10 "ultrafast": they are small or deleted early,
+    /// and without lookahead their encoders use far less memory (a clip pass runs up to
+    /// three encoders at once).
+    fn intermediate(&mut self, has_audio: bool, compact: bool, threads: &str, out: &Path) {
+        let (preset, crf) = if compact {
+            ("veryfast", "12")
+        } else {
+            ("ultrafast", "10")
+        };
         self.extend([
             "-c:v",
             "libx264",
             "-preset",
-            "ultrafast",
+            preset,
             "-crf",
-            "10",
+            crf,
             "-pix_fmt",
             "yuv420p",
             "-threads",
@@ -289,7 +307,7 @@ impl Args {
             "dump_extra=freq=keyframe",
         ]);
         if has_audio {
-            self.extend(["-c:a", "pcm_s16le"]);
+            self.extend(["-c:a", "flac"]);
         }
         self.extend(["-f", "nut"]);
         self.push(out.as_os_str());
@@ -310,21 +328,80 @@ fn dims_ok(info: &MediaInfo) -> bool {
     (1..=MAX_DIM).contains(&info.width) && (1..=MAX_DIM).contains(&info.height)
 }
 
+/// `setsar` options keeping the source's sample aspect ratio exactly (`max`: setsar would
+/// otherwise round e.g. 7696/7677 to 1/1); square pixels when unknown.
+fn sar_arg(info: &MediaInfo) -> String {
+    let (n, d) = match info.sar {
+        (n, d) if n > 0 && d > 0 && n <= 65_535 && d <= 65_535 => (n, d),
+        _ => (1, 1),
+    };
+    format!("sar={n}/{d}:max=65535")
+}
+
+/// Pixel format of every re-encode: 4:2:0 in limited ("TV") range. Full-range input is
+/// converted, so black is the same level everywhere and fades end on true black.
+fn yuv420(info: &MediaInfo) -> &'static str {
+    if info.full_range {
+        "scale=in_range=pc:out_range=tv,format=yuv420p"
+    } else {
+        "format=yuv420p"
+    }
+}
+
+/// libx264 needs an even frame size in 4:2:0. An odd size gets one more column/row that
+/// repeats its neighbour (no scaling, so no softening; the aspect changes by under 0.25 %).
+fn even(v: u32) -> u32 {
+    v + (v & 1)
+}
+
+/// `fillborders` smearing the added column/row of an odd-sized frame into the padding.
+fn smear_odd_edges(info: &MediaInfo) -> String {
+    let (r, b) = (info.width & 1, info.height & 1);
+    if r + b == 0 {
+        String::new()
+    } else {
+        format!(",fillborders=right={r}:bottom={b}:mode=smear")
+    }
+}
+
+/// Pad (from the frames' own size) to an even size: exact when the size is known.
+fn pad_even(info: &MediaInfo) -> String {
+    if !dims_ok(info) {
+        ",pad=w=ceil(iw/2)*2:h=ceil(ih/2)*2".into()
+    } else if (info.width | info.height) & 1 == 1 {
+        format!(
+            ",pad={}:{}{}",
+            even(info.width),
+            even(info.height),
+            smear_odd_edges(info)
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Filter chain from `[0:v]` giving exactly `k` frames at `rate` from time 0: the range's
 /// frames over a black background, so a video stream that ends early keeps its last frame and
 /// one with no frame in the range is black. Without a known frame size, `tpad` clones the
-/// last frame instead.
+/// last frame instead. Always an even size in limited-range 4:2:0, with the source's sample
+/// aspect ratio (anamorphic video keeps its display aspect).
 fn norm_video(info: &MediaInfo, rate: Rate, k: u64) -> String {
     let r = rate.arg();
+    let px = yuv420(info);
     if dims_ok(info) {
         format!(
-            "[0:v]fps={r},format=yuv420p[src];color=c=black:s={}x{}:r={r},format=yuv420p[bg];\
-             [bg][src]overlay=eof_action=repeat:format=yuv420,trim=end_frame={k},setpts=N,fps={r}",
-            info.width, info.height
+            "[0:v]fps={r},{px}[src];color=c=black:s={}x{}:r={r},format=yuv420p[bg];\
+             [bg][src]overlay=eof_action=repeat:format=yuv420,setsar={}{},\
+             trim=end_frame={k},setpts=N,fps={r}",
+            even(info.width),
+            even(info.height),
+            sar_arg(info),
+            smear_odd_edges(info),
         )
     } else {
         format!(
-            "[0:v]fps={r},format=yuv420p,tpad=stop=-1:stop_mode=clone,trim=end_frame={k},setpts=N"
+            "[0:v]fps={r},{px}{},tpad=stop=-1:stop_mode=clone,trim=end_frame={k},setpts=N",
+            pad_even(info)
         )
     }
 }
@@ -486,12 +563,14 @@ fn clip_job(
         // Unknown rate: keep source timing, cut by time.
         None => (
             format!(
-                "[0:v]format=yuv420p,trim=end={},setpts=PTS-STARTPTS{}",
+                "[0:v]{}{},trim=end={},setpts=PTS-STARTPTS{}",
+                yuv420(info),
+                pad_even(info),
                 secs_arg_ms(len),
                 fades("fade", ends, len * 1000, d_ms)
             ),
-            len * AUDIO_RATE / 1000,
-            len * 1000,
+            len.saturating_mul(AUDIO_RATE) / 1000,
+            len.saturating_mul(1000),
         ),
     };
     fc.push_str("[v]");
@@ -519,14 +598,109 @@ struct Segment {
     samples: u64,
 }
 
+/// Where each clip of a joined edit lies on the output timeline, in frames: clip `i` covers
+/// frames `start[i]..end[i]` and overlaps the previous clip by `end[i-1] - start[i]` frames
+/// (its dissolve). The positions are the exact times (sum of the clip lengths so far minus
+/// one dissolve per join) rounded once, so the total length is exact to a frame however many
+/// clips there are, instead of losing a rounding error per join.
+struct Timeline {
+    start: Vec<u64>,
+    end: Vec<u64>,
+}
+
+impl Rate {
+    /// Frame number at `ms` milliseconds on a timeline, rounded to nearest (halves up).
+    fn frame_at(self, ms: u64) -> u64 {
+        let (n, d) = (u128::from(self.n), u128::from(self.d));
+        u64::try_from((u128::from(ms) * n * 2 + d * 1000) / (d * 2000)).unwrap_or(u64::MAX)
+    }
+}
+
+/// The timeline of clips of `lens` ms joined with dissolves of `d` ms (0: plain cuts).
+/// `None` if a clip is not longer than the dissolve (validate_plan rejects that).
+fn timeline(rate: Rate, lens: &[u64], d: u64) -> Option<Timeline> {
+    let (mut start, mut end) = (Vec::new(), Vec::new());
+    let mut t = 0u64;
+    for (i, &len) in lens.iter().enumerate() {
+        if i > 0 {
+            t = t.checked_sub(d)?;
+        }
+        start.push(rate.frame_at(t));
+        t = t.checked_add(len)?;
+        end.push(rate.frame_at(t));
+    }
+    Some(Timeline { start, end })
+}
+
+/// The frame timeline of a joined edit, checked: every clip has at least one frame and room
+/// for its dissolves. The same check runs in [`validate_plan`] once the frame rate is known,
+/// so a plan it accepts always builds.
+fn joined_timeline(
+    plan: &EditPlan,
+    ranges: &[TimeRange],
+    rate: Rate,
+) -> Result<Timeline, CoreError> {
+    let lens: Vec<u64> = ranges
+        .iter()
+        .map(|r| to_millis(r.end).saturating_sub(to_millis(r.start)))
+        .collect();
+    let d = plan.transitions.duration;
+    let d_ms = if plan.transitions.between {
+        to_millis(d)
+    } else {
+        0
+    };
+    let bad = |m: String| CoreError::BadPlan(m);
+    let tl = timeline(rate, &lens, d_ms)
+        .ok_or_else(|| bad("A clip is not longer than the dissolve.".into()))?;
+    let n = ranges.len();
+    for (i, r) in ranges.iter().enumerate() {
+        let k = tl.end[i] - tl.start[i];
+        let head = if i > 0 {
+            tl.end[i - 1].saturating_sub(tl.start[i])
+        } else {
+            0
+        };
+        let tail = if i + 1 < n {
+            tl.end[i].saturating_sub(tl.start[i + 1])
+        } else {
+            0
+        };
+        let fps = rate.n as f64 / rate.d as f64;
+        if k == 0 {
+            return Err(bad(format!(
+                "{} is shorter than one frame of this video ({fps:.3} fps).",
+                clip_label(i, r)
+            )));
+        }
+        if head + tail > k {
+            let ends = if i > 0 && i + 1 < n {
+                "both ends"
+            } else {
+                "one end"
+            };
+            return Err(bad(format!(
+                "{} is too short for a {} dissolve on {ends} at {fps:.3} fps.",
+                clip_label(i, r),
+                format_secs(d)
+            )));
+        }
+    }
+    Ok(tl)
+}
+
 /// Joined edit of two or more ranges, in passes so that at most two clips are decoded at a
 /// time (memory stays flat however many ranges there are):
 ///
 /// 1. per clip: cut, normalise (frame rate, size, padding) and split into head (dissolve in),
 ///    body and tail (dissolve out) intermediates;
-/// 2. per dissolve: `xfade` tail i with head i+1 into a transition intermediate;
+/// 2. per dissolve: `xfade` tail i with head i+1 into a transition intermediate, then delete
+///    the tail and head (only bodies and transitions stay on disk);
 /// 3. final: the concat demuxer plays body 1, transition 1, body 2, ... one file at a time;
 ///    fades go on the whole timeline and the result is encoded once.
+///
+/// Frame and sample counts come from one [`timeline`]: a dissolve's tail and head have the
+/// same number of frames and of samples, and the total is exact.
 fn joined_job(
     input: &Path,
     ranges: &[TimeRange],
@@ -538,30 +712,31 @@ fn joined_job(
     let audio = audio_of(info);
     let rate = Rate::new(valid_rate(info.fps).unwrap_or(FALLBACK_RATE));
     let d_ms = to_millis(plan.transitions.duration);
-    let dk = if plan.transitions.between {
-        rate.frames(d_ms)
-    } else {
-        0
-    };
+    let tl = joined_timeline(plan, ranges, rate)?;
+    // Audio sample on the output timeline at the start of output frame `f`.
+    let gs = |f: u64| rate.samples(f);
     let work = absolute(work_dir, "work folder")?.join(format!("clipcutter-edit-{}", random_tag()));
     let n = ranges.len();
+    // Frames shared by clip i-1 and clip i (the dissolve before clip i); 0 for i = 0.
+    let overlap = |i: usize| {
+        if i == 0 {
+            0
+        } else {
+            tl.end[i - 1].saturating_sub(tl.start[i])
+        }
+    };
     let mut prepare = Vec::new();
-    // (tail, head) file pairs per clip, filled in pass 1.
     let mut heads: Vec<Option<Segment>> = Vec::with_capacity(n);
     let mut tails: Vec<Option<Segment>> = Vec::with_capacity(n);
     let mut bodies: Vec<Option<Segment>> = Vec::with_capacity(n);
     for (i, r) in ranges.iter().enumerate() {
         let start = to_millis(r.start);
         let len = to_millis(r.end).saturating_sub(start);
-        let k = rate.frames(len);
-        let head = if i > 0 { dk } else { 0 };
-        let tail = if i + 1 < n { dk } else { 0 };
-        if head + tail > k {
-            return Err(CoreError::BadPlan(format!(
-                "{} is too short for the dissolve.",
-                clip_label(i, r)
-            )));
-        }
+        let (s0, k) = (tl.start[i], tl.end[i] - tl.start[i]);
+        let head = overlap(i);
+        let tail = if i + 1 < n { overlap(i + 1) } else { 0 };
+        // Local sample at the start of local frame f.
+        let ls = |f: u64| gs(s0 + f) - gs(s0);
         // (kind, first frame, end frame, threads)
         let mut parts: Vec<(&str, u64, u64, &str)> = Vec::new();
         if head > 0 {
@@ -581,7 +756,7 @@ fn joined_job(
         }
         if audio {
             fc.push(';');
-            fc.push_str(&norm_audio(rate.samples(k)));
+            fc.push_str(&norm_audio(ls(k)));
             fc.push_str(&format!(",asplit={m}"));
             for j in 0..m {
                 fc.push_str(&format!("[t{j}]"));
@@ -594,8 +769,8 @@ fn joined_job(
             if audio {
                 fc.push_str(&format!(
                     ";[t{j}]atrim=start_sample={}:end_sample={},asetpts=PTS-STARTPTS[a{j}]",
-                    rate.samples(f0),
-                    rate.samples(f1)
+                    ls(f0),
+                    ls(f1)
                 ));
             }
         }
@@ -609,11 +784,11 @@ fn joined_job(
             let file = work.join(format!("clip{:02}-{kind}.nut", i + 1));
             let (vl, al) = (format!("v{j}"), format!("a{j}"));
             a.map(&vl, audio.then_some(al.as_str()));
-            a.intermediate(audio, threads, &file);
+            a.intermediate(audio, kind == "body", threads, &file);
             let seg = Segment {
                 file,
                 frames: f1 - f0,
-                samples: rate.samples(f1) - rate.samples(f0),
+                samples: ls(f1) - ls(f0),
             };
             match kind {
                 "head" => h = Some(seg),
@@ -624,6 +799,7 @@ fn joined_job(
         prepare.push(FfmpegStep {
             args: a.0,
             expected_duration: Duration::from_micros(rate.micros(k)),
+            remove_after: vec![],
         });
         heads.push(h);
         bodies.push(b);
@@ -633,10 +809,12 @@ fn joined_job(
     // Pass 2: transitions, and the final order of segments.
     let mut order: Vec<Segment> = Vec::new();
     for i in 0..n {
-        if i > 0 && dk > 0 {
+        let dk = overlap(i);
+        if dk > 0 {
             let (Some(tail), Some(head)) = (tails[i - 1].take(), heads[i].take()) else {
-                unreachable!("dissolve pieces are made for every neighbour");
+                unreachable!("dissolve pieces are made for every overlap");
             };
+            debug_assert_eq!((tail.frames, tail.samples), (head.frames, head.samples));
             let file = work.join(format!("dissolve{:02}.nut", i));
             let mut fc = format!(
                 "[0:v][1:v]xfade=transition=fade:duration={}:offset=0,trim=end_frame={dk},format=yuv420p[v]",
@@ -656,10 +834,11 @@ fn joined_job(
             a.push("-filter_complex");
             a.push(fc);
             a.map("v", audio.then_some("a"));
-            a.intermediate(audio, "2", &file);
+            a.intermediate(audio, false, "2", &file);
             prepare.push(FfmpegStep {
                 args: a.0,
                 expected_duration: Duration::from_micros(rate.micros(dk)),
+                remove_after: vec![tail.file, head.file],
             });
             order.push(Segment {
                 file,
@@ -683,6 +862,7 @@ fn joined_job(
     }
     let frames: u64 = order.iter().map(|s| s.frames).sum();
     let samples: u64 = order.iter().map(|s| s.samples).sum();
+    debug_assert_eq!((frames, samples), (tl.end[n - 1], gs(tl.end[n - 1])));
     let ends = Ends {
         start: plan.transitions.fade_in,
         end: plan.transitions.fade_out,
@@ -720,6 +900,72 @@ fn joined_job(
     })
 }
 
+/// Disk space a list of jobs needs at most, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUse {
+    /// Intermediate files in the work folder (joined edits), at their peak.
+    pub work: u64,
+    /// Finished output files (all jobs' outputs stay).
+    pub output: u64,
+}
+
+/// Re-encoded video (CRF 18 output, CRF 12/10 intermediates) is assumed to need this many
+/// times the source's own byte rate (synthetic test sources measure about 0.6x and 0.9x;
+/// YouTube's strongly compressed streams several times more). Too high a guess would refuse
+/// jobs that fit, and a drive that still fills up gets a clear message naming it.
+const OUTPUT_FACTOR: u64 = 2;
+const WORK_FACTOR: u64 = 4;
+/// Byte rates on top: the output's 192 kb/s AAC; intermediate audio (FLAC, at most PCM).
+const OUTPUT_AUDIO_BPS: u64 = 24_000;
+const WORK_AUDIO_BPS: u64 = 192_000;
+/// Headroom per location (container overhead, file system rounding, the concat list).
+const DISK_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Conservative estimate of the disk space `jobs` need, from the source's size and length:
+/// its byte rate times a factor, for each second written. A remux (`-c copy`) writes about
+/// the source's own bytes.
+pub fn estimate_disk_use(
+    jobs: &[FfmpegJob],
+    source_bytes: u64,
+    source_duration: Duration,
+) -> DiskUse {
+    let src_ms = to_millis(source_duration).max(1);
+    // Bytes in `d` of the source, times `factor`, plus `extra_bps` per second.
+    let bytes = |d: Duration, factor: u64, extra_bps: u64| -> u64 {
+        let ms = u128::from(to_millis(d));
+        let v = ms * u128::from(source_bytes) * u128::from(factor) / u128::from(src_ms)
+            + ms * u128::from(extra_bps) / 1000;
+        u64::try_from(v).unwrap_or(u64::MAX)
+    };
+    let mut usage = DiskUse { work: 0, output: 0 };
+    for j in jobs {
+        let copy = j.args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy");
+        let out = if copy {
+            bytes(j.expected_duration, 1, 0)
+        } else {
+            bytes(j.expected_duration, OUTPUT_FACTOR, OUTPUT_AUDIO_BPS)
+        };
+        usage.output = usage.output.saturating_add(out);
+        // Peak in the work folder: every body and dissolve (the final timeline) plus the
+        // pieces of the clip being cut (heads and tails are deleted after their dissolve).
+        let work = match j.prepare.iter().map(|s| s.expected_duration).max() {
+            Some(longest) => bytes(
+                j.expected_duration.saturating_add(longest),
+                WORK_FACTOR,
+                WORK_AUDIO_BPS,
+            ),
+            None => 0,
+        };
+        // Jobs run one after another and each removes its intermediates.
+        usage.work = usage.work.max(work);
+    }
+    usage.output = usage.output.saturating_add(DISK_MARGIN);
+    if usage.work > 0 {
+        usage.work = usage.work.saturating_add(DISK_MARGIN);
+    }
+    usage
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +987,8 @@ mod tests {
             width: 320,
             height: 240,
             fps: (30, 1),
+            sar: (1, 1),
+            full_range: false,
         }
     }
     fn plan(
@@ -1136,7 +1384,7 @@ mod tests {
         assert_eq!(
             arg_after(&jobs[1], "-filter_complex"),
             "[0:v]fps=30/1,format=yuv420p[src];color=c=black:s=320x240:r=30/1,format=yuv420p[bg];\
-             [bg][src]overlay=eof_action=repeat:format=yuv420,trim=end_frame=285,setpts=N,fps=30/1,\
+             [bg][src]overlay=eof_action=repeat:format=yuv420,setsar=sar=1/1:max=65535,trim=end_frame=285,setpts=N,fps=30/1,\
              fade=t=in:start_frame=0:nb_frames=15,fade=t=out:start_frame=269:nb_frames=15[v];\
              [0:a]aresample=48000:async=1:first_pts=0,apad,atrim=end_sample=456000,\
              afade=t=in:st=0:d=0.500,afade=t=out:st=9.000000:d=0.500[a]"
@@ -1171,13 +1419,15 @@ mod tests {
         // Absurd rate (security L5): treated as unknown.
         i.fps = (100_000, 1);
         assert!(!arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex").contains("fps="));
-        // Unknown size: tpad clones the last frame instead of the black background.
+        // Unknown size: tpad clones the last frame instead of the black background, and the
+        // size is padded to even from the frames themselves.
         let mut i = info(false);
         i.width = 0;
         let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
         assert!(
             fc.starts_with(
-                "[0:v]fps=30/1,format=yuv420p,tpad=stop=-1:stop_mode=clone,trim=end_frame=90"
+                "[0:v]fps=30/1,format=yuv420p,pad=w=ceil(iw/2)*2:h=ceil(ih/2)*2,\
+                 tpad=stop=-1:stop_mode=clone,trim=end_frame=90"
             ),
             "{fc}"
         );
@@ -1405,5 +1655,305 @@ mod tests {
         );
         let j = &bj("///", &p, &info(true)).unwrap()[0];
         assert_eq!(j.output, out_dir().join("video - clip 01.mp4"));
+    }
+
+    fn many(n: usize) -> Vec<TimeRange> {
+        (0..n)
+            .map(|k| r(k as f64 * 6.0, k as f64 * 6.0 + 3.0))
+            .collect()
+    }
+
+    /// QA: 50 ranges with dissolves lost ~1 s at 25 fps (one rounding per join). Now the
+    /// total is the exact length rounded once: within one frame at every common rate.
+    #[test]
+    fn joined_length_exact_over_many_joins() {
+        let p = plan(many(50), OutputMode::Joined, true, true, true, 0.5);
+        let exact = 50.0 * 3.0 - 49.0 * 0.5; // 125.5 s
+        for (fps, want_frames) in [
+            ((24000, 1001), 3009),
+            ((25, 1), 3138),
+            ((30000, 1001), 3761),
+            ((60, 1), 7530),
+        ] {
+            let mut i = info(true);
+            i.duration = sec(400.0);
+            i.fps = fps;
+            let j = &bj("T", &p, &i).unwrap()[0];
+            let rate = Rate::new(fps);
+            assert_eq!(
+                j.expected_duration,
+                Duration::from_micros(rate.micros(want_frames))
+            );
+            let got = j.expected_duration.as_secs_f64();
+            let frame = 1.0 / (fps.0 as f64 / fps.1 as f64);
+            assert!((got - exact).abs() <= frame, "{fps:?}: {got} vs {exact}");
+            // The concat list adds up to the same, and audio matches to the sample.
+            let list = &j.files[0].1;
+            let listed: f64 = list
+                .lines()
+                .filter_map(|l| l.strip_prefix("duration "))
+                .map(|v| v.parse::<f64>().unwrap())
+                .sum();
+            assert!(
+                (listed - got).abs() < 0.001 * 100.0 / 1000.0 + 1e-3,
+                "{listed} {got}"
+            );
+            let fc = arg_after(j, "-filter_complex");
+            let st = rate.samples(want_frames) * 1_000_000 / AUDIO_RATE - 500_000;
+            assert!(
+                fc.contains(&format!("afade=t=out:st={}:d=0.500", secs_us(st))),
+                "{fps:?} {fc}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_rounds_positions_not_pieces() {
+        let rate = Rate::new((25, 1));
+        let t = timeline(rate, &[3000, 3000, 3000], 500).unwrap();
+        // Exact positions 0, 2.5, 5.0 s; ends 3, 5.5, 8 s.
+        assert_eq!(t.start, [0, 63, 125]);
+        assert_eq!(t.end, [75, 138, 200]);
+        // Dissolves of 12 and 13 frames alternate; the total is exact (8 s).
+        assert_eq!((t.end[0] - t.start[1], t.end[1] - t.start[2]), (12, 13));
+        assert!(timeline(rate, &[400, 3000], 500).is_none());
+    }
+
+    /// QA: a 0.21 s middle clip with 0.1 s dissolves at 25 fps passed validate_plan and then
+    /// failed in the build. Both now use the same frame math: it builds.
+    #[test]
+    fn short_middle_clip_validates_and_builds() {
+        let p = plan(
+            vec![r(0.0, 5.0), r(10.0, 10.21), r(20.0, 25.0)],
+            OutputMode::Joined,
+            false,
+            false,
+            true,
+            0.1,
+        );
+        let mut i = info(true);
+        i.fps = (25, 1);
+        validate_plan(&p, &i).unwrap();
+        let j = &bj("T", &p, &i).unwrap()[0];
+        assert_eq!(j.prepare.len(), 5);
+        // A clip shorter than a frame (1 fps source) is rejected up front, precisely.
+        let p = plan(
+            vec![r(0.0, 3.0), r(10.0, 10.25), r(20.0, 23.0)],
+            OutputMode::Joined,
+            false,
+            false,
+            true,
+            0.1,
+        );
+        i.fps = (1, 1);
+        let e = validate_plan(&p, &i).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "Clip 2 (0:10 - 0:10.250) is shorter than one frame of this video (1.000 fps)."
+        );
+        assert!(bj("T", &p, &i).is_err());
+        // Before the download the rate is unknown: only the time checks run.
+        i.fps = (0, 1);
+        validate_plan(&p, &i).unwrap();
+    }
+
+    #[test]
+    fn joined_removes_heads_and_tails_after_their_dissolve() {
+        let p = plan(
+            vec![r(0.0, 3.0), r(5.0, 8.0), r(1.0, 4.0)],
+            OutputMode::Joined,
+            true,
+            true,
+            true,
+            0.5,
+        );
+        let j = &bj("T", &p, &info(true)).unwrap()[0];
+        let w = j.work.clone().unwrap();
+        for s in &j.prepare[..3] {
+            assert!(s.remove_after.is_empty());
+        }
+        assert_eq!(
+            j.prepare[3].remove_after,
+            [w.join("clip01-tail.nut"), w.join("clip02-head.nut")]
+        );
+        assert_eq!(
+            j.prepare[4].remove_after,
+            [w.join("clip02-tail.nut"), w.join("clip03-head.nut")]
+        );
+        // Lighter intermediates: bodies CRF 12 veryfast, the short pieces CRF 10 ultrafast;
+        // lossless FLAC audio.
+        let a: Vec<String> = j.prepare[1]
+            .args
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        let all = |k: &str| -> Vec<String> {
+            a.iter()
+                .enumerate()
+                .filter(|(_, x)| *x == k)
+                .map(|(i, _)| a[i + 1].clone())
+                .collect()
+        };
+        assert_eq!(all("-crf"), ["10", "12", "10"]);
+        assert_eq!(all("-preset"), ["ultrafast", "veryfast", "ultrafast"]);
+        assert_eq!(all("-c:a"), ["flac", "flac", "flac"]);
+    }
+
+    /// QA: 853x481 and 1919x1079 failed with "width not divisible by 2" in every re-encode.
+    #[test]
+    fn odd_sizes_become_even() {
+        let p = plan(
+            vec![r(1.0, 4.0)],
+            OutputMode::Separate,
+            true,
+            true,
+            false,
+            0.5,
+        );
+        let mut i = info(false);
+        (i.width, i.height) = (853, 481);
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(fc.contains("color=c=black:s=854x482:"), "{fc}");
+        assert!(
+            fc.contains("setsar=sar=1/1:max=65535,fillborders=right=1:bottom=1:mode=smear,trim="),
+            "{fc}"
+        );
+        (i.width, i.height) = (1920, 1079);
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(fc.contains("s=1920x1080:") && fc.contains("fillborders=right=0:bottom=1"));
+        // Unknown rate: pad to the known even size.
+        (i.width, i.height, i.fps) = (853, 481, (0, 1));
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(
+            fc.starts_with(
+                "[0:v]format=yuv420p,pad=854:482,fillborders=right=1:bottom=1:mode=smear,trim="
+            ),
+            "{fc}"
+        );
+        // Joined passes use the same normalisation.
+        let p = plan(
+            vec![r(1.0, 4.0), r(6.0, 9.0)],
+            OutputMode::Joined,
+            false,
+            false,
+            true,
+            0.5,
+        );
+        i.fps = (30, 1);
+        let j = &bj("T", &p, &i).unwrap()[0];
+        let a0: Vec<String> = j.prepare[0]
+            .args
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert!(a0.iter().any(|x| x.contains("s=854x482:")), "{a0:?}");
+    }
+
+    /// QA: anamorphic video lost its aspect (SAR reset to 1:1 by the background overlay).
+    #[test]
+    fn anamorphic_keeps_sample_aspect() {
+        let p = plan(
+            vec![r(1.0, 4.0)],
+            OutputMode::Separate,
+            false,
+            true,
+            false,
+            0.5,
+        );
+        let mut i = info(false);
+        (i.width, i.height, i.sar) = (1440, 1080, (4, 3));
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(
+            fc.contains("overlay=eof_action=repeat:format=yuv420,setsar=sar=4/3:max=65535,"),
+            "{fc}"
+        );
+        i.sar = (0, 0);
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(fc.contains("setsar=sar=1/1:max=65535"), "{fc}");
+        // QA's odd853x481 sample: an almost-square ratio is kept exactly, not rounded.
+        i.sar = (7696, 7677);
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(fc.contains("setsar=sar=7696/7677:max=65535"), "{fc}");
+    }
+
+    /// QA: full-range input did not fade to black (last frame RGB 16,16,16).
+    #[test]
+    fn full_range_is_converted_to_limited() {
+        let mut i = info(true);
+        i.full_range = true;
+        for p in [
+            plan(
+                vec![r(1.0, 4.0)],
+                OutputMode::Separate,
+                true,
+                true,
+                false,
+                0.5,
+            ),
+            plan(vec![], OutputMode::Separate, true, true, false, 0.5),
+        ] {
+            let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+            assert!(
+                fc.starts_with("[0:v]fps=30/1,scale=in_range=pc:out_range=tv,format=yuv420p[src]"),
+                "{fc}"
+            );
+        }
+        let p = plan(
+            vec![r(1.0, 4.0), r(6.0, 9.0)],
+            OutputMode::Joined,
+            true,
+            true,
+            true,
+            0.5,
+        );
+        let j = &bj("T", &p, &i).unwrap()[0];
+        let a0: Vec<String> = j.prepare[0]
+            .args
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert!(a0
+            .iter()
+            .any(|x| x.contains("scale=in_range=pc:out_range=tv")));
+    }
+
+    #[test]
+    fn samples_us_never_overflows() {
+        assert_eq!(samples_us(48_000), 1_000_000);
+        assert_eq!(samples_us(u64::MAX), u64::MAX, "saturates");
+        assert_eq!(
+            samples_us(48_000 * 1_000_000_000_000),
+            1_000_000_000_000_000_000
+        );
+        assert!(samples_us(u64::MAX / 1000) > 0);
+    }
+
+    #[test]
+    fn disk_use_estimate() {
+        const MB: u64 = 1024 * 1024;
+        let i = info(true); // 60 s
+        let src = 60 * MB; // 1 MB/s
+                           // Separate: 3 s + 9.5 s re-encoded at 2x the source rate plus AAC; no work files.
+        let p = plan(
+            vec![r(1.0, 4.0), r(10.5, 20.0)],
+            OutputMode::Separate,
+            true,
+            true,
+            false,
+            0.5,
+        );
+        let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
+        assert_eq!(u.work, 0);
+        assert_eq!(u.output, 125 * 2 * MB / 10 + 12_500 * 24 + DISK_MARGIN);
+        // Whole-video remux: about the source size.
+        let p = plan(vec![], OutputMode::Separate, false, false, false, 0.5);
+        let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
+        assert_eq!(u.output, src + DISK_MARGIN);
+        // Joined: the final timeline (5 x 3 - 4 x 0.5 = 13 s) plus one clip's pieces (3 s),
+        // at 4x the source rate plus FLAC/PCM audio.
+        let p = plan(many(5), OutputMode::Joined, false, false, true, 0.5);
+        let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
+        assert_eq!(u.work, 16 * 4 * MB + 16 * 192_000 + DISK_MARGIN);
+        assert!(u.output > 13 * 2 * MB, "{u:?}");
     }
 }

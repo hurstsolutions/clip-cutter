@@ -44,34 +44,84 @@ fn read_capped(mut r: impl Read, cap: u64) -> (Vec<u8>, bool) {
     (buf, over)
 }
 
-/// Keep the last `cap` bytes of a stream.
-fn read_tail(mut r: impl Read, cap: usize) -> Vec<u8> {
+/// Keep the last `cap` bytes of a stream; true if anything before them was dropped.
+fn read_tail(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
     let mut ring: VecDeque<u8> = VecDeque::with_capacity(cap.min(8192));
     let mut chunk = [0u8; 8192];
+    let mut dropped = false;
     loop {
         match r.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 ring.extend(&chunk[..n]);
                 let excess = ring.len().saturating_sub(cap);
+                dropped |= excess > 0;
                 ring.drain(..excess);
             }
         }
     }
-    ring.into()
+    (ring.into(), dropped)
 }
 
-/// Last part of stderr, as a readable message.
-fn stderr_message(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let text = text.trim();
-    let n = text.chars().count();
-    if n <= ERROR_MSG_CHARS {
-        text.to_string()
+/// Cut one line to `max` characters, ending in "…" when cut.
+fn cut_line(l: &str, max: usize) -> String {
+    if l.chars().count() <= max {
+        l.to_string()
     } else {
-        let tail: String = text.chars().skip(n - ERROR_MSG_CHARS).collect();
-        format!("...{tail}")
+        let mut s: String = l.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
     }
+}
+
+/// ffmpeg's stderr as a readable message of whole lines, at most [`ERROR_MSG_CHARS`]: the
+/// first line (with `-loglevel error` that is the cause, e.g. the encoder's complaint; if the
+/// start was dropped, the first line that mentions an error), then as many of the last lines
+/// as fit, with "…" for lines left out. `truncated`: the start of the stream was dropped, so
+/// the first line is partial and is skipped.
+fn stderr_message(raw: &[u8], truncated: bool) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines: Vec<&str> = text
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if truncated && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let len = |ls: &[&str]| ls.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    if len(&lines) <= ERROR_MSG_CHARS {
+        return lines.join("\n");
+    }
+    let key = if truncated {
+        lines
+            .iter()
+            .position(|l| l.to_ascii_lowercase().contains("error"))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let first = cut_line(lines[key], ERROR_MSG_CHARS / 2);
+    let mut budget = ERROR_MSG_CHARS.saturating_sub(first.chars().count() + 3);
+    let mut tail: Vec<&str> = Vec::new();
+    for l in lines[key + 1..].iter().rev() {
+        let c = l.chars().count() + 1;
+        if c > budget {
+            break;
+        }
+        budget -= c;
+        tail.push(l);
+    }
+    tail.reverse();
+    let mut out = first;
+    if key + 1 + tail.len() < lines.len() {
+        out.push_str("\n…");
+    }
+    for l in tail {
+        out.push('\n');
+        out.push_str(l);
+    }
+    out
 }
 
 fn kill_and_wait(child: &mut Child) {
@@ -123,13 +173,13 @@ pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
         Instant::now() >= deadline
     });
     let (out, over) = out_t.join().unwrap_or_default();
-    let err = err_t.join().unwrap_or_default();
+    let (err, err_cut) = err_t.join().unwrap_or_default();
     let status = status.map_err(|e| CoreError::Probe(e.to_string()))?;
     let Some(status) = status else {
         return Err(CoreError::Probe("timed out after 30 s".into()));
     };
     if !status.success() {
-        let msg = stderr_message(&err);
+        let msg = stderr_message(&err, err_cut);
         return Err(CoreError::Probe(if msg.is_empty() {
             status.to_string()
         } else {
@@ -211,9 +261,20 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
         .find_map(|d| d.get("rotation").and_then(|r| r.as_i64()))
         .unwrap_or(0);
     let (mut width, mut height) = (dim("width"), dim("height"));
+    // "4:3"; "0:1" / "N/A" / absent mean unknown (square pixels).
+    let mut sar = video
+        .get("sample_aspect_ratio")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(n, d)| Some((n.trim().parse::<u32>().ok()?, d.trim().parse::<u32>().ok()?)))
+        .filter(|&(n, d)| n > 0 && d > 0)
+        .unwrap_or((1, 1));
     if rotation.rem_euclid(180) == 90 {
         std::mem::swap(&mut width, &mut height);
+        sar = (sar.1, sar.0);
     }
+    let text = |k: &str| video.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let full_range = text("color_range") == "pc" || text("pix_fmt").starts_with("yuvj");
     let duration = parse_secs(v.get("format").and_then(|f| f.get("duration")))
         .or_else(|| parse_secs(video.get("duration")))
         .ok_or_else(|| CoreError::Probe("unknown duration".into()))?;
@@ -223,6 +284,8 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
         width,
         height,
         fps,
+        sar,
+        full_range,
     })
 }
 
@@ -290,7 +353,7 @@ fn run_pass(
         cancelled
     });
     let _ = out_t.join();
-    let err = err_t.join().unwrap_or_default();
+    let (err, err_cut) = err_t.join().unwrap_or_default();
     let status = match status {
         Err(e) => {
             kill_and_wait(&mut child);
@@ -306,7 +369,7 @@ fn run_pass(
         Ok(Some(st)) => st,
     };
     if !status.success() {
-        let msg = stderr_message(&err);
+        let msg = stderr_message(&err, err_cut);
         return Err(CoreError::Ffmpeg(if msg.is_empty() {
             status.to_string()
         } else {
@@ -402,12 +465,74 @@ fn publish(mut tmp: tempfile::TempPath, want: &Path) -> Result<PathBuf, CoreErro
     Err(fail(std::io::Error::other("no free file name")))
 }
 
+/// True if an error text says a drive is full (ffmpeg's strerror text or an OS error).
+pub(crate) fn is_disk_full(msg: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    [
+        "no space left on device",
+        "not enough space on the disk",
+        "disk full",
+        "disk quota exceeded",
+        "os error 28)",
+        "os error 112)",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+}
+
+/// Which folder a failing write went to, for a "disk full" message that says where.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Temp(&'a Path),
+    Output(&'a Path),
+}
+
+/// A disk-full failure becomes [`CoreError::DiskFull`] naming the folder; others pass through.
+fn locate_disk_full(e: CoreError, place: Place) -> CoreError {
+    let text = match &e {
+        CoreError::Ffmpeg(m) => m.as_str(),
+        _ => return e,
+    };
+    if !is_disk_full(text) {
+        return e;
+    }
+    CoreError::DiskFull(match place {
+        Place::Temp(dir) => format!(
+            "Not enough free disk space for the temporary files: the drive with the \
+             temporary folder ({}) is full. Free up space on that drive and try again.",
+            dir.display()
+        ),
+        Place::Output(dir) => format!(
+            "Not enough free disk space in the output folder ({}): its drive is full. Free \
+             up space there or choose an output folder on another drive, and try again.",
+            dir.display()
+        ),
+    })
+}
+
+/// A fresh private (0700 on unix) hidden folder `.ClipCutter-<random>` in `dir`, removed
+/// with everything in it on drop.
+fn private_part_dir(dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut b = tempfile::Builder::new();
+    b.prefix(".ClipCutter-").rand_bytes(12);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir_in(dir)
+}
+
 /// Run one job: its intermediate passes, then the final pass. `on_progress` gets 0.0..=1.0,
-/// never decreasing, across all passes. The final pass writes a hidden temp file created
-/// exclusively in the output folder, which is moved into place without replacing anything;
-/// returns the path written (`job.output`, or a " (n)" variant if that name was taken
-/// meanwhile). On error or cancel, ffmpeg is killed and only files this call created (the
-/// temp file and the intermediate folder) are removed.
+/// never decreasing, across all passes. Intermediates a step lists in
+/// [`FfmpegStep::remove_after`] are deleted as soon as that step succeeds. The final pass
+/// writes `part.mp4` in a fresh private hidden folder it creates in the output folder (so
+/// ffmpeg's `-y` can only ever overwrite our own file, never follow a link someone put in a
+/// shared folder); the file is then moved into the output folder without replacing anything
+/// and the folder removed. Returns the path written (`job.output`, or a " (n)" variant if
+/// that name was taken meanwhile). On error or cancel, ffmpeg is killed and only files this
+/// call created (the part folder and the intermediate folder) are removed. A full drive is
+/// reported as [`CoreError::DiskFull`] naming the temporary or the output folder.
 pub fn run_ffmpeg(
     ffmpeg: &Path,
     job: &FfmpegJob,
@@ -422,20 +547,44 @@ pub fn run_ffmpeg(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| CoreError::Ffmpeg("bad output path".into()))?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".ClipCutter-")
-        .suffix(".part.mp4")
-        .rand_bytes(12)
-        .tempfile_in(out_dir)
-        .map_err(|e| CoreError::Ffmpeg(format!("Can't write to the output folder: {e}")))?
-        .into_temp_path();
+    let out_place = Place::Output(out_dir);
+    let part_dir = private_part_dir(out_dir).map_err(|e| {
+        locate_disk_full(
+            CoreError::Ffmpeg(format!("Can't write to the output folder: {e}")),
+            out_place,
+        )
+    })?;
+    // Dropped (file deleted) before part_dir is removed.
+    let part_path = part_dir.path().join("part.mp4");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .map_err(|e| {
+            locate_disk_full(
+                CoreError::Ffmpeg(format!("Can't write to the output folder: {e}")),
+                out_place,
+            )
+        })?;
+    let part = tempfile::TempPath::try_from_path(part_path)
+        .map_err(|e| CoreError::Ffmpeg(format!("bad output path: {e}")))?;
+    let temp_dir = job
+        .work
+        .as_deref()
+        .map(|w| w.parent().unwrap_or(w))
+        .unwrap_or(out_dir);
+    let temp_place = Place::Temp(temp_dir);
     let _work = match &job.work {
-        Some(w) => Some(WorkFolder::create(w)?),
+        Some(w) => Some(WorkFolder::create(w).map_err(|e| locate_disk_full(e, temp_place))?),
         None => None,
     };
     for (path, text) in &job.files {
-        std::fs::write(path, text)
-            .map_err(|e| CoreError::Ffmpeg(format!("Cannot write a temporary file: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            locate_disk_full(
+                CoreError::Ffmpeg(format!("Cannot write a temporary file: {e}")),
+                temp_place,
+            )
+        })?;
     }
 
     let secs = |d: Duration| d.as_secs_f64().max(1e-3);
@@ -461,17 +610,29 @@ pub fn run_ffmpeg(
             step.expected_duration,
             cancel,
             &mut |f| report(((done + f64::from(f) * w) / total) as f32),
-        )?;
+        )
+        .map_err(|e| locate_disk_full(e, temp_place))?;
+        for f in &step.remove_after {
+            let _ = std::fs::remove_file(f);
+        }
         done += w;
     }
     let mut args = job.args.clone();
     args.extend(["-f", "mp4", "-y"].map(OsString::from));
-    args.push(tmp.as_os_str().to_os_string());
+    args.push(part.as_os_str().to_os_string());
     let w = secs(job.expected_duration);
     run_pass(ffmpeg, &args, job.expected_duration, cancel, &mut |f| {
         report(((done + f64::from(f) * w) / total).min(0.999) as f32)
-    })?;
-    let path = publish(tmp, &job.output)?;
+    })
+    .map_err(|e| locate_disk_full(e, out_place))?;
+    // Only ever publish a regular file (never a link that replaced ours).
+    if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file()) {
+        return Err(CoreError::Ffmpeg(
+            "Could not save the output file: the temporary file was replaced.".into(),
+        ));
+    }
+    let path = publish(part, &job.output).map_err(|e| locate_disk_full(e, out_place))?;
+    drop(part_dir);
     report(1.0);
     Ok(path)
 }
@@ -607,16 +768,107 @@ mod tests {
         assert!(!over);
         assert_eq!(b.len(), 5000);
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let tail = read_tail(&data[..], STDERR_CAP);
+        let (tail, cut) = read_tail(&data[..], STDERR_CAP);
+        assert!(cut);
         assert_eq!(tail.len(), STDERR_CAP);
         assert_eq!(&tail[..], &data[data.len() - STDERR_CAP..]);
     }
 
     #[test]
-    fn message_tail() {
-        let long = "a".repeat(5000) + "END";
-        let m = stderr_message(long.as_bytes());
-        assert!(m.starts_with("...") && m.ends_with("END"));
-        assert_eq!(stderr_message(b"  oops\n"), "oops");
+    fn message_keeps_whole_lines() {
+        assert_eq!(stderr_message(b"  oops\n", false), "oops");
+        assert_eq!(stderr_message(b"a\r\nb\n\n", false), "a\nb");
+        // QA: the joined-mode error started mid-word ("...brary"). The cause (first line)
+        // comes first, then the last whole lines that fit.
+        let mut raw = String::from(
+            "[libx264 @ 0x5581] width not divisible by 2 (853x481)\n\
+             [vost#0:0/libx264 @ 0x5582] Error while opening encoder - maybe incorrect parameters\n",
+        );
+        for i in 0..60 {
+            raw.push_str(&format!(
+                "[concat @ 0x55] Some noise line number {i} from a library\n"
+            ));
+        }
+        raw.push_str("Conversion failed!\n");
+        let m = stderr_message(raw.as_bytes(), false);
+        assert!(
+            m.starts_with("[libx264 @ 0x5581] width not divisible by 2 (853x481)\n…\n"),
+            "{m}"
+        );
+        assert!(m.ends_with("\nConversion failed!"), "{m}");
+        assert!(
+            m.chars().count() <= ERROR_MSG_CHARS,
+            "{}",
+            m.chars().count()
+        );
+        for l in m.lines().skip(2) {
+            assert!(raw.lines().any(|r| r == l), "partial line {l:?}");
+        }
+        // Start of the stream dropped: skip the partial first line, lead with an error line.
+        let m = stderr_message(&raw.as_bytes()[20..], true);
+        assert!(
+            m.starts_with("[vost#0:0/libx264 @ 0x5582] Error while opening"),
+            "{m}"
+        );
+        // One huge line is cut with an ellipsis, never more than the cap.
+        let long = "x".repeat(5000);
+        let m = stderr_message(format!("{long}\n{long}\nend").as_bytes(), false);
+        assert!(
+            m.chars().count() <= ERROR_MSG_CHARS && m.ends_with("end"),
+            "{m}"
+        );
+        assert!(m.starts_with("xxx") && m.contains('…'));
+    }
+
+    #[test]
+    fn probe_json_sar_and_range() {
+        let j = br#"{"streams":[{"codec_type":"video","width":1440,"height":1080,
+            "r_frame_rate":"25/1","sample_aspect_ratio":"4:3","pix_fmt":"yuv420p"}],
+            "format":{"duration":"5"}}"#;
+        let i = parse_probe_json(j).unwrap();
+        assert_eq!((i.sar, i.full_range), ((4, 3), false));
+        let j = br#"{"streams":[{"codec_type":"video","width":640,"height":360,
+            "r_frame_rate":"30/1","sample_aspect_ratio":"0:1","pix_fmt":"yuvj420p"}],
+            "format":{"duration":"5"}}"#;
+        let i = parse_probe_json(j).unwrap();
+        assert_eq!((i.sar, i.full_range), ((1, 1), true));
+        let j = br#"{"streams":[{"codec_type":"video","width":640,"height":360,
+            "r_frame_rate":"30/1","color_range":"pc","pix_fmt":"yuv420p"}],
+            "format":{"duration":"5"}}"#;
+        assert!(parse_probe_json(j).unwrap().full_range);
+        // Rotated by 90 degrees: the displayed picture's pixels are 3:4.
+        let j = br#"{"streams":[{"codec_type":"video","width":1440,"height":1080,
+            "r_frame_rate":"25/1","sample_aspect_ratio":"4:3",
+            "side_data_list":[{"rotation":90}]}],"format":{"duration":"5"}}"#;
+        assert_eq!(parse_probe_json(j).unwrap().sar, (3, 4));
+    }
+
+    #[test]
+    fn disk_full_names_the_folder() {
+        let e = locate_disk_full(
+            CoreError::Ffmpeg("[out#0/nut] Error muxing: No space left on device".into()),
+            Place::Temp(Path::new("/tmp")),
+        );
+        let m = e.to_string();
+        assert!(matches!(e, CoreError::DiskFull(_)));
+        assert!(
+            m.starts_with("Not enough free disk space for the temporary files"),
+            "{m}"
+        );
+        assert!(m.contains("(/tmp)"), "{m}");
+        let m = locate_disk_full(
+            CoreError::Ffmpeg("write failed (os error 112)".into()),
+            Place::Output(Path::new("/o")),
+        )
+        .to_string();
+        assert!(
+            m.starts_with("Not enough free disk space in the output folder (/o)"),
+            "{m}"
+        );
+        let other = CoreError::Ffmpeg("Invalid data".into());
+        assert_eq!(
+            locate_disk_full(other.clone(), Place::Output(Path::new("/o"))),
+            other
+        );
     }
 }

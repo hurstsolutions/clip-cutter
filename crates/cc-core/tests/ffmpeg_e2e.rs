@@ -766,7 +766,9 @@ fn never_deletes_a_file_created_by_someone_else() {
     assert_eq!(std::fs::read(&output).unwrap(), b"VICTIM DATA");
 }
 
-/// The final pass writes `-f mp4 -y` to a hidden temp file in the output folder only.
+/// The final pass writes `-f mp4 -y` to `part.mp4` in a fresh private hidden folder of the
+/// output folder (security N3: never to a path in the shared folder itself), which is gone
+/// afterwards.
 #[cfg(unix)]
 #[test]
 fn final_pass_writes_hidden_temp_file() {
@@ -774,9 +776,15 @@ fn final_pass_writes_hidden_temp_file() {
     let t = TempDir::new("tmpname");
     let fake = t.0.join("fake-ffmpeg.sh");
     let log = t.0.join("args.txt");
+    let mode = t.0.join("mode.txt");
     std::fs::write(
         &fake,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor a; do last=$a; done\n\
+             ls -ld \"$(dirname \"$last\")\" > '{}'\necho DATA > \"$last\"\n",
+            log.display(),
+            mode.display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -790,13 +798,36 @@ fn final_pass_writes_hidden_temp_file() {
     let n = args.len();
     assert_eq!(&args[n - 4..n - 1], ["-f", "mp4", "-y"]);
     let tmp = Path::new(args[n - 1]);
-    assert_eq!(tmp.parent().unwrap(), out);
-    let name = tmp.file_name().unwrap().to_string_lossy();
+    assert_eq!(tmp.file_name().unwrap(), "part.mp4");
+    let sub = tmp.parent().unwrap();
+    assert_eq!(sub.parent().unwrap(), out);
+    let name = sub.file_name().unwrap().to_string_lossy();
     assert!(
-        name.starts_with(".ClipCutter-") && name.ends_with(".part.mp4"),
+        name.starts_with(".ClipCutter-") && name.len() == 24,
         "{name}"
     );
+    // Only we can create or swap entries in it (no symlink planted in a shared folder).
+    let mode = std::fs::read_to_string(&mode).unwrap();
+    assert!(mode.starts_with("drwx------"), "{mode}");
     assert_eq!(listing(&out), ["x.mp4"]);
+    assert_eq!(std::fs::read(out.join("x.mp4")).unwrap(), b"DATA\n");
+
+    // A link put in place of the part file is never published (or followed by us).
+    let victim = t.0.join("victim.txt");
+    std::fs::write(&victim, b"ORIG").unwrap();
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a; do last=$a; done\nrm -f \"$last\"; ln -s '{}' \"$last\"\n",
+            victim.display()
+        ),
+    )
+    .unwrap();
+    let job = endless_job(vec![], out.join("y.mp4"));
+    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap_err();
+    assert!(e.to_string().contains("replaced"), "{e}");
+    assert_eq!(listing(&out), ["x.mp4"]);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"ORIG");
 }
 
 /// Cancel during the intermediate passes of a joined edit removes everything.
@@ -823,4 +854,265 @@ fn cancel_joined_cleans_intermediates() {
     assert_eq!(res, Err(CoreError::Cancelled));
     assert_eq!(listing(&out), ["work"]);
     assert!(listing(&out.join("work")).is_empty());
+}
+
+/// Generate a short test input with full control of the encoder options.
+fn make_raw(out: &Path, args: &[&str]) -> PathBuf {
+    let st = Command::new(ffmpeg())
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .arg(out)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "could not generate {}", out.display());
+    out.to_path_buf()
+}
+
+/// One ffprobe entry of the first video stream, e.g. "width".
+fn vprop(f: &Path, key: &str) -> String {
+    let o = Command::new(ffprobe())
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            &format!("stream={key}"),
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(f)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// Mean of each RGB channel of the last video frame.
+fn last_rgb(f: &Path, frames: u64) -> [f64; 3] {
+    let o = Command::new(ffmpeg())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(f)
+        .args([
+            "-vf",
+            &format!(
+                "select=eq(n\\,{}),scale=out_range=pc,format=rgb24",
+                frames - 1
+            ),
+        ])
+        .args(["-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+        .output()
+        .unwrap();
+    assert!(!o.stdout.is_empty());
+    let mut sum = [0f64; 3];
+    for px in o.stdout.chunks(3) {
+        for c in 0..3 {
+            sum[c] += f64::from(px[c]);
+        }
+    }
+    let n = (o.stdout.len() / 3) as f64;
+    sum.map(|s| s / n)
+}
+
+/// QA: odd frame sizes (853x481, 1919x1079) failed in every re-encode mode with
+/// "[libx264] width not divisible by 2". Now one column/row is added (edge repeated).
+#[test]
+fn odd_frame_sizes_in_every_mode() {
+    if !tools_available() {
+        return;
+    }
+    let t = TempDir::new("odd");
+    let input = make_raw(
+        &t.0.join("odd.mp4"),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=214x122:rate=25:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=6",
+            "-vf",
+            "format=yuv444p,crop=213:121:0:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv444p",
+            "-c:a",
+            "aac",
+        ],
+    );
+    let info = probe(ffprobe(), &input).unwrap();
+    assert_eq!((info.width, info.height), (213, 121));
+    for (text, mode, fades, between) in [
+        ("1-3", OutputMode::Separate, true, false),
+        ("0.5-2.5\n3-5", OutputMode::Joined, true, true),
+        ("", OutputMode::Separate, true, false),
+    ] {
+        let out = t.0.join(format!("o{}", text.len()));
+        std::fs::create_dir_all(&out).unwrap();
+        let p = plan(text, mode, fades, fades, between, 0.5, &info);
+        let jobs = build(&input, &out, "odd", &p, &info);
+        let o = &run_all(&jobs)[0];
+        assert_eq!((o.width, o.height), (214, 122), "{text:?}");
+        // The added column repeats its neighbour (not a black line).
+        let edge = Command::new(ffmpeg())
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&jobs[0].output)
+            .args(["-vf", "select=eq(n\\,20),format=gray,crop=1:ih/2:iw-1:0"])
+            .args(["-frames:v", "1", "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap()
+            .stdout;
+        let mean = edge.iter().map(|&b| f64::from(b)).sum::<f64>() / edge.len() as f64;
+        assert!(mean > 40.0, "{text:?}: right edge is black ({mean})");
+    }
+}
+
+/// QA: anamorphic video (4:3 pixels, 16:9 picture) came out squeezed (SAR reset to 1:1).
+#[test]
+fn anamorphic_keeps_display_aspect() {
+    if !tools_available() {
+        return;
+    }
+    let t = TempDir::new("anam");
+    let input = make_raw(
+        &t.0.join("anam.mp4"),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=240x180:rate=25:duration=6",
+            "-vf",
+            "setsar=4/3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let info = probe(ffprobe(), &input).unwrap();
+    assert_eq!(info.sar, (4, 3));
+    for (text, mode) in [
+        ("1-3", OutputMode::Separate),
+        ("0.5-2.5\n3-5", OutputMode::Joined),
+    ] {
+        let out = t.0.join(format!("o{}", text.len()));
+        std::fs::create_dir_all(&out).unwrap();
+        let p = plan(text, mode, true, true, true, 0.5, &info);
+        let jobs = build(&input, &out, "anam", &p, &info);
+        run_all(&jobs);
+        let f = &jobs[0].output;
+        assert_eq!(vprop(f, "sample_aspect_ratio"), "4:3", "{text:?}");
+        assert_eq!(vprop(f, "display_aspect_ratio"), "16:9", "{text:?}");
+    }
+}
+
+/// QA: full-range (yuvj420p) input did not fade to black in separate/whole-video modes (last
+/// frame RGB 16,16,16). It is converted to limited range in every mode.
+#[test]
+fn full_range_fades_to_black() {
+    if !tools_available() {
+        return;
+    }
+    let t = TempDir::new("full");
+    let input = make_raw(
+        &t.0.join("full.mp4"),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:size=160x90:rate=25:duration=6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuvj420p",
+        ],
+    );
+    let info = probe(ffprobe(), &input).unwrap();
+    assert!(info.full_range);
+    for (text, mode) in [
+        ("1-3", OutputMode::Separate),
+        ("", OutputMode::Separate),
+        ("0.5-2.5\n3-5", OutputMode::Joined),
+    ] {
+        let out = t.0.join(format!("o{}", text.len()));
+        std::fs::create_dir_all(&out).unwrap();
+        let p = plan(text, mode, true, true, true, 0.5, &info);
+        let jobs = build(&input, &out, "full", &p, &info);
+        run_all(&jobs);
+        let f = &jobs[0].output;
+        assert_ne!(vprop(f, "color_range"), "pc", "{text:?}");
+        let (_, frames, _) = streams(f);
+        let rgb = last_rgb(f, frames);
+        assert!(rgb.iter().all(|&c| c < 2.0), "{text:?}: last frame {rgb:?}");
+        // The middle is still white (not crushed or dimmed).
+        let mid = last_rgb(f, frames / 2);
+        assert!(mid.iter().all(|&c| c > 250.0), "{text:?}: middle {mid:?}");
+    }
+}
+
+/// QA: 50 ranges with dissolves came out about 1 s short at 25 fps. The joined length is now
+/// the exact length within a frame, and video and audio agree.
+#[test]
+fn joined_length_exact_at_25_fps() {
+    if !tools_available() {
+        return;
+    }
+    let t = TempDir::new("exact");
+    let input = make_raw(
+        &t.0.join("in25.mp4"),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x36:rate=25:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=12",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ],
+    );
+    let info = probe(ffprobe(), &input).unwrap();
+    // 20 clips of 1.2 s with 0.5 s dissolves (12.5 frames each): 24 - 19 x 0.5 = 14.5 s.
+    let text: String = (0..20)
+        .map(|k| format!("{}-{}.2\n", k % 10, k % 10 + 1))
+        .collect();
+    let p = plan(&text, OutputMode::Joined, false, false, true, 0.5, &info);
+    let jobs = build(&input, &t.0, "exact", &p, &info);
+    // Intermediates no later step needs are gone by the final pass.
+    let work = jobs[0].work.clone().unwrap();
+    let final_share = 0.97;
+    let mut checked = false;
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_ffmpeg(ffmpeg(), &jobs[0], &cancel, &mut |p| {
+        if p > final_share && !checked && work.exists() {
+            let names = listing(&work);
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n.contains("-head") || n.contains("-tail")),
+                "{names:?}"
+            );
+            checked = true;
+        }
+    })
+    .unwrap();
+    let (vd, frames, ad) = streams(&jobs[0].output);
+    // round(14.5 * 25) = 363 (old: 20 x 30 - 19 x 13 = 353 frames, 0.4 s short).
+    assert_eq!(frames, 363);
+    assert!((vd - 14.52).abs() < 0.021, "{vd}");
+    assert!((ad.unwrap() - 14.52).abs() < 0.03, "{ad:?}");
 }
