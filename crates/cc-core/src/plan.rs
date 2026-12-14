@@ -278,19 +278,27 @@ impl Args {
         }
         self.extend(["-movflags", "+faststart"]);
     }
-    /// Near-lossless intermediate: H.264 at CRF 12 "veryfast" (about half the size of the
-    /// former CRF 10 "ultrafast", which matters for temporary disk space; the final output
-    /// loses about 1 dB PSNR, still far above its own CRF 18), with headers repeated on
-    /// keyframes so segments from different runs concatenate, and lossless, sample-exact FLAC
-    /// audio, in NUT (exact time bases).
-    fn intermediate(&mut self, has_audio: bool, threads: &str, out: &Path) {
+    /// Near-lossless intermediate, in NUT (exact time bases), with headers repeated on
+    /// keyframes so segments from different runs (and settings) concatenate, and lossless,
+    /// sample-exact FLAC audio. `compact`: the long-lived bodies, at CRF 12 "veryfast"
+    /// (about half the size of CRF 10 "ultrafast", which matters for temporary disk space;
+    /// the final output loses about 1 dB PSNR, still far above its own CRF 18). The short
+    /// heads, tails and dissolves stay CRF 10 "ultrafast": they are small or deleted early,
+    /// and without lookahead their encoders use far less memory (a clip pass runs up to
+    /// three encoders at once).
+    fn intermediate(&mut self, has_audio: bool, compact: bool, threads: &str, out: &Path) {
+        let (preset, crf) = if compact {
+            ("veryfast", "12")
+        } else {
+            ("ultrafast", "10")
+        };
         self.extend([
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            preset,
             "-crf",
-            "12",
+            crf,
             "-pix_fmt",
             "yuv420p",
             "-threads",
@@ -320,12 +328,14 @@ fn dims_ok(info: &MediaInfo) -> bool {
     (1..=MAX_DIM).contains(&info.width) && (1..=MAX_DIM).contains(&info.height)
 }
 
-/// The sample aspect ratio to keep (`setsar` value); square pixels when unknown.
+/// `setsar` options keeping the source's sample aspect ratio exactly (`max`: setsar would
+/// otherwise round e.g. 7696/7677 to 1/1); square pixels when unknown.
 fn sar_arg(info: &MediaInfo) -> String {
-    match info.sar {
-        (n, d) if n > 0 && d > 0 && n <= MAX_DIM && d <= MAX_DIM => format!("{n}/{d}"),
-        _ => "1/1".into(),
-    }
+    let (n, d) = match info.sar {
+        (n, d) if n > 0 && d > 0 && n <= 65_535 && d <= 65_535 => (n, d),
+        _ => (1, 1),
+    };
+    format!("sar={n}/{d}:max=65535")
 }
 
 /// Pixel format of every re-encode: 4:2:0 in limited ("TV") range. Full-range input is
@@ -774,7 +784,7 @@ fn joined_job(
             let file = work.join(format!("clip{:02}-{kind}.nut", i + 1));
             let (vl, al) = (format!("v{j}"), format!("a{j}"));
             a.map(&vl, audio.then_some(al.as_str()));
-            a.intermediate(audio, threads, &file);
+            a.intermediate(audio, kind == "body", threads, &file);
             let seg = Segment {
                 file,
                 frames: f1 - f0,
@@ -824,7 +834,7 @@ fn joined_job(
             a.push("-filter_complex");
             a.push(fc);
             a.map("v", audio.then_some("a"));
-            a.intermediate(audio, "2", &file);
+            a.intermediate(audio, false, "2", &file);
             prepare.push(FfmpegStep {
                 args: a.0,
                 expected_duration: Duration::from_micros(rate.micros(dk)),
@@ -899,10 +909,12 @@ pub struct DiskUse {
     pub output: u64,
 }
 
-/// Re-encoded video (CRF 18 output, CRF 12 intermediates) is assumed to need this many times
-/// the source's own byte rate. YouTube sources are strongly compressed, so these are high.
-const OUTPUT_FACTOR: u64 = 3;
-const WORK_FACTOR: u64 = 5;
+/// Re-encoded video (CRF 18 output, CRF 12/10 intermediates) is assumed to need this many
+/// times the source's own byte rate (synthetic test sources measure about 0.6x and 0.9x;
+/// YouTube's strongly compressed streams several times more). Too high a guess would refuse
+/// jobs that fit, and a drive that still fills up gets a clear message naming it.
+const OUTPUT_FACTOR: u64 = 2;
+const WORK_FACTOR: u64 = 4;
 /// Byte rates on top: the output's 192 kb/s AAC; intermediate audio (FLAC, at most PCM).
 const OUTPUT_AUDIO_BPS: u64 = 24_000;
 const WORK_AUDIO_BPS: u64 = 192_000;
@@ -934,11 +946,16 @@ pub fn estimate_disk_use(
             bytes(j.expected_duration, OUTPUT_FACTOR, OUTPUT_AUDIO_BPS)
         };
         usage.output = usage.output.saturating_add(out);
-        let work = j
-            .prepare
-            .iter()
-            .map(|s| bytes(s.expected_duration, WORK_FACTOR, WORK_AUDIO_BPS))
-            .fold(0u64, u64::saturating_add);
+        // Peak in the work folder: every body and dissolve (the final timeline) plus the
+        // pieces of the clip being cut (heads and tails are deleted after their dissolve).
+        let work = match j.prepare.iter().map(|s| s.expected_duration).max() {
+            Some(longest) => bytes(
+                j.expected_duration.saturating_add(longest),
+                WORK_FACTOR,
+                WORK_AUDIO_BPS,
+            ),
+            None => 0,
+        };
         // Jobs run one after another and each removes its intermediates.
         usage.work = usage.work.max(work);
     }
@@ -1367,7 +1384,7 @@ mod tests {
         assert_eq!(
             arg_after(&jobs[1], "-filter_complex"),
             "[0:v]fps=30/1,format=yuv420p[src];color=c=black:s=320x240:r=30/1,format=yuv420p[bg];\
-             [bg][src]overlay=eof_action=repeat:format=yuv420,setsar=1/1,trim=end_frame=285,setpts=N,fps=30/1,\
+             [bg][src]overlay=eof_action=repeat:format=yuv420,setsar=sar=1/1:max=65535,trim=end_frame=285,setpts=N,fps=30/1,\
              fade=t=in:start_frame=0:nb_frames=15,fade=t=out:start_frame=269:nb_frames=15[v];\
              [0:a]aresample=48000:async=1:first_pts=0,apad,atrim=end_sample=456000,\
              afade=t=in:st=0:d=0.500,afade=t=out:st=9.000000:d=0.500[a]"
@@ -1763,18 +1780,23 @@ mod tests {
             j.prepare[4].remove_after,
             [w.join("clip02-tail.nut"), w.join("clip03-head.nut")]
         );
-        // Lighter intermediates: CRF 12 veryfast video, lossless FLAC audio.
-        let a: Vec<String> = j.prepare[0]
+        // Lighter intermediates: bodies CRF 12 veryfast, the short pieces CRF 10 ultrafast;
+        // lossless FLAC audio.
+        let a: Vec<String> = j.prepare[1]
             .args
             .iter()
             .map(|x| x.to_string_lossy().into_owned())
             .collect();
-        let after = |k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
-        assert_eq!(
-            (after("-crf"), after("-preset")),
-            ("12".into(), "veryfast".into())
-        );
-        assert_eq!(after("-c:a"), "flac");
+        let all = |k: &str| -> Vec<String> {
+            a.iter()
+                .enumerate()
+                .filter(|(_, x)| *x == k)
+                .map(|(i, _)| a[i + 1].clone())
+                .collect()
+        };
+        assert_eq!(all("-crf"), ["10", "12", "10"]);
+        assert_eq!(all("-preset"), ["ultrafast", "veryfast", "ultrafast"]);
+        assert_eq!(all("-c:a"), ["flac", "flac", "flac"]);
     }
 
     /// QA: 853x481 and 1919x1079 failed with "width not divisible by 2" in every re-encode.
@@ -1793,7 +1815,7 @@ mod tests {
         let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
         assert!(fc.contains("color=c=black:s=854x482:"), "{fc}");
         assert!(
-            fc.contains("setsar=1/1,fillborders=right=1:bottom=1:mode=smear,trim="),
+            fc.contains("setsar=sar=1/1:max=65535,fillborders=right=1:bottom=1:mode=smear,trim="),
             "{fc}"
         );
         (i.width, i.height) = (1920, 1079);
@@ -1842,12 +1864,16 @@ mod tests {
         (i.width, i.height, i.sar) = (1440, 1080, (4, 3));
         let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
         assert!(
-            fc.contains("overlay=eof_action=repeat:format=yuv420,setsar=4/3,"),
+            fc.contains("overlay=eof_action=repeat:format=yuv420,setsar=sar=4/3:max=65535,"),
             "{fc}"
         );
         i.sar = (0, 0);
         let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
-        assert!(fc.contains("setsar=1/1"), "{fc}");
+        assert!(fc.contains("setsar=sar=1/1:max=65535"), "{fc}");
+        // QA's odd853x481 sample: an almost-square ratio is kept exactly, not rounded.
+        i.sar = (7696, 7677);
+        let fc = arg_after(&bj("T", &p, &i).unwrap()[0], "-filter_complex");
+        assert!(fc.contains("setsar=sar=7696/7677:max=65535"), "{fc}");
     }
 
     /// QA: full-range input did not fade to black (last frame RGB 16,16,16).
@@ -1907,7 +1933,7 @@ mod tests {
         const MB: u64 = 1024 * 1024;
         let i = info(true); // 60 s
         let src = 60 * MB; // 1 MB/s
-                           // Separate: 3 s + 9.5 s re-encoded at 3x the source rate plus AAC; no work files.
+                           // Separate: 3 s + 9.5 s re-encoded at 2x the source rate plus AAC; no work files.
         let p = plan(
             vec![r(1.0, 4.0), r(10.5, 20.0)],
             OutputMode::Separate,
@@ -1918,18 +1944,16 @@ mod tests {
         );
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
         assert_eq!(u.work, 0);
-        assert_eq!(u.output, 125 * 3 * MB / 10 + 12_500 * 24 + DISK_MARGIN);
+        assert_eq!(u.output, 125 * 2 * MB / 10 + 12_500 * 24 + DISK_MARGIN);
         // Whole-video remux: about the source size.
         let p = plan(vec![], OutputMode::Separate, false, false, false, 0.5);
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
         assert_eq!(u.output, src + DISK_MARGIN);
-        // Joined: intermediates for every pass.
+        // Joined: the final timeline (5 x 3 - 4 x 0.5 = 13 s) plus one clip's pieces (3 s),
+        // at 4x the source rate plus FLAC/PCM audio.
         let p = plan(many(5), OutputMode::Joined, false, false, true, 0.5);
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
-        assert!(
-            u.work > 5 * 3 * 5 * MB && u.work < 5 * 4 * 6 * MB + DISK_MARGIN,
-            "{u:?}"
-        );
-        assert!(u.output > 13 * 3 * MB, "{u:?}");
+        assert_eq!(u.work, 16 * 4 * MB + 16 * 192_000 + DISK_MARGIN);
+        assert!(u.output > 13 * 2 * MB, "{u:?}");
     }
 }
