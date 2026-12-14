@@ -12,6 +12,8 @@ export interface ProgressEvent {
   clipCount?: number | null;
   message: string;
   outputs: string[];
+  /** Raw technical text for an error (stderr tail etc.); shown collapsed. */
+  details?: string | null;
 }
 
 export interface JobRequest {
@@ -96,6 +98,14 @@ export function buildRequest(f: FormValues): BuildResult {
       outputDir,
     },
   };
+}
+
+/**
+ * A video length from yt-dlp, or null when unknown. yt-dlp reports 0 (or
+ * nothing) for videos whose length it could not read: that is "unknown", not 0:00.
+ */
+export function knownLength(secs: number | null | undefined): number | null {
+  return typeof secs === "number" && Number.isFinite(secs) && secs > 0 ? secs : null;
 }
 
 /** 75.5 -> "1:15.5", 3723 -> "1:02:03". */

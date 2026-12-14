@@ -147,6 +147,85 @@ describe("app", () => {
     expect($<HTMLButtonElement>("start").disabled).toBe(false);
   });
 
+  it("treats a length of 0 as unknown", async () => {
+    const api = fakeApi({
+      videoInfo: vi.fn(async () => ({ id: "dQw4w9WgXcQ", title: "Odd", durationSecs: 0, thumbnail: null })),
+      checkRanges: vi.fn(async () => ({ ok: true, ranges: [{ start: 60, end: 360000 }], error: null })),
+    });
+    await mountApp(document, api, { debounceMs: 0 });
+    await loadVideo();
+    expect($("video-duration").textContent).toBe("Length unknown — ranges will be checked after download");
+    const ta = $<HTMLTextAreaElement>("ranges");
+    ta.value = "1:00 - end";
+    ta.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 5));
+    await flush();
+    expect(api.checkRanges).toHaveBeenLastCalledWith("1:00 - end", 0);
+    expect($("ranges-status").textContent).toBe("1 range. Length unknown — ranges will be checked after download.");
+    expect($("ranges-status").textContent).not.toContain("total");
+  });
+
+  describe("error details", () => {
+    async function failWith(ev: Partial<ProgressEvent>) {
+      let handler: (e: ProgressEvent) => void = () => {};
+      const api = fakeApi({
+        onProgress: vi.fn(async (cb: (e: ProgressEvent) => void) => {
+          handler = cb;
+          return () => {};
+        }),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      await loadVideo();
+      $("start").click();
+      await flush();
+      const base = { jobId: 1, clip: null, clipCount: null, percent: 0, outputs: [] };
+      handler({ ...base, stage: "error", message: "ffmpeg failed.", ...ev } as ProgressEvent);
+      return { api, handler };
+    }
+
+    it("shows details collapsed, as text only", async () => {
+      await failWith({ details: '<img src=x onerror="alert(1)">\nError opening output' });
+      const d = $<HTMLDetailsElement>("error-details");
+      expect(d.hidden).toBe(false);
+      expect(d.open).toBe(false);
+      expect(d.querySelector("summary")!.textContent).toBe("Technical details");
+      expect($("error-details-text").textContent).toBe('<img src=x onerror="alert(1)">\nError opening output');
+      expect(d.querySelector("img")).toBeNull();
+      expect($("stage").textContent).toBe("Failed: ffmpeg failed.");
+    });
+
+    it("stays hidden without details and is cleared by the next job", async () => {
+      await failWith({ details: null });
+      expect($("error-details").hidden).toBe(true);
+      document.body.innerHTML = body;
+      await failWith({ details: "trace" });
+      expect($("error-details").hidden).toBe(false);
+      $("start").click();
+      await flush();
+      expect($("error-details").hidden).toBe(true);
+      expect($("error-details-text").textContent).toBe("");
+    });
+
+    it("copies the details", async () => {
+      const writeText = vi.fn(async () => {});
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      await failWith({ details: "stderr tail" });
+      $("copy-details").click();
+      await flush();
+      expect(writeText).toHaveBeenCalledWith("stderr tail");
+      expect($("copy-status").textContent).toBe("Copied.");
+    });
+
+    it("says so when copying fails", async () => {
+      const writeText = vi.fn(async () => Promise.reject(new Error("denied")));
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      await failWith({ details: "stderr tail" });
+      $("copy-details").click();
+      await flush();
+      expect($("copy-status").textContent).toBe("Could not copy. Select the text and copy it instead.");
+    });
+  });
+
   it("shows start_job refusal", async () => {
     const api = fakeApi({ startJob: vi.fn(async () => Promise.reject("A job is already running.")) });
     await mountApp(document, api, { debounceMs: 0 });

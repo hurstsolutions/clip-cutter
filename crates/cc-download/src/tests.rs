@@ -364,7 +364,11 @@ fn info_duration_is_bounded() {
     assert_eq!(parse("1e308"), None);
     assert_eq!(parse("1e9"), None);
     assert_eq!(parse("-1"), None);
-    assert_eq!(parse("0"), Some(Duration::ZERO));
+    // yt-dlp reports 0 when it does not know the length: unknown, not 0:00.
+    assert_eq!(parse("0"), None);
+    assert_eq!(parse("0.0"), None);
+    assert_eq!(parse("-0.0"), None);
+    assert_eq!(parse("0.5"), Some(Duration::from_millis(500)));
     assert_eq!(parse("86400.5"), Some(Duration::from_secs_f64(86400.5)));
     assert_eq!(duration_from_json(f64::NAN), None);
     assert_eq!(duration_from_json(f64::INFINITY), None);
@@ -444,4 +448,119 @@ fn runner_times_out_and_idles_out() {
         assert!(matches!(r, Err(DlError::Ytdlp(_))), "{r:?}");
         assert!(start.elapsed() < Duration::from_secs(3));
     }
+}
+
+#[test]
+fn removal_is_retried_a_bounded_number_of_times() {
+    use std::cell::Cell;
+    use std::io::{Error, ErrorKind};
+    let calls = Cell::new(0);
+    let locked = || {
+        calls.set(calls.get() + 1);
+        if calls.get() < 3 {
+            Err(Error::new(ErrorKind::PermissionDenied, "in use"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(retry_remove(5, Duration::from_millis(1), locked).is_ok());
+    assert_eq!(calls.get(), 3);
+
+    calls.set(0);
+    let stuck = || {
+        calls.set(calls.get() + 1);
+        Err(Error::new(ErrorKind::PermissionDenied, "in use"))
+    };
+    let e = retry_remove(5, Duration::from_millis(1), stuck).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(calls.get(), 5);
+
+    calls.set(0);
+    let gone = || {
+        calls.set(calls.get() + 1);
+        Err(Error::new(ErrorKind::NotFound, "gone"))
+    };
+    assert!(retry_remove(5, Duration::from_millis(1), gone).is_ok());
+    assert_eq!(calls.get(), 1);
+    // At most five tries with 200 ms between them: about a second.
+    assert_eq!(REMOVE_RETRY_DELAY, Duration::from_millis(200));
+}
+
+#[test]
+fn remove_dir_all_retry_removes_and_ignores_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let work = d.path().join("work");
+    std::fs::create_dir_all(work.join(".tmp")).unwrap();
+    std::fs::write(work.join("x.part"), b"x").unwrap();
+    remove_dir_all_retry(&work).unwrap();
+    assert!(!work.exists());
+    remove_dir_all_retry(&work).unwrap();
+    remove_file_retry(&work.join("nope")).unwrap();
+}
+
+/// A fake yt-dlp that logs each run to `log` and prints `version`.
+#[cfg(unix)]
+fn fake_ytdlp(path: &Path, log: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\necho \"$0\" >> '{}'\necho {version}\n",
+        log.display()
+    );
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ytdlp_version_runs_once_per_start() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("runs");
+    let runs = || {
+        std::fs::read_to_string(&log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let bundled = d.path().join("bundled-yt-dlp");
+    let data = d.path().join("data");
+    fake_ytdlp(&bundled, &log, "2026.01.01");
+    // A new process forgets what it read.
+    let restart = || version_memo().clear();
+
+    // First start: the copy is made without running anything; showing the
+    // version runs the copy once.
+    let copy = ensure_updatable_copy(&bundled, &data).unwrap();
+    assert_eq!(runs(), 0);
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(runs(), 1);
+
+    // Second start: copy and bundled binary are compared (the bundled version
+    // is then stamped); the version display reuses the copy's answer.
+    restart();
+    assert_eq!(ensure_updatable_copy(&bundled, &data).unwrap(), copy);
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(runs(), 3);
+
+    // Every later start: one run.
+    restart();
+    ensure_updatable_copy(&bundled, &data).unwrap();
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(runs(), 4);
+
+    // App update with a newer bundled yt-dlp: the stamp no longer matches, so
+    // the bundled binary runs, the copy is replaced and its version is known.
+    restart();
+    fake_ytdlp(&bundled, &log, "2026.12.12.1");
+    ensure_updatable_copy(&bundled, &data).unwrap();
+    assert_eq!(runs(), 6);
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12.1");
+    assert_eq!(runs(), 6);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|l| l.ends_with("bundled-yt-dlp"))
+            .count(),
+        2
+    );
 }

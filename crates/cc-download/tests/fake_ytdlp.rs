@@ -389,6 +389,11 @@ fn updatable_copy_lifecycle() {
     // Newer app bundle than the copy: re-copied.
     std::fs::remove_file(copy.with_extension("version")).ok();
     std::fs::write(format!("{}.version", copy.display()), "2026.02.01\n").unwrap();
+    // Versions are remembered per binary (size + mtime): make the copy a
+    // different file, as a real older copy would be.
+    let mut body = std::fs::read(&copy).unwrap();
+    body.extend_from_slice(b"\n# older copy\n");
+    std::fs::write(&copy, body).unwrap();
     let newer = Fake::with_version("info_ok", "2026.06.01");
     ensure_updatable_copy(&newer.exe, data.path()).unwrap();
     std::fs::remove_file(format!("{}.version", copy.display())).unwrap();
@@ -434,6 +439,8 @@ fn updatable_copy_concurrent_and_no_temp_leftovers() {
     let names: Vec<String> = std::fs::read_dir(data.path().join("bin"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        // The bundled binary's version stamp is not a leftover.
+        .filter(|n| n != ".bundled-yt-dlp-version")
         .collect();
     assert_eq!(names, ["yt-dlp"], "temp files left: {names:?}");
 }

@@ -10,6 +10,7 @@ import {
   formatDuration,
   formatProgress,
   isFinal,
+  knownLength,
   rangesSummary,
   type FormValues,
   type Mode,
@@ -50,6 +51,10 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     start: $<HTMLButtonElement>(doc, "start"),
     cancel: $<HTMLButtonElement>(doc, "cancel"),
     progressBox: $(doc, "progress-box"),
+    errorDetails: $<HTMLDetailsElement>(doc, "error-details"),
+    errorDetailsText: $(doc, "error-details-text"),
+    copyDetails: $<HTMLButtonElement>(doc, "copy-details"),
+    copyStatus: $(doc, "copy-status"),
     progress: $<HTMLProgressElement>(doc, "progress"),
     stage: $(doc, "stage"),
     percent: $(doc, "percent"),
@@ -160,7 +165,9 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.videoStatus.textContent = "Loading video info…";
     render();
     try {
-      const info = await api.videoInfo(url);
+      const raw = await api.videoInfo(url);
+      // A length of 0 means "unknown": use the unknown-length path everywhere.
+      const info = { ...raw, durationSecs: knownLength(raw.durationSecs) };
       state.video = info;
       loadedUrl = url;
       el.title.textContent = info.title;
@@ -206,6 +213,27 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.results.hidden = paths.length === 0;
   }
 
+  /** Technical details of a failed job, collapsed under the message. Text only. */
+  function showDetails(details: string | null | undefined) {
+    const text = details?.trim() ?? "";
+    el.errorDetailsText.textContent = text;
+    el.copyStatus.textContent = "";
+    el.errorDetails.open = false;
+    el.errorDetails.hidden = text === "";
+  }
+
+  async function copyDetails() {
+    const text = el.errorDetailsText.textContent ?? "";
+    try {
+      const clip = doc.defaultView?.navigator.clipboard;
+      if (!clip) throw new Error("no clipboard");
+      await clip.writeText(text);
+      el.copyStatus.textContent = "Copied.";
+    } catch {
+      el.copyStatus.textContent = "Could not copy. Select the text and copy it instead.";
+    }
+  }
+
   function onProgress(ev: ProgressEvent) {
     if (!tracker.accept(ev)) return;
     const v = formatProgress(ev);
@@ -214,6 +242,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.stage.textContent = v.stageText;
     el.percent.textContent = isFinal(ev.stage) ? "" : v.percentText;
     el.progressBox.classList.toggle("error", ev.stage === "error");
+    showDetails(ev.stage === "error" ? ev.details : null);
     if (isFinal(ev.stage)) {
       state.running = false;
       state.cancelling = false;
@@ -238,6 +267,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     showOutputs([]);
     el.progressBox.hidden = false;
     el.progressBox.classList.remove("error");
+    showDetails(null);
     el.progress.value = 0;
     el.stage.textContent = "Starting…";
     el.percent.textContent = "";
@@ -331,6 +361,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   el.start.addEventListener("click", () => void startJob());
   el.cancel.addEventListener("click", () => void cancelJob());
   el.update.addEventListener("click", () => void updateYtdlp());
+  el.copyDetails.addEventListener("click", () => void copyDetails());
 
   const unlisten = await api.onProgress(onProgress);
   render();

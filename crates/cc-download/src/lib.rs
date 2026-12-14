@@ -548,17 +548,51 @@ impl Drop for TempRedirect {
 /// Name of yt-dlp's temp folder inside the download work folder.
 pub(crate) const YTDLP_TMP_DIR: &str = ".tmp";
 
-/// Remove a folder; on Windows files of a just-killed process can stay locked
-/// for a moment, so retry briefly.
-fn remove_dir_retry(p: &Path) {
-    for i in 0..20 {
-        match std::fs::remove_dir_all(p) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) if i < 19 && cfg!(windows) => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => return,
+/// Attempts for removing a file or folder: on Windows, files of a process that
+/// was just killed (taskkill) can stay locked for a moment while its handles
+/// close. Elsewhere a failed delete does not heal by waiting.
+const REMOVE_ATTEMPTS: u32 = if cfg!(windows) { 5 } else { 1 };
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Run `op` up to `attempts` times, sleeping `delay` between failures.
+/// "Not found" counts as success (already removed).
+pub(crate) fn retry_remove(
+    attempts: u32,
+    delay: Duration,
+    mut op: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut i = 1;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if i >= attempts => return Err(e),
+            Err(_) => {
+                i += 1;
+                std::thread::sleep(delay);
+            }
         }
     }
+}
+
+/// Remove a folder and everything in it, retrying briefly on Windows (up to
+/// 5 × 200 ms) while a just-killed process's files are still locked. A missing
+/// folder is not an error. Meant for work and temp folders after a cancel.
+pub fn remove_dir_all_retry(p: &Path) -> std::io::Result<()> {
+    retry_remove(REMOVE_ATTEMPTS, REMOVE_RETRY_DELAY, || {
+        std::fs::remove_dir_all(p)
+    })
+}
+
+/// Remove a file, retrying like [`remove_dir_all_retry`].
+pub fn remove_file_retry(p: &Path) -> std::io::Result<()> {
+    retry_remove(REMOVE_ATTEMPTS, REMOVE_RETRY_DELAY, || {
+        std::fs::remove_file(p)
+    })
+}
+
+fn remove_dir_retry(p: &Path) {
+    let _ = remove_dir_all_retry(p);
 }
 
 fn no_cancel() -> Arc<AtomicBool> {
@@ -641,12 +675,13 @@ pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlErro
 }
 
 /// Longest duration taken from yt-dlp's JSON (about 31 years). Anything
-/// larger, negative or not finite is treated as unknown; this also keeps
+/// larger, zero, negative or not finite is treated as unknown (yt-dlp
+/// reports 0 for some videos whose length it could not read); this also keeps
 /// `Duration::from_secs_f64` from panicking on values such as 1e20.
 const MAX_DURATION_SECS: f64 = 1.0e9;
 
 pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
-    (secs.is_finite() && (0.0..MAX_DURATION_SECS).contains(&secs))
+    (secs.is_finite() && secs > 0.0 && secs < MAX_DURATION_SECS)
         .then(|| Duration::from_secs_f64(secs))
 }
 
@@ -736,7 +771,7 @@ fn remove_partials(work: &Path, id: &str) {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.starts_with(id) && e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
-            let _ = std::fs::remove_file(e.path());
+            let _ = remove_file_retry(&e.path());
         }
     }
 }
@@ -761,14 +796,115 @@ fn run_simple(ytdlp: &Path, args: &[&str], timeout: Duration) -> Result<String, 
     Ok(out)
 }
 
-/// `yt-dlp --version`
+/// `yt-dlp --version`. Remembered for the rest of the process per binary
+/// (path, size and modification time), so the startup checks, the app's
+/// version display and later calls run the binary only once.
 pub fn ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
+    if let Some(v) = known_version(ytdlp) {
+        return Ok(v);
+    }
+    read_ytdlp_version(ytdlp)
+}
+
+/// Always runs the binary, and remembers the answer.
+fn read_ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
     let out = run_simple(ytdlp, &["--ignore-config", "--version"], VERSION_TIMEOUT)?;
-    out.lines()
+    let v = out
+        .lines()
         .map(str::trim)
         .find(|l| looks_like_version(l))
         .map(str::to_string)
-        .ok_or_else(|| DlError::Ytdlp("could not read the yt-dlp version".into()))
+        .ok_or_else(|| DlError::Ytdlp("could not read the yt-dlp version".into()))?;
+    remember_version(ytdlp, &v);
+    Ok(v)
+}
+
+/// Identifies one build of a binary file: size and modification time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_nanos: u128,
+}
+
+impl FileStamp {
+    fn of(p: &Path) -> Option<Self> {
+        let m = std::fs::metadata(p).ok()?;
+        let modified_nanos = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self {
+            len: m.len(),
+            modified_nanos,
+        })
+    }
+}
+
+type VersionMemo = std::collections::HashMap<PathBuf, (FileStamp, String)>;
+
+fn version_memo() -> std::sync::MutexGuard<'static, VersionMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<VersionMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn known_version(p: &Path) -> Option<String> {
+    let stamp = FileStamp::of(p)?;
+    match version_memo().get(p) {
+        Some((s, v)) if *s == stamp => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn remember_version(p: &Path, v: &str) {
+    if let Some(stamp) = FileStamp::of(p) {
+        version_memo().insert(p.to_path_buf(), (stamp, v.to_string()));
+    }
+}
+
+fn forget_version(p: &Path) {
+    version_memo().remove(p);
+}
+
+/// File next to the updatable copy that records the bundled binary's version
+/// with its size and modification time, so the bundled yt-dlp is run only
+/// after it changed (an app update), not at every start.
+const BUNDLED_STAMP: &str = ".bundled-yt-dlp-version";
+
+fn read_bundled_stamp(file: &Path, bundled: &FileStamp) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut l = text.lines();
+    let len: u64 = l.next()?.parse().ok()?;
+    let modified_nanos: u128 = l.next()?.parse().ok()?;
+    let v = l.next()?.trim();
+    (FileStamp {
+        len,
+        modified_nanos,
+    } == *bundled
+        && looks_like_version(v))
+    .then(|| v.to_string())
+}
+
+/// Version of the bundled yt-dlp, from the stamp file when it still matches.
+fn bundled_version(bundled: &Path, stamp_file: &Path) -> Result<String, DlError> {
+    let stamp = FileStamp::of(bundled);
+    if let Some(v) = stamp
+        .as_ref()
+        .and_then(|s| read_bundled_stamp(stamp_file, s))
+    {
+        return Ok(v);
+    }
+    let v = ytdlp_version(bundled)?;
+    if let Some(s) = stamp {
+        let _ = std::fs::write(
+            stamp_file,
+            format!("{}\n{}\n{v}\n", s.len, s.modified_nanos),
+        );
+    }
+    Ok(v)
 }
 
 /// yt-dlp versions look like `2026.12.12` or `2026.12.12.232415` (nightly).
@@ -800,9 +936,13 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
     let bin = data_dir.join("bin");
     std::fs::create_dir_all(&bin).map_err(|e| DlError::Io(format!("{}: {e}", bin.display())))?;
     let copy = bin.join(exe_name());
+    let stamp_file = bin.join(BUNDLED_STAMP);
+    // Every version read here is remembered (see `ytdlp_version`), so the app's
+    // version display does not run yt-dlp again; the bundled binary's version is
+    // also kept in a stamp file, so a normal start runs yt-dlp once (the copy).
     if copy.is_file() {
         if let Ok(have) = ytdlp_version(&copy) {
-            match ytdlp_version(bundled) {
+            match bundled_version(bundled, &stamp_file) {
                 Ok(b) if version_key(&b) > version_key(&have) => {}
                 // Copy is current, or the bundled one cannot tell us: keep the copy.
                 _ => return Ok(copy),
@@ -836,6 +976,11 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
         tmp.persist(&copy)
             .map_err(|e| DlError::Io(format!("install yt-dlp: {}", e.error)))?,
     );
+    // The copy is the bundled binary: its version is the bundled one, if known.
+    forget_version(&copy);
+    if let Some(v) = FileStamp::of(bundled).and_then(|s| read_bundled_stamp(&stamp_file, &s)) {
+        remember_version(&copy, &v);
+    }
     Ok(copy)
 }
 
@@ -852,8 +997,10 @@ pub fn update_ytdlp(ytdlp_copy: &Path) -> Result<String, DlError> {
         ],
         UPDATE_TIMEOUT,
     )?;
-    // Trust what the binary now says; fall back to the update message.
-    ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))
+    // Trust what the binary now says (read again: the file may have been
+    // replaced within the clock's resolution); fall back to the update message.
+    forget_version(ytdlp_copy);
+    read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))
 }
 
 /// The version from "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp"

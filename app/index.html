@@ -70,6 +70,14 @@
         <div id="progress-box" hidden>
           <progress id="progress" max="100" value="0" aria-labelledby="stage"></progress>
           <p class="row small"><span id="stage" role="status" aria-live="polite"></span><span id="percent" class="muted"></span></p>
+          <details id="error-details" class="error-details" hidden>
+            <summary>Technical details</summary>
+            <pre id="error-details-text" class="small"></pre>
+            <p class="small">
+              <button id="copy-details" type="button">Copy</button>
+              <span id="copy-status" role="status" aria-live="polite"></span>
+            </p>
+          </details>
         </div>
         <p id="form-error" class="status error" role="alert"></p>
         <div id="results" hidden>

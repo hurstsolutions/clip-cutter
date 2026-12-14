@@ -13,9 +13,10 @@ use tauri_plugin_dialog::DialogExt;
 use job::{JobRequest, JobSlot, RangesCheck, VideoInfoDto};
 use paths::OutputRegistry;
 use pipeline::{Sidecars, ToolPipeline};
-use state::{OutputDirs, ToolCache};
+use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
 
 mod state;
+mod sweep_shim;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
 
@@ -30,6 +31,7 @@ struct AppState {
     outputs: Arc<OutputRegistry>,
     output_dirs: OutputDirs,
     tools: ToolCache,
+    exit: ExitControl,
     /// Held while yt-dlp is updated, while the sidecars are located (which can
     /// rewrite the updatable yt-dlp copy) and while start_job reserves the slot.
     updating: Mutex<()>,
@@ -106,7 +108,10 @@ fn start_job(
     request: JobRequest,
 ) -> Result<u64, String> {
     state.output_dirs.check(&request.output_dir)?;
-    let checked = job::check_request(&request)?;
+    let mut checked = job::check_request(&request)?;
+    // check_request trims the folder; use the exact allowlisted path instead,
+    // so a picked folder whose name ends in a space is the one written to.
+    checked.output_dir = PathBuf::from(&request.output_dir);
     // Fail fast on things the user can fix before anything is downloaded.
     cc_download::validate_url(&checked.url).map_err(|e| e.to_string())?;
     // Syntax check only: the real length is not known yet.
@@ -120,6 +125,7 @@ fn start_job(
         .tools
         .get_or_locate(&no_update, || locate_sidecars(&app))?;
     let (id, cancel) = state.slot.try_start()?;
+    state.exit.job_started(id);
     drop(no_update);
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
@@ -162,10 +168,26 @@ fn cancel_job(state: State<'_, AppState>, job_id: u64) {
     state.slot.cancel(job_id);
 }
 
+fn default_dir(app: &AppHandle) -> Option<PathBuf> {
+    let p = app.path();
+    paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
+}
+
+/// How old leftovers of an interrupted job (work folders in temp, hidden part
+/// files in the output folder) must be before the startup sweep removes them.
+const SWEEP_OLDER_THAN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Remove what a crashed or killed run left behind. Runs on its own thread at startup.
+fn sweep_stale_files(app: &AppHandle) {
+    let output_dirs: Vec<PathBuf> = default_dir(app).into_iter().collect();
+    // SWEEP: replace `sweep_shim::sweep_stale` with `cc_job::sweep_stale` and
+    // delete src/sweep_shim.rs once cc-job has it.
+    sweep_shim::sweep_stale(&std::env::temp_dir(), &output_dirs, SWEEP_OLDER_THAN);
+}
+
 #[tauri::command]
 fn default_output_dir(app: AppHandle) -> Result<String, String> {
-    let p = app.path();
-    let dir = paths::default_output_dir(p.video_dir().ok(), p.home_dir().ok())
+    let dir = default_dir(&app)
         .map(|d| d.to_string_lossy().into_owned())
         .ok_or_else(|| "Cannot find your Videos folder.".to_string())?;
     app.state::<AppState>().output_dirs.allow(&dir);
@@ -251,6 +273,33 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
     .await?
 }
 
+/// A close or quit request: if a job runs, hold it, cancel the job (which kills
+/// ffmpeg/yt-dlp and removes the part files and work folder), wait for that
+/// cleanup (at most [`state::EXIT_WAIT`]) and then quit. Returns whether to hold.
+fn hold_exit_for_job(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
+    match st.exit.request(&st.slot) {
+        ExitDecision::Proceed => false,
+        ExitDecision::Hold => true,
+        ExitDecision::StopJobFirst => {
+            let handle = app.clone();
+            let spawned = std::thread::Builder::new()
+                .name("clipcutter-exit".into())
+                .spawn(move || {
+                    let st = handle.state::<AppState>();
+                    st.exit.stop_and_wait(&st.slot, state::EXIT_WAIT);
+                    handle.exit(0);
+                });
+            if spawned.is_err() {
+                // Cannot wait off the main thread: at least ask the job to stop.
+                st.exit.stop_and_wait(&st.slot, std::time::Duration::ZERO);
+                return false;
+            }
+            true
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -263,6 +312,10 @@ pub fn run() {
                 .spawn(move || {
                     let _ = sidecars(&handle);
                 })?;
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("clipcutter-sweep".into())
+                .spawn(move || sweep_stale_files(&handle))?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -276,8 +329,22 @@ pub fn run() {
             tool_versions,
             update_ytdlp
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ClipCutter");
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if hold_exit_for_job(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building ClipCutter")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if hold_exit_for_job(app) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
