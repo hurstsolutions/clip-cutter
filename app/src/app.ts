@@ -838,7 +838,10 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   retry.addEventListener("click", () => {
     const id = youtubeVideoId(el.url.value);
     if (id === null || inflight || state.running) return;
-    requestLookup({ id, url: el.url.value.trim() });
+    // The field may still lack "https://" (edited, typing not settled yet): Rust needs it.
+    const full = withScheme(el.url.value);
+    if (full !== el.url.value) el.url.value = full;
+    requestLookup({ id, url: full });
   });
   el.ranges.addEventListener("input", scheduleRangesCheck);
   for (const m of modeInputs) {
