@@ -350,7 +350,9 @@ mod tests {
             temp.join("clipcutter-AbC123xyz789x"),
             out.join(".ClipCutter-notes.txt"),
             out.join("My video.mp4"),
-            out.join(".clipcutter-AbC123xyz789"),
+            // Lower-case look-alike with its own id: macOS and Windows file names ignore
+            // case, so reusing an id from above would name the same entry.
+            out.join(".clipcutter-ZyX987wvu654"),
         ];
         for o in &others {
             std::fs::write(o, b"user").unwrap();
