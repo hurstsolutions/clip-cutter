@@ -1401,7 +1401,6 @@ fn remember_version(p: &Path, v: &str) {
     }
 }
 
-
 /// yt-dlp versions look like `2026.12.12` or `2026.12.12.232415` (nightly).
 fn looks_like_version(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();

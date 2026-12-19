@@ -5,6 +5,9 @@
 #
 #   scripts/macos-smoke.sh path/to/ClipCutter.app
 #
+# yt-dlp is the unpacked (onedir) build in Contents/Resources/yt-dlp-onedir/; it is
+# run twice and timed (the first run is the one macOS scans).
+#
 # Each architecture slice the binaries contain is run: the native one directly,
 # x86_64 under Rosetta when it is installed (arm64 runners), so a universal
 # build is checked for both.
@@ -12,6 +15,7 @@ set -euo pipefail
 
 app="${1:?usage: macos-smoke.sh <ClipCutter.app>}"
 macos="$app/Contents/MacOS"
+ytdlp="$app/Contents/Resources/yt-dlp-onedir/yt-dlp_macos"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -23,22 +27,30 @@ run_all() {
   head -n 1 "$tmp/ffmpeg.txt"
   "$@" "$macos/ffprobe" -hide_banner -version > "$tmp/ffprobe.txt"
   head -n 1 "$tmp/ffprobe.txt"
-  # PyInstaller one-file: unpacks and loads libpython (needs disable-library-validation).
-  TMPDIR="$tmp" "$@" "$macos/yt-dlp" --ignore-config --version
+  # PyInstaller onedir: loads libpython and the extension modules from _internal/
+  # (needs disable-library-validation under the hardened runtime).
+  local t0 t1 t2
+  t0="$(date +%s)"
+  TMPDIR="$tmp" "$@" "$ytdlp" --ignore-config --version
+  t1="$(date +%s)"
+  TMPDIR="$tmp" "$@" "$ytdlp" --ignore-config --version > /dev/null
+  t2="$(date +%s)"
+  echo "yt-dlp: first run $((t1 - t0)) s, second run $((t2 - t1)) s"
   # V8 JIT (needs allow-jit under the hardened runtime).
   "$@" "$macos/deno" eval 'console.log("deno ok", Deno.version.deno, Deno.build.arch)'
 }
 
-for b in ffmpeg ffprobe yt-dlp deno; do
-  echo "$b: $(lipo -archs "$macos/$b")"
+test -f "$ytdlp" || { echo "missing $ytdlp" >&2; exit 1; }
+for b in "$macos/ffmpeg" "$macos/ffprobe" "$ytdlp" "$macos/deno"; do
+  echo "$(basename "$b"): $(lipo -archs "$b")"
 done
 run_all
 
 host="$(uname -m)"
 if [ "$host" = arm64 ]; then
   fat=1
-  for b in ffmpeg ffprobe yt-dlp deno; do
-    case " $(lipo -archs "$macos/$b") " in *" x86_64 "*) ;; *) fat=0 ;; esac
+  for b in "$macos/ffmpeg" "$macos/ffprobe" "$ytdlp" "$macos/deno"; do
+    case " $(lipo -archs "$b") " in *" x86_64 "*) ;; *) fat=0 ;; esac
   done
   if [ "$fat" = 1 ]; then
     if arch -x86_64 /usr/bin/true 2>/dev/null; then

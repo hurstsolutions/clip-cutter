@@ -75,6 +75,14 @@ struct ToolVersions {
     ffmpeg: Option<String>,
 }
 
+/// Tauri's resource folder (`Contents/Resources` on macOS, the install folder on
+/// Windows, `/usr/lib/ClipCutter` on Linux); the executable's folder if it is unknown.
+fn resource_dir(app: &AppHandle, exe_dir: &std::path::Path) -> PathBuf {
+    app.path()
+        .resource_dir()
+        .unwrap_or_else(|_| exe_dir.to_path_buf())
+}
+
 fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
     let data_dir = app
         .path()
@@ -82,7 +90,9 @@ fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
         .map_err(|e| format!("cannot find the app data folder: {e}"))?;
     app_line(app, Level::Info, "Preparing the bundled tools");
     let started = std::time::Instant::now();
-    let r = Sidecars::locate(&paths::exe_dir()?, &data_dir);
+    let exe_dir = paths::exe_dir()?;
+    let resource_dir = resource_dir(app, &exe_dir);
+    let r = Sidecars::locate(&exe_dir, &resource_dir, &data_dir);
     match &r {
         Ok(t) => app_line(
             app,
@@ -91,10 +101,9 @@ fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
                 "Bundled tools ready in {} (yt-dlp: {}{}; deno: {})",
                 elapsed_text(started.elapsed()),
                 t.ytdlp.display(),
-                if t.ytdlp_updatable {
-                    ""
-                } else {
-                    ", the bundled copy: the app data folder is not writable"
+                match &t.ytdlp_problem {
+                    None => String::new(),
+                    Some(e) => format!(", the bundled copy because the version folder failed: {e}"),
                 },
                 if t.deno.is_some() {
                     "yes"
@@ -426,6 +435,16 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
         let mut sink = |l: ActivityLine| activity(&app, None, l);
         match cc_download::update_ytdlp(&tools.ytdlp, &mut sink) {
             Ok(v) => {
+                // The new version folder is active now; later runs use its launcher. The
+                // old folder is removed at the next start, after the new one has run.
+                if let Some(p) = app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .and_then(|d| cc_download::active_launcher(&d))
+                {
+                    st.tools.set_ytdlp_path(p);
+                }
                 st.tools.set_ytdlp_version(Some(v.clone()));
                 st.update_check
                     .after_update(Some(v.clone()), tools.ytdlp_updatable);
@@ -474,8 +493,10 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
         app_line(&app, Level::Info, "Making a diagnostics report");
         // Never run the yt-dlp copy while it is being updated or replaced.
         let guard = st.updating.try_lock().ok();
+        let exe_dir = paths::exe_dir()?;
         let places = diag::Places {
-            exe_dir: paths::exe_dir()?,
+            resource_dir: resource_dir(&app, &exe_dir),
+            exe_dir,
             data_dir: app.path().app_data_dir().ok(),
             log_dir: log_dir(&app).ok(),
             may_run_copy: guard.is_some(),

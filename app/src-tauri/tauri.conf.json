@@ -64,7 +64,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/yt-dlp", "binaries/ffmpeg", "binaries/ffprobe", "binaries/deno"],
+    "externalBin": ["binaries/ffmpeg", "binaries/ffprobe", "binaries/deno"],
+    "resources": {
+      "resources/yt-dlp-onedir/": "yt-dlp-onedir/"
+    },
     "macOS": {
       "minimumSystemVersion": "13.0",
       "hardenedRuntime": true

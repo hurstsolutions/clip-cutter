@@ -707,7 +707,10 @@ fn fake_bundle(dir: &Path, log: &Path, version: &str, zip_sha: &str) {
     fake_ytdlp(&launcher_in(dir), log, version);
     std::fs::write(
         dir.join("clipcutter-bundle.json"),
-        format!(r#"{{"version":"{version}","asset":"x.zip","sha256":"{zip_sha}","launcher":"{}"}}"#, launcher_name()),
+        format!(
+            r#"{{"version":"{version}","asset":"x.zip","sha256":"{zip_sha}","launcher":"{}"}}"#,
+            launcher_name()
+        ),
     )
     .unwrap();
 }

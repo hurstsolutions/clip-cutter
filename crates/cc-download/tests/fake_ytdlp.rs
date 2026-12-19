@@ -658,7 +658,10 @@ fn first_start_copies_the_bundle_and_removes_the_old_single_file_copy() {
     let a = active_ytdlp(data.path()).unwrap();
     assert_eq!(a.origin, Origin::Bundle);
     assert_eq!(a.version, "2026.12.12");
-    assert_eq!(entries(&data.path().join("yt-dlp")), [".lock", "2026.12.12", "active.json"]);
+    assert_eq!(
+        entries(&data.path().join("yt-dlp")),
+        [".lock", "2026.12.12", "active.json"]
+    );
 }
 
 #[test]
@@ -724,7 +727,10 @@ fn an_updated_copy_stays_unless_the_bundle_is_newer() {
     assert!(!data.path().join("yt-dlp/2026.01.01").exists());
     // An app build with an older yt-dlp keeps the update ...
     let older = bundle("2026.06.01", "bb");
-    assert_eq!(ensure_updatable_copy(&older.dir, data.path()).unwrap(), updated);
+    assert_eq!(
+        ensure_updatable_copy(&older.dir, data.path()).unwrap(),
+        updated
+    );
     assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Update);
     // ... a newer one replaces it.
     let newer = bundle("2027.01.01", "cc");
@@ -755,7 +761,10 @@ fn a_broken_update_falls_back_to_the_previous_folder() {
     // An app update whose bundled build does not run: the working folder stays.
     let broken = bundle("2026.02.02", "dd");
     std::fs::write(launcher_in(&broken.dir), "#!/bin/sh\nexit 1\n").unwrap();
-    assert_eq!(ensure_updatable_copy(&broken.dir, data.path()).unwrap(), fresh);
+    assert_eq!(
+        ensure_updatable_copy(&broken.dir, data.path()).unwrap(),
+        fresh
+    );
     // Nothing that runs at all is an error (the app then runs the bundled one directly).
     let empty = tempfile::tempdir().unwrap();
     assert!(ensure_updatable_copy(&broken.dir, empty.path()).is_err());

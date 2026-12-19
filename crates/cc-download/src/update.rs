@@ -106,12 +106,13 @@ impl ReleaseSource for GitHub {
                 continue;
             }
             if status != 200 {
-                return Err(net(format!("downloading {name}: GitHub answered HTTP {status}")));
+                return Err(net(format!(
+                    "downloading {name}: GitHub answered HTTP {status}"
+                )));
             }
             let mut reader = resp.body_mut().with_config().limit(max).reader();
-            let n = std::io::copy(&mut reader, out).map_err(|e| {
-                net(format!("downloading {name}: {}", short_io(&e, max)))
-            })?;
+            let n = std::io::copy(&mut reader, out)
+                .map_err(|e| net(format!("downloading {name}: {}", short_io(&e, max))))?;
             return Ok(n);
         }
         Err(net(format!("downloading {name}: too many redirects")))
@@ -233,7 +234,11 @@ pub(crate) fn update_with(
     let current = rec.active.version.clone();
     feed.app(format!(
         "Updating yt-dlp (you have {}; download from GitHub, gives up after {} s)",
-        if current.is_empty() { "an unknown version" } else { &current },
+        if current.is_empty() {
+            "an unknown version"
+        } else {
+            &current
+        },
         ZIP_TIMEOUT.as_secs()
     ));
     let latest = src.latest_version()?;
@@ -507,10 +512,7 @@ mod tests {
         let root = d.path().join("yt-dlp");
         assert_eq!(&Record::read(&root).unwrap(), before);
         // Only the record, the lock and the old folder.
-        let left: Vec<String> = names(&root)
-            .into_iter()
-            .filter(|n| n != ".lock")
-            .collect();
+        let left: Vec<String> = names(&root).into_iter().filter(|n| n != ".lock").collect();
         assert_eq!(left, ["2026.12.12", "active.json"]);
     }
 
@@ -544,7 +546,13 @@ mod tests {
             let mut sink = |l: ActivityLine| lines.push(l.text);
             let mut feed = Feed::unlimited(&mut sink);
             let real = openpgp::ytdlp_signing_key().unwrap();
-            update_with(&copy, &Fixture::new("good"), &real, &YTDLP_ZIP_LIMITS, &mut feed)
+            update_with(
+                &copy,
+                &Fixture::new("good"),
+                &real,
+                &YTDLP_ZIP_LIMITS,
+                &mut feed,
+            )
         };
         assert!(r.unwrap_err().to_string().contains("another key"));
         assert_unchanged(&d, &before);
@@ -567,17 +575,29 @@ mod tests {
     fn sums_lines() {
         let h = "37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367";
         let s = format!("{h}  yt-dlp_linux.zip\n{h}  yt-dlp_linux\n");
-        assert_eq!(sums_entry(&s, "yt-dlp_linux.zip").unwrap()[..2], [0x37, 0x49]);
+        assert_eq!(
+            sums_entry(&s, "yt-dlp_linux.zip").unwrap()[..2],
+            [0x37, 0x49]
+        );
         // Binary-mode marker and CRLF.
         let s = format!("{h} *yt-dlp_linux.zip\r\n");
         assert!(sums_entry(&s, "yt-dlp_linux.zip").is_ok());
         // Exactly that name: no prefixes, suffixes or paths.
         let s = format!("{h}  yt-dlp_linux.zip.sig\n{h}  x/yt-dlp_linux.zip\n");
-        assert!(sums_entry(&s, "yt-dlp_linux.zip").unwrap_err().to_string().contains("no entry"));
+        assert!(sums_entry(&s, "yt-dlp_linux.zip")
+            .unwrap_err()
+            .to_string()
+            .contains("no entry"));
         let s = format!("{h}  yt-dlp_linux.zip\n{h}  yt-dlp_linux.zip\n");
-        assert!(sums_entry(&s, "yt-dlp_linux.zip").unwrap_err().to_string().contains("twice"));
+        assert!(sums_entry(&s, "yt-dlp_linux.zip")
+            .unwrap_err()
+            .to_string()
+            .contains("twice"));
         let s = "abc  yt-dlp_linux.zip\n";
-        assert!(sums_entry(s, "yt-dlp_linux.zip").unwrap_err().to_string().contains("bad hash"));
+        assert!(sums_entry(s, "yt-dlp_linux.zip")
+            .unwrap_err()
+            .to_string()
+            .contains("bad hash"));
         assert!(sums_entry("garbage\n", "yt-dlp_linux.zip").is_err());
         // The real 2026.12.12 file.
         let real = std::fs::read_to_string(
@@ -616,9 +636,13 @@ mod tests {
     #[ignore]
     fn downloads_the_real_2026_12_12_release_files() {
         let mut sums = Vec::new();
-        GitHub.fetch("2026.12.12", SUMS, MAX_SUMS_BYTES, &mut sums).unwrap();
+        GitHub
+            .fetch("2026.12.12", SUMS, MAX_SUMS_BYTES, &mut sums)
+            .unwrap();
         let mut sig = Vec::new();
-        GitHub.fetch("2026.12.12", SUMS_SIG, 16 * 1024, &mut sig).unwrap();
+        GitHub
+            .fetch("2026.12.12", SUMS_SIG, 16 * 1024, &mut sig)
+            .unwrap();
         openpgp::verify_detached(&openpgp::ytdlp_signing_key().unwrap(), &sums, &sig).unwrap();
         // The size cap is enforced.
         let mut out = Vec::new();

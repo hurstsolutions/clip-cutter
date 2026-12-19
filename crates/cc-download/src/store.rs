@@ -330,7 +330,8 @@ pub(crate) fn needs_bundle(root: &Path, rec: Option<&Record>, bundle: &Bundle) -
         Origin::Bundle => r.active.bundle_id.as_deref() != Some(bundle.id.as_str()),
         // An updated copy stays unless the app now bundles a newer yt-dlp.
         Origin::Update => bundle.version.as_deref().is_some_and(|b| {
-            !looks_like_version(&r.active.version) || version_key(b) > version_key(&r.active.version)
+            !looks_like_version(&r.active.version)
+                || version_key(b) > version_key(&r.active.version)
         }),
     }
 }

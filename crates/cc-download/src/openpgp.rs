@@ -276,8 +276,11 @@ pub(crate) fn verify_detached(key: &PublicKey, data: &[u8], sig: &[u8]) -> Resul
     .map_err(|_| "the yt-dlp release signature is not valid (SHA2-256SUMS.sig does not match SHA2-256SUMS and yt-dlp's key)".to_string())
 }
 
-/// Signature subpackets: (type, critical, data).
-fn subpackets(mut area: &[u8]) -> Result<Vec<(u8, bool, &[u8])>, String> {
+/// One signature subpacket: (type, critical, data).
+type Subpacket<'a> = (u8, bool, &'a [u8]);
+
+/// Signature subpackets.
+fn subpackets(mut area: &[u8]) -> Result<Vec<Subpacket<'_>>, String> {
     let mut out = Vec::new();
     while !area.is_empty() {
         let l1 = usize::from(area[0]);
@@ -324,10 +327,7 @@ mod tests {
         assert_eq!(k.n.len(), 512, "RSA-4096");
         // The armor parser does not depend on line endings.
         let crlf = YTDLP_SIGNING_KEY.replace('\n', "\r\n");
-        assert_eq!(
-            parse_public_key(&crlf).unwrap().fingerprint,
-            k.fingerprint
-        );
+        assert_eq!(parse_public_key(&crlf).unwrap().fingerprint, k.fingerprint);
     }
 
     #[test]
@@ -349,12 +349,16 @@ mod tests {
         assert!(e.contains("not valid"), "{e}");
         // A line added.
         let mut t = sums.clone();
-        t.extend_from_slice(b"0000000000000000000000000000000000000000000000000000000000000000  evil\n");
+        t.extend_from_slice(
+            b"0000000000000000000000000000000000000000000000000000000000000000  evil\n",
+        );
         assert!(verify_detached(&k, &t, &sig).is_err());
         // The last byte of the RSA value flipped.
         let mut s = sig.clone();
         *s.last_mut().unwrap() ^= 1;
-        assert!(verify_detached(&k, &sums, &s).unwrap_err().contains("not valid"));
+        assert!(verify_detached(&k, &sums, &s)
+            .unwrap_err()
+            .contains("not valid"));
         // A hashed byte flipped (the creation time).
         let mut s = sig.clone();
         let ct = s.windows(2).position(|w| w == [5, 2]).unwrap(); // len 5, type 2

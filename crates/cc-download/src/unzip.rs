@@ -311,7 +311,8 @@ pub(crate) fn unpack(
         return Err("the zip has no _internal folder".into());
     }
     std::fs::create_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let path_of = |x: &Planned| -> PathBuf { x.parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)) };
+    let path_of =
+        |x: &Planned| -> PathBuf { x.parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)) };
     for x in &plan {
         let target = path_of(x);
         match x.kind {
@@ -354,7 +355,10 @@ pub(crate) fn unpack(
         #[cfg(unix)]
         std::os::unix::fs::symlink(&t, &at).map_err(|e| format!("{}: {e}", at.display()))?;
         #[cfg(not(unix))]
-        return Err(format!("zip symlink {:?} is not supported here", x.entry.name));
+        return Err(format!(
+            "zip symlink {:?} is not supported here",
+            x.entry.name
+        ));
     }
     Ok(())
 }
@@ -467,7 +471,16 @@ mod tests {
         for ok in ["Versions/Current/Python", "3.15", "./x"] {
             assert!(safe_link_target(ok), "{ok:?}");
         }
-        for bad in ["/usr/lib/x", "../x", "a/../../x", "..", "", ".", "C:\\x", "a\\b"] {
+        for bad in [
+            "/usr/lib/x",
+            "../x",
+            "a/../../x",
+            "..",
+            "",
+            ".",
+            "C:\\x",
+            "a\\b",
+        ] {
             assert!(!safe_link_target(bad), "{bad:?}");
         }
     }
@@ -485,9 +498,8 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = |p: &str| {
-                    std::fs::metadata(out.join(p)).unwrap().permissions().mode() & 0o777
-                };
+                let mode =
+                    |p: &str| std::fs::metadata(out.join(p)).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode("yt-dlp_linux"), 0o755);
                 assert_eq!(mode("_internal/lib.so"), 0o755);
                 assert_eq!(mode("_internal/base_library.zip"), 0o644);
@@ -590,10 +602,12 @@ mod tests {
             .1
             .unwrap_err()
             .contains("CRC"));
-        assert!(unpack_bytes(b"not a zip at all, really not", &YTDLP_ZIP_LIMITS)
-            .1
-            .unwrap_err()
-            .contains("not a zip"));
+        assert!(
+            unpack_bytes(b"not a zip at all, really not", &YTDLP_ZIP_LIMITS)
+                .1
+                .unwrap_err()
+                .contains("not a zip")
+        );
     }
 
     /// A header that understates the size is caught (no unbounded write).
@@ -601,7 +615,10 @@ mod tests {
     fn a_lying_size_is_caught() {
         let mut z = test_zip(&good(), false);
         // Central directory entry of the first file: uncompressed size at +24.
-        let cd = z.windows(4).position(|w| w == CEN_SIG.to_le_bytes()).unwrap();
+        let cd = z
+            .windows(4)
+            .position(|w| w == CEN_SIG.to_le_bytes())
+            .unwrap();
         z[cd + 24..cd + 28].copy_from_slice(&3u32.to_le_bytes());
         assert!(unpack_bytes(&z, &YTDLP_ZIP_LIMITS)
             .1
