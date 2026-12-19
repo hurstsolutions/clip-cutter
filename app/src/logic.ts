@@ -518,3 +518,53 @@ export class ActivityBuffer {
 export function isAtBottom(scrollTop: number, scrollHeight: number, clientHeight: number, slack = 8): boolean {
   return scrollHeight - scrollTop - clientHeight <= slack;
 }
+
+// --- yt-dlp update check ------------------------------------------------------
+
+/** Payload of `check_ytdlp_update` (docs/DESIGN.md). */
+export interface UpdateCheck {
+  current: string | null;
+  latest: string | null;
+  updateAvailable: boolean;
+  /** When GitHub was asked, ms since 1970 (UTC). */
+  checkedAt: number;
+  error: string | null;
+}
+
+export interface ToolVersions {
+  ytDlp: string | null;
+  ffmpeg: string | null;
+}
+
+/** How often the app asks again while it is open. */
+export const UPDATE_CHECK_EVERY_MS = 6 * 3600 * 1000;
+/** After a failed check (offline, rate-limited), ask again sooner. */
+export const UPDATE_RETRY_MS = 30 * 60 * 1000;
+
+export function nextUpdateCheckMs(check: UpdateCheck | null): number {
+  return check && check.latest !== null ? UPDATE_CHECK_EVERY_MS : UPDATE_RETRY_MS;
+}
+
+/** The update button's text, or null when it is hidden (no newer release known). */
+export function updateButtonText(check: UpdateCheck | null): string | null {
+  if (!check || !check.updateAvailable || !check.latest) return null;
+  return `Update yt-dlp to ${check.latest}`;
+}
+
+/** Checked, no error, nothing newer. A failed check says nothing (the reason is in the log). */
+export function isUpToDate(check: UpdateCheck | null, shownVersion: string | null): boolean {
+  return (
+    check !== null &&
+    check.error === null &&
+    check.latest !== null &&
+    !check.updateAvailable &&
+    shownVersion !== null &&
+    check.current === shownVersion
+  );
+}
+
+/** "yt-dlp 2026.12.12 · up to date · ffmpeg 7.1". */
+export function versionsText(v: ToolVersions, check: UpdateCheck | null): string {
+  const upToDate = isUpToDate(check, v.ytDlp) ? " · up to date" : "";
+  return `yt-dlp ${v.ytDlp ?? "not found"}${upToDate} · ffmpeg ${v.ffmpeg ?? "not found"}`;
+}

@@ -17,7 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 use job::{JobRequest, JobSlot, RangesCheck, VideoInfoDto};
 use paths::OutputRegistry;
 use pipeline::{Sidecars, ToolPipeline};
-use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
+use state::{ExitControl, ExitDecision, OutputDirs, ToolCache, UpdateCheck, UpdateCheckCache};
 
 mod diag;
 mod state;
@@ -35,6 +35,8 @@ struct AppState {
     outputs: Arc<OutputRegistry>,
     output_dirs: OutputDirs,
     tools: ToolCache,
+    /// The last "is a newer yt-dlp out?" answer (check_ytdlp_update).
+    update_check: UpdateCheckCache,
     exit: ExitControl,
     /// Held while yt-dlp is updated, while the sidecars are located (which can
     /// rewrite the updatable yt-dlp copy) and while start_job reserves the slot.
@@ -310,6 +312,75 @@ async fn tool_versions(app: AppHandle) -> Result<ToolVersions, String> {
     .await?
 }
 
+/// The version of the yt-dlp copy the app runs (remembered after the first read).
+fn current_ytdlp_version(app: &AppHandle, tools: &Sidecars) -> Option<String> {
+    app.state::<AppState>()
+        .tools
+        .ytdlp_version(|| cc_download::ytdlp_version(&tools.ytdlp).ok())
+}
+
+/// Ask GitHub which yt-dlp is the latest, and log what came of it.
+fn ask_github(app: &AppHandle, current: Option<String>, updatable: bool) -> UpdateCheck {
+    app_line(app, Level::Info, "Checking for a newer yt-dlp");
+    let latest = cc_download::latest_ytdlp_version().map_err(|e| e.to_string());
+    let c = UpdateCheck::evaluate(current, latest, updatable, cc_job::activity::now_ms());
+    let have = c.current.as_deref().unwrap_or("an unknown version");
+    let (level, text) = match (&c.latest, &c.error) {
+        (None, e) => (
+            Level::Warn,
+            format!(
+                "Could not check for a yt-dlp update: {}",
+                e.as_deref().unwrap_or("no answer")
+            ),
+        ),
+        (Some(l), _) if c.update_available => (
+            Level::Info,
+            format!("yt-dlp {l} is available (you have {have})"),
+        ),
+        (Some(l), Some(e)) => (
+            Level::Warn,
+            format!("yt-dlp {l} is the latest release (you have {have}), but {e}"),
+        ),
+        (Some(l), None) if c.current.as_deref() == Some(l.as_str()) => {
+            (Level::Info, format!("yt-dlp {l} is the latest"))
+        }
+        // A nightly or otherwise newer copy.
+        (Some(l), None) => (
+            Level::Info,
+            format!("yt-dlp {l} is the latest release (you have {have})"),
+        ),
+    };
+    app_line(app, level, text);
+    c
+}
+
+/// Is a newer yt-dlp out? Asks GitHub at most every 6 hours (30 minutes after a failure);
+/// a cached answer is reused only for the same yt-dlp version.
+#[tauri::command]
+async fn check_ytdlp_update(app: AppHandle) -> Result<UpdateCheck, String> {
+    blocking(move || {
+        let st = app.state::<AppState>();
+        // Never run the copy (for its version) while it is being updated or replaced.
+        let (tools, current) = {
+            let Ok(guard) = st.updating.try_lock() else {
+                return st
+                    .update_check
+                    .last()
+                    .ok_or_else(|| "yt-dlp is being updated or prepared right now.".to_string());
+            };
+            let tools = st.tools.get_or_locate(&guard, || locate_sidecars(&app))?;
+            let current = current_ytdlp_version(&app, &tools);
+            (tools, current)
+        };
+        Ok(st
+            .update_check
+            .get_or_check(current.as_deref(), std::time::Instant::now, || {
+                ask_github(&app, current.clone(), tools.ytdlp_updatable)
+            }))
+    })
+    .await?
+}
+
 #[tauri::command]
 async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
     blocking(move || {
@@ -331,12 +402,25 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
             Err(e) => return refuse(&e),
         };
         if !tools.ytdlp_updatable {
-            return refuse("yt-dlp cannot be updated: the app data folder is not writable.");
+            return refuse(state::NOT_UPDATABLE);
+        }
+        // The button only shows when a check found a newer release: agree with it.
+        let current = current_ytdlp_version(&app, &tools);
+        if let Some(c) = st
+            .update_check
+            .says_up_to_date(current.as_deref(), std::time::Instant::now())
+        {
+            let have = c.current.unwrap_or_default();
+            return refuse(&format!(
+                "yt-dlp {have} is already the latest version; there is nothing to update."
+            ));
         }
         let mut sink = |l: ActivityLine| activity(&app, None, l);
         match cc_download::update_ytdlp(&tools.ytdlp, &mut sink) {
             Ok(v) => {
                 st.tools.set_ytdlp_version(Some(v.clone()));
+                st.update_check
+                    .after_update(Some(v.clone()), tools.ytdlp_updatable);
                 Ok(v)
             }
             Err(e) => {
@@ -387,6 +471,7 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
             data_dir: app.path().app_data_dir().ok(),
             log_dir: log_dir(&app).ok(),
             may_run_copy: guard.is_some(),
+            update_check: st.update_check.last(),
         };
         let lines = st
             .log
@@ -476,6 +561,7 @@ pub fn run() {
             pick_output_dir,
             reveal_output,
             tool_versions,
+            check_ytdlp_update,
             update_ytdlp,
             read_log,
             open_log_folder,

@@ -29,6 +29,13 @@ import {
   type UiState,
   startHint,
   youtubeVideoId,
+  UPDATE_CHECK_EVERY_MS,
+  UPDATE_RETRY_MS,
+  isUpToDate,
+  nextUpdateCheckMs,
+  updateButtonText,
+  versionsText,
+  type UpdateCheck,
 } from "./logic";
 
 const form = (o: Partial<FormValues> = {}): FormValues => ({
@@ -448,5 +455,39 @@ describe("startHint", () => {
     );
     expect(startHint(base)).toBe("");
     expect(startHint({ ...base, running: true, video: null })).toBe("");
+  });
+});
+
+describe("yt-dlp update check", () => {
+  const ok: UpdateCheck = { current: "2026.11.01", latest: "2026.11.01", updateAvailable: false, checkedAt: 1, error: null };
+  const newer: UpdateCheck = { ...ok, latest: "2026.12.12", updateAvailable: true };
+  const failed: UpdateCheck = { ...ok, latest: null, error: "cannot reach GitHub" };
+  const v = { ytDlp: "2026.11.01", ffmpeg: "7.1" };
+
+  it("shows the button only when a newer release is known", () => {
+    expect(updateButtonText(newer)).toBe("Update yt-dlp to 2026.12.12");
+    expect(updateButtonText(ok)).toBeNull();
+    expect(updateButtonText(failed)).toBeNull();
+    expect(updateButtonText(null)).toBeNull();
+    expect(updateButtonText({ ...newer, latest: null })).toBeNull();
+  });
+
+  it("says up to date only after a successful check for the shown version", () => {
+    expect(versionsText(v, ok)).toBe("yt-dlp 2026.11.01 · up to date · ffmpeg 7.1");
+    expect(versionsText(v, newer)).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect(versionsText(v, failed)).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect(versionsText(v, null)).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect(versionsText({ ytDlp: null, ffmpeg: null }, ok)).toBe("yt-dlp not found · ffmpeg not found");
+    // Not writable: the latest is known but an error is given.
+    expect(isUpToDate({ ...ok, error: "not writable" }, "2026.11.01")).toBe(false);
+    // An answer for another version (before the versions were refreshed) does not count.
+    expect(isUpToDate(ok, "2026.12.12")).toBe(false);
+  });
+
+  it("asks again in 6 hours, or in 30 minutes after a failure", () => {
+    expect(nextUpdateCheckMs(ok)).toBe(UPDATE_CHECK_EVERY_MS);
+    expect(nextUpdateCheckMs(newer)).toBe(6 * 3600 * 1000);
+    expect(nextUpdateCheckMs(failed)).toBe(UPDATE_RETRY_MS);
+    expect(nextUpdateCheckMs(null)).toBe(30 * 60 * 1000);
   });
 });

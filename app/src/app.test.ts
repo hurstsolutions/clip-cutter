@@ -2,12 +2,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api } from "./api";
 import { mountApp } from "./app";
-import type { ActivityEvent, ProgressEvent, VideoInfo } from "./logic";
+import { UPDATE_CHECK_EVERY_MS, UPDATE_RETRY_MS, type ActivityEvent, type ProgressEvent, type UpdateCheck, type VideoInfo } from "./logic";
 
 import html from "../index.html?raw";
 const body = html.slice(html.indexOf("<body>") + 6, html.indexOf("</body>"));
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+const upToDate: UpdateCheck = { current: "2026.11.01", latest: "2026.11.01", updateAvailable: false, checkedAt: 1, error: null };
+const newer: UpdateCheck = { current: "2026.11.01", latest: "2026.12.01", updateAvailable: true, checkedAt: 1, error: null };
 
 function fakeApi(over: Partial<Api> = {}) {
   const a = {
@@ -25,6 +28,7 @@ function fakeApi(over: Partial<Api> = {}) {
     revealOutput: vi.fn(async () => {}),
     toolVersions: vi.fn(async () => ({ ytDlp: "2026.11.01", ffmpeg: "7.1" })),
     updateYtdlp: vi.fn(async () => "2026.12.01"),
+    checkYtdlpUpdate: vi.fn(async (): Promise<UpdateCheck> => upToDate),
     onProgress: vi.fn(async () => () => {}),
     onActivity: vi.fn(async () => () => {}),
     readLog: vi.fn(async () => ""),
@@ -65,7 +69,11 @@ describe("app", () => {
     await mountApp(document, api, { debounceMs: 0 });
     await flush();
     expect($("folder").textContent).toBe("/home/u/Videos/ClipCutter");
-    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · up to date · ffmpeg 7.1");
+    // Checked after the tool versions; nothing newer, so no update button.
+    expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.toolVersions).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.checkYtdlpUpdate).mock.invocationCallOrder[0]);
+    expect($("update").hidden).toBe(true);
     expect($<HTMLButtonElement>("start").disabled).toBe(true);
     // One joined video is the default, so "Cross dissolve between clips" is available.
     expect($<HTMLInputElement>("between").disabled).toBe(false);
@@ -265,15 +273,52 @@ describe("app", () => {
   });
 
   it("changes folder and updates yt-dlp", async () => {
-    const api = fakeApi();
+    const api = fakeApi({ checkYtdlpUpdate: vi.fn(async () => newer) });
     await mountApp(document, api, { debounceMs: 0 });
+    await flush();
     $("change-folder").click();
     await flush();
     expect($("folder").textContent).toBe("/tmp/out");
+    expect($("update").hidden).toBe(false);
+    expect($("update").textContent).toBe("Update yt-dlp to 2026.12.01");
+    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    // After the update Rust answers from its refreshed cache: the button goes away.
+    vi.mocked(api.toolVersions).mockImplementation(async () => ({ ytDlp: "2026.12.01", ffmpeg: "7.1" }));
+    vi.mocked(api.checkYtdlpUpdate).mockImplementation(async () => ({ ...newer, current: "2026.12.01", updateAvailable: false }));
     $("update").click();
     await flush();
     await flush();
+    await flush();
     expect($("update-status").textContent).toBe("yt-dlp is now 2026.12.01.");
+    expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(2);
+    expect($("update").hidden).toBe(true);
+    expect($("versions").textContent).toBe("yt-dlp 2026.12.01 · up to date · ffmpeg 7.1");
+  });
+
+  it("says nothing extra when the update check fails", async () => {
+    const offline: UpdateCheck = { current: "2026.11.01", latest: null, updateAvailable: false, checkedAt: 1, error: "cannot reach GitHub (offline?)" };
+    const api = fakeApi({ checkYtdlpUpdate: vi.fn(async () => offline) });
+    await mountApp(document, api, { debounceMs: 0 });
+    await flush();
+    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect($("update").hidden).toBe(true);
+    expect(document.body.textContent).not.toContain("GitHub");
+    // The command itself failing is not shown either.
+    document.body.innerHTML = body;
+    const api2 = fakeApi({ checkYtdlpUpdate: vi.fn(async () => Promise.reject("The bundled tools are still being prepared.")) });
+    await mountApp(document, api2, { debounceMs: 0 });
+    await flush();
+    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
+    expect($("update").hidden).toBe(true);
+  });
+
+  it("hides the button when the copy cannot be updated", async () => {
+    const stuck: UpdateCheck = { ...newer, updateAvailable: false, error: "yt-dlp cannot be updated: the app data folder is not writable." };
+    const api = fakeApi({ checkYtdlpUpdate: vi.fn(async () => stuck) });
+    await mountApp(document, api, { debounceMs: 0 });
+    await flush();
+    expect($("update").hidden).toBe(true);
+    expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
   });
 
   describe("status while busy", () => {
@@ -285,6 +330,48 @@ describe("app", () => {
       vi.useRealTimers();
     });
     const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it("checks for an update every 6 hours, sooner after a failure", async () => {
+      const failed: UpdateCheck = { current: "2026.11.01", latest: null, updateAvailable: false, checkedAt: 1, error: "offline" };
+      const api = fakeApi({ checkYtdlpUpdate: vi.fn(async () => failed) });
+      const app = await mountApp(document, api, { debounceMs: 0 });
+      await tick(0);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(1);
+      vi.mocked(api.checkYtdlpUpdate).mockImplementation(async () => newer);
+      await tick(UPDATE_RETRY_MS);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(2);
+      expect($("update").hidden).toBe(false);
+      await tick(UPDATE_CHECK_EVERY_MS - 1000);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(2);
+      await tick(1000);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(3);
+      app.stopUpdateChecks();
+    });
+
+    it("never checks while a job runs; checks right after it", async () => {
+      let progress: (e: ProgressEvent) => void = () => {};
+      const api = fakeApi({
+        onProgress: vi.fn(async (cb: (e: ProgressEvent) => void) => {
+          progress = cb;
+          return () => {};
+        }),
+      });
+      const app = await mountApp(document, api, { debounceMs: 0 });
+      await tick(0);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(1);
+      $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
+      $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await tick(0);
+      await tick(0);
+      $("start").click();
+      await tick(0);
+      await tick(UPDATE_CHECK_EVERY_MS + 1000);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(1);
+      progress({ jobId: 1, stage: "done", percent: 100, message: "Done", outputs: [] });
+      await tick(0);
+      expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(2);
+      app.stopUpdateChecks();
+    });
 
     it("counts elapsed time while loading video info, then says it is waiting", async () => {
       let activity: (e: ActivityEvent) => void = () => {};
@@ -531,8 +618,10 @@ describe("app", () => {
         return () => {};
       }),
       updateYtdlp: vi.fn(() => new Promise<string>((_r, j) => (reject = j))),
+      checkYtdlpUpdate: vi.fn(async () => newer),
     });
     await mountApp(document, api, { debounceMs: 0 });
+    await flush();
     $("update").click();
     await flush();
     expect($("update-status").textContent).toBe("Updating yt-dlp…");
@@ -553,6 +642,8 @@ describe("app", () => {
     expect($("footer-copy-diagnostics")).not.toBeNull();
     expect($("footer-open-log")).not.toBeNull();
     expect($<HTMLButtonElement>("update").disabled).toBe(false);
+    // Still offered after a failed update, so the user can try again.
+    expect($("update").hidden).toBe(false);
   });
 
   describe("loading the video by itself", () => {

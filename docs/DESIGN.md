@@ -77,7 +77,7 @@ Tauri event `activity`, sent for every step and for the tools' own output lines,
   "source": "app|yt-dlp|ffmpeg|ffprobe|deno", "text": "one line" }
 ```
 
-- `jobId` is `null` for work outside a job (`video_info`, `update_ytdlp`, startup checks).
+- `jobId` is `null` for work outside a job (`video_info`, `update_ytdlp`, `check_ytdlp_update`, startup checks).
 - `at` is milliseconds since 1970 (UTC).
 - Text is cleaned before it is sent: ANSI codes stripped, at most 500 characters, the home folder shown as `~`, no URLs other than the canonical `https://www.youtube.com/watch?v=ID`, no cookie or authorization values.
 - At most 20 events per second per run. Progress lines that repeat (yt-dlp `[download]` percentages, ffmpeg `frame=`/`time=` lines) are collapsed so at most one goes out every 2 s.
@@ -100,12 +100,13 @@ Errors and timeouts never drop the tool output: a timeout's error text says whic
 | `pick_output_dir` | | `Option<String>` (dialog plugin) |
 | `reveal_output` | `path: String` | `()` (only paths this app wrote) |
 | `tool_versions` | | `{ ytDlp, ffmpeg }` |
-| `update_ytdlp` | | `String` new version |
+| `check_ytdlp_update` | | `{ current, latest, updateAvailable, checkedAt, error }` (below) |
+| `update_ytdlp` | | `String` new version; refused when a fresh check says the copy is the latest |
 | `read_log` | | `String`: the last 200 KB of the log file (both files if rotated) |
 | `open_log_folder` | | `()` opens the log folder in Finder / Explorer |
 | `diagnostics` | | `String`: plain-text report to paste into a bug report (below) |
 
-`diagnostics` report: app version, OS name and version, CPU architecture (and whether the app runs translated under Rosetta), the path (home as `~`) and version of each bundled tool, the time each tool took to answer `--version`, whether the yt-dlp copy in the app data folder exists and is writable, whether it matches the bundled one, the quarantine attribute on macOS (`xattr -p com.apple.quarantine`), and the last 100 log lines. No URLs except canonical video URLs, no personal file names except under `~`.
+`diagnostics` report: app version, OS name and version, CPU architecture (and whether the app runs translated under Rosetta), the path (home as `~`) and version of each bundled tool, the time each tool took to answer `--version`, whether the yt-dlp copy in the app data folder exists and is writable, whether it matches the bundled one, the latest yt-dlp release the app knows of and when it was checked, the quarantine attribute on macOS (`xattr -p com.apple.quarantine`), and the last 100 log lines. No URLs except canonical video URLs, no personal file names except under `~`.
 
 `JobRequest`: `{ url, rangesText, mode: "separate"|"joined", fadeIn, fadeOut, between, dissolveSecs, outputDir }`.
 
@@ -113,6 +114,9 @@ Errors and timeouts never drop the tool output: a timeout's error text says whic
 
 - Bundled: `yt-dlp` (`yt-dlp_macos` universal / `yt-dlp.exe`), `ffmpeg`, `ffprobe` per target, as Tauri `externalBin` named `binaries/<name>-<target-triple>`.
 - YouTube changes often, so yt-dlp must be updatable without a new app release. On first use the app copies the bundled yt-dlp to `<app data>/bin/` and runs that copy; "Update yt-dlp" runs `yt-dlp -U` on that copy (yt-dlp verifies the download against the release checksums). If the copy is missing or fails to run, the bundled one is copied again.
+- **Is a newer yt-dlp out?** yt-dlp has no "check only" mode, so `cc_download::latest_ytdlp_version` asks GitHub: `GET https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest` (that one URL, https only, no redirects, 10 s total, at most 1 MB, `User-Agent: ClipCutter/<version>`, the system's trust store). Only `tag_name` is read, and only if it looks like a yt-dlp version. `check_ytdlp_update` returns `{ current, latest, updateAvailable, checkedAt (ms since 1970), error }`; `updateAvailable` is true only when both versions are known, `latest` is newer and the copy is writable (otherwise `error` says why). The answer is cached for 6 hours (30 minutes after a failure) and only for the same copy version; a successful update refreshes it without asking GitHub again. Each real check is logged ("Checking for a newer yt-dlp", then "yt-dlp X is the latest" / "yt-dlp Y is available (you have X)" / "Could not check for a yt-dlp update: ...").
+- The UI checks at startup (after `tool_versions`) and every 6 hours (30 minutes after a failure), never while a job or update runs (it checks right after instead). The "Update yt-dlp to <latest>" button is shown only when `updateAvailable`; the footer adds "· up to date" after a successful check with nothing newer, and nothing when the check failed (the reason is only in the log).
+- The copy record marks the copy "updated" only when `yt-dlp -U` really changed it (version or file), so "yt-dlp is up to date" leaves it replaceable by the next app build.
 - ffmpeg is GPL; it ships as a separate executable with its licence and a source link in `THIRD_PARTY_NOTICES.md`.
 
 ## Folder ownership (parallel work)

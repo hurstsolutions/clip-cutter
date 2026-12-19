@@ -644,6 +644,27 @@ fn app_update_keeps_a_copy_updated_with_dash_u_if_newer() {
 }
 
 #[test]
+fn dash_u_with_nothing_newer_does_not_mark_the_copy_updated() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("update_none", "2026.12.12");
+    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    let record = data.path().join("bin/.copied-from");
+    let before = std::fs::read_to_string(&record).unwrap();
+    assert!(!before.ends_with("updated\n"), "{before}");
+    assert_eq!(
+        update_ytdlp(&copy, &mut activity::discard).unwrap(),
+        "2026.12.12"
+    );
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), before);
+    // So a new app build (same version, another file) still replaces the copy.
+    let mut body = std::fs::read(&bundled.exe).unwrap();
+    body.extend_from_slice(b"\n# build 6\n");
+    std::fs::write(&bundled.exe, &body).unwrap();
+    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), body);
+}
+
+#[test]
 fn updatable_copy_lifecycle() {
     let data = tempfile::tempdir().unwrap();
     let bundled = Fake::with_version("info_ok", "2026.01.01");

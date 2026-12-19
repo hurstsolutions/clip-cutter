@@ -689,3 +689,70 @@ fn ytdlp_version_runs_once_per_start() {
         1
     );
 }
+
+#[test]
+fn latest_release_json_is_read_from_tag_name_only() {
+    let json = r#"{"url":"https://api.github.com/repos/yt-dlp/yt-dlp/releases/1","tag_name":"2026.12.12",
+        "name":"yt-dlp 2026.12.12","prerelease":false,"assets":[{"name":"yt-dlp","size":3}],"body":"Changelog"}"#;
+    assert_eq!(parse_latest_release(json).unwrap(), "2026.12.12");
+    assert_eq!(
+        parse_latest_release(r#"{"tag_name":" 2026.12.12.232415 "}"#).unwrap(),
+        "2026.12.12.232415"
+    );
+    // Only tag_name counts: a version in `name` does not.
+    let bad = [
+        r#"{"name":"2026.12.12"}"#,
+        r#"{"tag_name":null}"#,
+        r#"{"tag_name":"v2026.12.12"}"#,
+        r#"{"tag_name":"2026.12"}"#,
+        r#"{"tag_name":"latest"}"#,
+        r#"{"tag_name":"2026.12.12; rm -rf /"}"#,
+        r#"{"tag_name":12}"#,
+        r#"{"message":"API rate limit exceeded for 1.2.3.4.","documentation_url":"https://docs.github.com/rest"}"#,
+        r#"[]"#,
+        "",
+        "<html>Not JSON</html>",
+    ];
+    for b in bad {
+        match parse_latest_release(b) {
+            Err(DlError::Network(m)) => assert!(!m.contains("https://"), "{m}"),
+            r => panic!("{b:?} gave {r:?}"),
+        }
+    }
+    // Text from the network is shortened in the message.
+    let long = format!(r#"{{"tag_name":"{}"}}"#, "x".repeat(5000));
+    let Err(e) = parse_latest_release(&long) else {
+        panic!()
+    };
+    assert!(e.to_string().len() < 200, "{e}");
+}
+
+#[test]
+fn newer_versions() {
+    assert!(is_newer("2026.12.12", "2026.11.01"));
+    assert!(is_newer("2027.01.02", "2026.12.31"));
+    assert!(is_newer("2026.12.12.1", "2026.12.12"));
+    assert!(!is_newer("2026.12.12", "2026.12.12"));
+    assert!(!is_newer("2026.11.01", "2026.12.12"));
+    // A nightly copy is newer than the stable release of the same day.
+    assert!(!is_newer("2026.12.12", "2026.12.12.232415"));
+    // Numbers, not text: 10 > 9.
+    assert!(is_newer("2026.10.01", "2026.9.30"));
+    assert!(!is_newer("garbage", "2026.12.12"));
+    assert!(!is_newer("2026.12.12", "unknown"));
+}
+
+#[test]
+fn http_statuses_become_plain_errors() {
+    for (s, want) in [
+        (403, "limiting"),
+        (429, "limiting"),
+        (404, "404"),
+        (301, "redirect"),
+        (500, "HTTP 500"),
+    ] {
+        let e = latest::status_error(s);
+        assert!(matches!(e, DlError::Network(_)));
+        assert!(e.to_string().contains(want), "{s}: {e}");
+    }
+}
