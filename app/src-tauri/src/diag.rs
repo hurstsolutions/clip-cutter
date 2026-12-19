@@ -231,6 +231,9 @@ pub struct Places {
     pub may_run_copy: bool,
     /// The last "is a newer yt-dlp out?" check, if any.
     pub update_check: Option<crate::state::UpdateCheck>,
+    /// The yt-dlp the app runs now and, if it is the bundled one, why (`None`: the tools
+    /// are not located yet).
+    pub running_ytdlp: Option<(PathBuf, Option<String>)>,
 }
 
 /// "yt-dlp latest release: 2026.12.12 (checked <ISO time>, update available: no)".
@@ -380,6 +383,14 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
         format!("  deno: not bundled ({})", deno.display())
     });
     out.push(update_check_line(places.update_check.as_ref()));
+    out.push(match &places.running_ytdlp {
+        None => "yt-dlp the app runs: not located yet".into(),
+        Some((p, None)) => format!("yt-dlp the app runs: {}", p.display()),
+        Some((p, Some(why))) => format!(
+            "yt-dlp the app runs: {} (the bundled copy, because the version folder failed: {why})",
+            p.display()
+        ),
+    });
     out.push(String::new());
     match (&active, &places.data_dir) {
         (Some(a), _) => {
@@ -531,6 +542,7 @@ mod tests {
                 log_dir: None,
                 may_run_copy: true,
                 update_check: None,
+                running_ytdlp: None,
             },
             "0.1.0",
             &logs,
@@ -556,6 +568,7 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("yt-dlp latest release: not checked yet"), "{r}");
+        assert!(r.contains("yt-dlp the app runs: not located yet\n"), "{r}");
         assert!(
             r.contains("yt-dlp active launcher same as the bundled one: yes"),
             "{r}"
@@ -578,11 +591,22 @@ mod tests {
                     checked_at: 1_734_600_000_000,
                     error: None,
                 }),
+                running_ytdlp: Some((
+                    cc_download::launcher_in(&bundle),
+                    Some("yt-dlp failed: blocked".into()),
+                )),
             },
             "0.1.0",
             &[],
         );
         assert!(r.contains("not run (skipped"), "{r}");
+        assert!(
+            r.contains("yt-dlp-onedir/yt-dlp_")
+                && r.contains(
+                    "(the bundled copy, because the version folder failed: yt-dlp failed: blocked)"
+                ),
+            "{r}"
+        );
         assert!(
             r.contains("yt-dlp latest release: 2026.12.12 (checked 2024-12-19T09:20:00.000Z, update available: yes)"),
             "{r}"
