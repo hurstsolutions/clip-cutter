@@ -440,8 +440,14 @@ mod tests {
                 }
                 _ => {
                     // Length fields: packet header and the two subpacket areas.
-                    let i = [1, 2, hdr + 4, hdr + 5, hdr + hashed_end, hdr + hashed_end + 1]
-                        [(rnd() as usize) % 6];
+                    let i = [
+                        1,
+                        2,
+                        hdr + 4,
+                        hdr + 5,
+                        hdr + hashed_end,
+                        hdr + hashed_end + 1,
+                    ][(rnd() as usize) % 6];
                     s[i] = rnd() as u8;
                     touched.extend((s[i] != sig[i]).then_some(i));
                 }
