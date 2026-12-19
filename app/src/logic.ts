@@ -317,7 +317,9 @@ function hasDownloadFields(ev: ProgressEvent): boolean {
 export function stepFromMessage(ev: ProgressEvent): string {
   const msg = ev.message.trim();
   if (!hasDownloadFields(ev)) return msg;
-  const m = /^(.*?):\s+\d/.exec(msg);
+  // Same split as Rust's Throttle (the step is the text before the first ": "): the numbers
+  // can also start with words ("about 25 s left" when only the time left is known).
+  const m = /^(.*?):\s/.exec(msg);
   return m && m[1].trim() ? m[1].trim() : msg;
 }
 
