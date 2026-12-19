@@ -360,6 +360,9 @@ pub struct Limiter {
     max_per_sec: Option<u32>,
     window: Option<Instant>,
     in_window: u32,
+    /// `debug` lines sent in the current window: at most half the cap, so a burst of
+    /// yt-dlp's `-v` lines cannot crowd out its warnings and steps.
+    debug_in_window: u32,
     dropped: u32,
     dropped_source: Source,
     last_progress: Option<Instant>,
@@ -379,6 +382,7 @@ impl Limiter {
             max_per_sec,
             window: None,
             in_window: 0,
+            debug_in_window: 0,
             dropped: 0,
             dropped_source: Source::App,
             last_progress: None,
@@ -405,10 +409,13 @@ impl Limiter {
             return out;
         }
         // The latest progress state goes out before the next ordinary line (e.g. 100 %
-        // before "[Merger] Merging formats").
-        if let Some(p) = self.pending.take() {
-            if self.pass(&p, now, &mut out) {
-                self.last_progress = Some(now);
+        // before "[Merger] Merging formats"). Not before a debug line: with `-v` those can
+        // come between every two progress lines, and would undo the collapsing.
+        if line.level != Level::Debug {
+            if let Some(p) = self.pending.take() {
+                if self.pass(&p, now, &mut out) {
+                    self.last_progress = Some(now);
+                }
             }
         }
         self.pass(&line, now, &mut out);
@@ -438,7 +445,8 @@ impl Limiter {
         }
     }
 
-    /// Apply the per-second cap; lines from the app itself are never dropped.
+    /// Apply the per-second cap; lines from the app itself and error lines are never
+    /// dropped, and debug lines may use at most half of each second's lines.
     fn pass(&mut self, line: &ActivityLine, now: Instant, out: &mut Vec<ActivityLine>) -> bool {
         let Some(max) = self.max_per_sec else {
             out.push(line.clone());
@@ -450,13 +458,23 @@ impl Limiter {
         if new_window {
             self.window = Some(now);
             self.in_window = 0;
+            self.debug_in_window = 0;
             if self.dropped > 0 {
                 self.flush_dropped(out);
                 self.in_window += 1;
             }
         }
-        if line.source == Source::App || self.in_window < max {
+        let debug = line.level == Level::Debug;
+        let room = if debug {
+            self.in_window < max && self.debug_in_window < max / 2
+        } else {
+            self.in_window < max
+        };
+        if line.source == Source::App || line.level == Level::Error || room {
             self.in_window += 1;
+            if debug {
+                self.debug_in_window += 1;
+            }
             out.push(line.clone());
             true
         } else {
@@ -693,6 +711,55 @@ mod tests {
             l.admit(line("x"), t0 + Duration::from_millis(1001 + i));
         }
         assert_eq!(texts(&l.finish()), ["(12 more lines not shown)"]);
+    }
+
+    /// QA build 5: yt-dlp -v prints its debug header and its warnings within one second; the
+    /// debug lines must not use up the whole second, and errors are never dropped.
+    #[test]
+    fn debug_burst_does_not_crowd_out_warnings_and_errors() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let d = |s: &str| ActivityLine::new(Level::Debug, Source::YtDlp, s);
+        let mut sent = Vec::new();
+        for i in 0..30 {
+            sent.extend(l.admit(d(&format!("[debug] {i}")), t0));
+        }
+        assert_eq!(sent.len(), 10, "debug lines: half of the second");
+        let w = l.admit(
+            ActivityLine::new(Level::Warn, Source::YtDlp, "WARNING: x"),
+            t0,
+        );
+        assert_eq!(texts(&w), ["WARNING: x"]);
+        for i in 0..20 {
+            l.admit(line(&format!("info {i}")), t0);
+        }
+        let e = l.admit(
+            ActivityLine::new(Level::Error, Source::YtDlp, "ERROR: y"),
+            t0,
+        );
+        assert_eq!(texts(&e), ["ERROR: y"]);
+    }
+
+    #[test]
+    fn debug_lines_between_progress_lines_do_not_undo_the_collapsing() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let p = |s: &str| ActivityLine::progress(Source::YtDlp, s);
+        let d = |s: &str| ActivityLine::new(Level::Debug, Source::YtDlp, s);
+        let mut progress_sent = 0;
+        for i in 0..8u64 {
+            let at = t0 + Duration::from_millis(i * 10);
+            for out in [
+                l.admit(p(&format!("{i}%")), at),
+                l.admit(d("[debug] x"), at),
+            ] {
+                progress_sent += out.iter().filter(|o| o.progress).count();
+            }
+        }
+        assert_eq!(progress_sent, 1);
+        // An ordinary line still sends the latest progress first.
+        let out = l.admit(line("[Merger] x"), t0 + Duration::from_millis(100));
+        assert_eq!(texts(&out), ["7%", "[Merger] x"]);
     }
 
     #[test]
