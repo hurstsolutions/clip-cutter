@@ -14,6 +14,7 @@
     "allow-pick-output-dir",
     "allow-reveal-output",
     "allow-tool-versions",
+    "allow-check-ytdlp-update",
     "allow-update-ytdlp",
     "allow-read-log",
     "allow-open-log-folder",

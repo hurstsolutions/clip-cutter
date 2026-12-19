@@ -7,7 +7,13 @@ use std::time::Duration;
 
 use cc_core::activity::{self, ActivityLine, Feed, Level, Sink, Source};
 
+mod latest;
 mod process;
+
+pub use latest::{
+    is_newer, latest_ytdlp_version, parse_latest_release, CHECK_TIMEOUT, LATEST_RELEASE_URL,
+    MAX_RESPONSE_BYTES,
+};
 
 use process::{Limits, Stream};
 
@@ -26,6 +32,9 @@ pub enum DlError {
     Cancelled,
     #[error("io: {0}")]
     Io(String),
+    /// Asking GitHub for the latest yt-dlp failed (offline, rate-limited, a bad answer).
+    #[error("{0}")]
+    Network(String),
     /// `error`, with the last lines the tool printed to stderr (cleaned, at most
     /// [`activity::TAIL_LINES`]) for the details and the log.
     #[error("{error}")]

@@ -1,6 +1,6 @@
 //! App state that the Tauri commands share, kept free of Tauri types so it can
 //! be unit tested: the output-folder allowlist, the sidecar cache and the
-//! panic-proof job runner and stopping a running job when the app quits.
+//! panic-proof job runner, the yt-dlp update check and stopping a running job when the app quits.
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +102,145 @@ fn cached_or(m: &Mutex<Option<String>>, read: impl FnOnce() -> Option<String>) -
         lock(m).clone_from(&v);
     }
     v
+}
+
+// ---------- is a newer yt-dlp out? ----------
+
+/// How long a successful check is reused.
+pub const UPDATE_CHECK_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+/// How long a failed check is reused: being offline at startup should not hide an update
+/// for six hours.
+pub const FAILED_CHECK_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+pub const NOT_UPDATABLE: &str = "yt-dlp cannot be updated: the app data folder is not writable.";
+
+/// The `check_ytdlp_update` payload.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheck {
+    /// The version of the yt-dlp the app runs, if known.
+    pub current: Option<String>,
+    /// The latest stable release on GitHub, if the check worked.
+    pub latest: Option<String>,
+    /// Both versions known, `latest` newer than `current`, and the copy can be updated.
+    pub update_available: bool,
+    /// When GitHub was asked, ms since 1970 (UTC).
+    pub checked_at: u64,
+    /// Why there is no answer (or why the update cannot be installed).
+    pub error: Option<String>,
+}
+
+impl UpdateCheck {
+    /// The result of asking GitHub (`latest`) for a copy at version `current`.
+    pub fn evaluate(
+        current: Option<String>,
+        latest: Result<String, String>,
+        updatable: bool,
+        checked_at: u64,
+    ) -> Self {
+        let (latest, mut error) = match latest {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e)),
+        };
+        let newer = match (&latest, &current) {
+            (Some(l), Some(c)) => cc_download::is_newer(l, c),
+            _ => false,
+        };
+        if error.is_none() && current.is_none() {
+            error = Some("the version of the yt-dlp copy is not known".into());
+        }
+        if !updatable {
+            error = Some(NOT_UPDATABLE.into());
+        }
+        UpdateCheck {
+            current,
+            latest,
+            update_available: newer && updatable,
+            checked_at,
+            error,
+        }
+    }
+
+    /// The same answer for the copy now at `current` (after an update), without asking again.
+    pub fn for_version(&self, current: Option<String>, updatable: bool) -> Self {
+        match &self.latest {
+            Some(l) => Self::evaluate(current, Ok(l.clone()), updatable, self.checked_at),
+            None => Self {
+                current,
+                ..self.clone()
+            },
+        }
+    }
+
+    fn max_age(&self) -> Duration {
+        if self.latest.is_some() {
+            UPDATE_CHECK_MAX_AGE
+        } else {
+            FAILED_CHECK_MAX_AGE
+        }
+    }
+}
+
+/// The last update check, reused while it is fresh and the copy's version is unchanged.
+#[derive(Default)]
+pub struct UpdateCheckCache {
+    last: Mutex<Option<(UpdateCheck, Instant)>>,
+    /// Held while GitHub is asked, so two callers do not both ask.
+    asking: Mutex<()>,
+}
+
+impl UpdateCheckCache {
+    /// The cached check if it is still fresh at `now` and was made for version `current`.
+    pub fn fresh(&self, current: Option<&str>, now: Instant) -> Option<UpdateCheck> {
+        let last = lock(&self.last);
+        let (c, at) = last.as_ref()?;
+        (now.saturating_duration_since(*at) < c.max_age() && c.current.as_deref() == current)
+            .then(|| c.clone())
+    }
+
+    /// The last check, however old.
+    pub fn last(&self) -> Option<UpdateCheck> {
+        lock(&self.last).as_ref().map(|(c, _)| c.clone())
+    }
+
+    pub fn store(&self, c: UpdateCheck, now: Instant) {
+        *lock(&self.last) = Some((c, now));
+    }
+
+    /// The fresh check for `current`, or `ask()` (one caller at a time) and keep its answer.
+    pub fn get_or_check(
+        &self,
+        current: Option<&str>,
+        now: impl Fn() -> Instant,
+        ask: impl FnOnce() -> UpdateCheck,
+    ) -> UpdateCheck {
+        if let Some(c) = self.fresh(current, now()) {
+            return c;
+        }
+        let _one = lock(&self.asking);
+        // Someone else may have asked while this caller waited.
+        if let Some(c) = self.fresh(current, now()) {
+            return c;
+        }
+        let c = ask();
+        self.store(c.clone(), now());
+        c
+    }
+
+    /// A fresh check that says the copy at `current` is already the latest, if there is one.
+    pub fn says_up_to_date(&self, current: Option<&str>, now: Instant) -> Option<UpdateCheck> {
+        self.fresh(current, now)
+            .filter(|c| c.latest.is_some() && c.current.is_some() && !c.update_available)
+    }
+
+    /// After `yt-dlp -U`: the copy is at `current` now. Keep the known latest version (and
+    /// its age) so the button goes away without asking GitHub again.
+    pub fn after_update(&self, current: Option<String>, updatable: bool) {
+        let mut last = lock(&self.last);
+        if let Some((c, _)) = last.as_mut() {
+            *c = c.for_version(current, updatable);
+        }
+    }
 }
 
 // ---------- the job thread ----------
@@ -321,6 +460,121 @@ mod tests {
             cache.ffmpeg_version(|| Some("7.1".into())).as_deref(),
             Some("7.1")
         );
+    }
+
+    fn check(current: &str, latest: Result<&str, &str>) -> UpdateCheck {
+        UpdateCheck::evaluate(
+            Some(current.into()),
+            latest.map(str::to_string).map_err(str::to_string),
+            true,
+            1_734_600_000_000,
+        )
+    }
+
+    #[test]
+    fn update_is_available_only_when_latest_is_newer() {
+        let c = check("2026.11.01", Ok("2026.12.12"));
+        assert!(c.update_available);
+        assert_eq!(c.error, None);
+        assert!(!check("2026.12.12", Ok("2026.12.12")).update_available);
+        // A nightly copy is newer than the latest stable.
+        assert!(!check("2026.12.12.232415", Ok("2026.12.12")).update_available);
+        let failed = check("2026.11.01", Err("cannot reach GitHub"));
+        assert!(!failed.update_available);
+        assert_eq!(failed.latest, None);
+        assert_eq!(failed.error.as_deref(), Some("cannot reach GitHub"));
+        // Current version unknown: nothing to compare.
+        let c = UpdateCheck::evaluate(None, Ok("2026.12.12".into()), true, 1);
+        assert!(!c.update_available);
+        assert!(c.error.is_some());
+        // Not writable: never offered, and the reason is given.
+        let c = UpdateCheck::evaluate(Some("2026.11.01".into()), Ok("2026.12.12".into()), false, 1);
+        assert!(!c.update_available);
+        assert_eq!(c.latest.as_deref(), Some("2026.12.12"));
+        assert_eq!(c.error.as_deref(), Some(NOT_UPDATABLE));
+    }
+
+    #[test]
+    fn update_check_payload_is_camel_case() {
+        let v = serde_json::to_value(check("2026.11.01", Ok("2026.12.12"))).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "current": "2026.11.01",
+                "latest": "2026.12.12",
+                "updateAvailable": true,
+                "checkedAt": 1_734_600_000_000u64,
+                "error": null
+            })
+        );
+    }
+
+    #[test]
+    fn update_checks_are_cached_for_six_hours_per_version() {
+        let cache = UpdateCheckCache::default();
+        let t0 = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let asked = AtomicUsize::new(0);
+        let ask = |c: UpdateCheck| {
+            let asked = &asked;
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                c
+            }
+        };
+        let old = Some("2026.11.01");
+        let r = cache.get_or_check(old, || t0, ask(check("2026.11.01", Ok("2026.12.12"))));
+        assert!(r.update_available);
+        let r = cache.get_or_check(old, || t0 + 5 * hour, || panic!("cached"));
+        assert!(r.update_available);
+        assert!(cache.says_up_to_date(old, t0).is_none());
+        // Six hours later: ask again.
+        cache.get_or_check(
+            old,
+            || t0 + 6 * hour,
+            ask(check("2026.11.01", Ok("2026.12.12"))),
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // The copy changed (updated elsewhere): the cached answer is not reused.
+        let new = Some("2026.12.12");
+        cache.get_or_check(
+            new,
+            || t0 + 6 * hour,
+            ask(check("2026.12.12", Ok("2026.12.12"))),
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(cache.says_up_to_date(new, t0 + 6 * hour).is_some());
+        assert!(cache.says_up_to_date(new, t0 + 12 * hour).is_none());
+    }
+
+    #[test]
+    fn failed_checks_are_retried_sooner() {
+        let cache = UpdateCheckCache::default();
+        let t0 = Instant::now();
+        let v = Some("2026.11.01");
+        cache.store(check("2026.11.01", Err("offline")), t0);
+        assert!(cache.fresh(v, t0 + Duration::from_secs(60)).is_some());
+        assert!(cache.fresh(v, t0 + FAILED_CHECK_MAX_AGE).is_none());
+        // A failed check never says "up to date", so it never blocks an update.
+        assert!(cache.says_up_to_date(v, t0).is_none());
+        assert_eq!(cache.last().unwrap().error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn after_an_update_the_button_goes_away_without_asking_again() {
+        let cache = UpdateCheckCache::default();
+        let t0 = Instant::now();
+        cache.store(check("2026.11.01", Ok("2026.12.12")), t0);
+        cache.after_update(Some("2026.12.12".into()), true);
+        let r = cache.get_or_check(Some("2026.12.12"), || t0, || panic!("must not ask again"));
+        assert!(!r.update_available);
+        assert_eq!(r.latest.as_deref(), Some("2026.12.12"));
+        assert_eq!(r.checked_at, 1_734_600_000_000);
+        assert!(cache.says_up_to_date(Some("2026.12.12"), t0).is_some());
+        // Nothing cached yet: nothing to refresh.
+        let empty = UpdateCheckCache::default();
+        empty.after_update(Some("2026.12.12".into()), true);
+        assert!(empty.last().is_none());
     }
 
     #[test]
