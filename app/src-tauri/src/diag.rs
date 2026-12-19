@@ -227,6 +227,28 @@ pub struct Places {
     pub log_dir: Option<PathBuf>,
     /// Whether the yt-dlp copy may be run now (not while it is being updated or replaced).
     pub may_run_copy: bool,
+    /// The last "is a newer yt-dlp out?" check, if any.
+    pub update_check: Option<crate::state::UpdateCheck>,
+}
+
+/// "yt-dlp latest release: 2026.12.12 (checked <ISO time>, update available: no)".
+fn update_check_line(c: Option<&crate::state::UpdateCheck>) -> String {
+    let Some(c) = c else {
+        return "yt-dlp latest release: not checked yet".into();
+    };
+    let when = cc_job::activity::iso_utc(c.checked_at);
+    let note = c
+        .error
+        .as_deref()
+        .map(|e| format!("; {e}"))
+        .unwrap_or_default();
+    match &c.latest {
+        Some(l) => format!(
+            "yt-dlp latest release: {l} (checked {when}, update available: {}{note})",
+            yes(c.update_available)
+        ),
+        None => format!("yt-dlp latest release: unknown (check at {when} failed{note})"),
+    }
 }
 
 fn yes(b: bool) -> &'static str {
@@ -358,6 +380,7 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
     } else {
         format!("  deno: not bundled ({})", deno.display())
     });
+    out.push(update_check_line(places.update_check.as_ref()));
     out.push(String::new());
     match &copy {
         Some(c) => {
@@ -484,6 +507,7 @@ mod tests {
                 data_dir: Some(data.clone()),
                 log_dir: None,
                 may_run_copy: true,
+                update_check: None,
             },
             "0.1.0",
             &logs,
@@ -500,6 +524,7 @@ mod tests {
         assert!(r.contains("ffprobe: ") && r.contains("FAILED after"), "{r}");
         assert!(r.contains("deno: not bundled"), "{r}");
         assert!(r.contains("yt-dlp copy exists: yes"), "{r}");
+        assert!(r.contains("yt-dlp latest release: not checked yet"), "{r}");
         assert!(
             r.contains("yt-dlp copy same as the bundled one: yes"),
             "{r}"
@@ -514,10 +539,21 @@ mod tests {
                 data_dir: Some(data),
                 log_dir: None,
                 may_run_copy: false,
+                update_check: Some(crate::state::UpdateCheck {
+                    current: Some("2026.11.01".into()),
+                    latest: Some("2026.12.12".into()),
+                    update_available: true,
+                    checked_at: 1_734_600_000_000,
+                    error: None,
+                }),
             },
             "0.1.0",
             &[],
         );
         assert!(r.contains("not run (skipped"), "{r}");
+        assert!(
+            r.contains("yt-dlp latest release: 2026.12.12 (checked 2024-12-19T09:20:00.000Z, update available: yes)"),
+            "{r}"
+        );
     }
 }

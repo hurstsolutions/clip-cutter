@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "pick_output_dir",
     "reveal_output",
     "tool_versions",
+    "check_ytdlp_update",
     "update_ytdlp",
     "read_log",
     "open_log_folder",

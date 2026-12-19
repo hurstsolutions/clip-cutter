@@ -20,7 +20,12 @@ import {
   isAtBottom,
   isShown,
   toolForStage,
+  nextUpdateCheckMs,
+  updateButtonText,
+  versionsText,
   type ActivityEvent,
+  type ToolVersions,
+  type UpdateCheck,
   type FormValues,
   type Mode,
   type ProgressEvent,
@@ -258,6 +263,11 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   let rangesSeq = 0;
   let rangesTimer: ReturnType<typeof setTimeout> | undefined;
   let jobStage: Stage = "info";
+  let versions: ToolVersions | null = null;
+  let updateCheck: UpdateCheck | null = null;
+  let checkTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A check came due while a job or update ran. */
+  let checkWanted = false;
 
   const videoErr = errorPanel(doc, api, el.videoError, "video");
   const jobErr = errorPanel(doc, api, el.jobError, "job");
@@ -395,6 +405,10 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.cancel.hidden = !state.running;
     el.cancel.disabled = !c.cancel;
     el.update.disabled = !c.update;
+    // Shown only when a check found a newer release (and never hidden mid-update).
+    const updateText = updateButtonText(updateCheck);
+    el.update.hidden = updateText === null && !state.updating;
+    if (updateText !== null) el.update.textContent = updateText;
     el.load.textContent = state.loading ? "Loading…" : "Load";
     el.folder.textContent = state.outputDir || "–";
     const sum = rangesSummary(state.rangesText, state.ranges, state.video?.durationSecs != null);
@@ -529,6 +543,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     showOutputs(ev.outputs ?? []);
     render();
     el.start.focus();
+    runWaitingCheck();
   }
 
   async function startJob() {
@@ -566,6 +581,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       el.progressBox.hidden = true;
       el.formError.textContent = errorText(e);
       render();
+      runWaitingCheck();
     }
   }
 
@@ -594,13 +610,49 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     render();
   }
 
+  function renderVersions() {
+    if (versions) el.versions.textContent = versionsText(versions, updateCheck);
+  }
+
   async function refreshVersions() {
     try {
-      const v = await api.toolVersions();
-      el.versions.textContent = `yt-dlp ${v.ytDlp ?? "not found"} · ffmpeg ${v.ffmpeg ?? "not found"}`;
+      versions = await api.toolVersions();
+      renderVersions();
     } catch (e) {
+      versions = null;
       el.versions.textContent = `Tools: ${errorText(e)}`;
     }
+  }
+
+  /** A job or an update is running: the check waits until it is over. */
+  const checkMustWait = () => state.running || state.updating;
+
+  function scheduleUpdateCheck(ms: number) {
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(() => void checkForUpdate(), ms);
+  }
+
+  /** Ask Rust whether a newer yt-dlp is out. A failure only goes to the log (Rust logs it). */
+  async function checkForUpdate() {
+    if (checkMustWait()) {
+      checkWanted = true;
+      return;
+    }
+    checkWanted = false;
+    clearTimeout(checkTimer);
+    try {
+      updateCheck = await api.checkYtdlpUpdate();
+    } catch {
+      // e.g. the tools are still being prepared: keep what we knew, try again later.
+    }
+    renderVersions();
+    render();
+    scheduleUpdateCheck(nextUpdateCheckMs(updateCheck));
+  }
+
+  /** Run a check that came due while a job or update ran. */
+  function runWaitingCheck() {
+    if (checkWanted && !checkMustWait()) void checkForUpdate();
   }
 
   async function updateYtdlp() {
@@ -615,6 +667,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       endBusy("update");
       el.updateStatus.textContent = `yt-dlp is now ${v}.`;
       await refreshVersions();
+      // Rust has refreshed its cached answer: this hides the button without asking GitHub.
+      checkWanted = true;
     } catch (e) {
       const lines = endBusy("update");
       el.updateStatus.textContent = `Update failed: ${errorText(e)}`;
@@ -623,6 +677,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     } finally {
       state.updating = false;
       render();
+      runWaitingCheck();
     }
   }
 
@@ -675,7 +730,11 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.formError.textContent = errorText(e);
   }
   render();
-  void refreshVersions();
+  // The update check needs the tools located, which tool_versions does first.
+  void refreshVersions().then(() => checkForUpdate());
 
-  return { state, unlisten, unlistenActivity, onProgress, onActivity };
+  /** Stop the periodic update check (tests, teardown). */
+  const stopUpdateChecks = () => clearTimeout(checkTimer);
+
+  return { state, unlisten, unlistenActivity, onProgress, onActivity, stopUpdateChecks };
 }

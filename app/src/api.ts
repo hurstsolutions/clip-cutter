@@ -1,12 +1,17 @@
 // Thin wrappers over the Tauri commands in src-tauri/src/lib.rs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ActivityEvent, JobRequest, ProgressEvent, RangesCheck, VideoInfo } from "./logic";
+import type {
+  ActivityEvent,
+  JobRequest,
+  ProgressEvent,
+  RangesCheck,
+  ToolVersions,
+  UpdateCheck,
+  VideoInfo,
+} from "./logic";
 
-export interface ToolVersions {
-  ytDlp: string | null;
-  ffmpeg: string | null;
-}
+export type { ToolVersions, UpdateCheck } from "./logic";
 
 export const api = {
   videoInfo: (url: string) => invoke<VideoInfo>("video_info", { url }),
@@ -18,6 +23,8 @@ export const api = {
   pickOutputDir: () => invoke<string | null>("pick_output_dir"),
   revealOutput: (path: string) => invoke<void>("reveal_output", { path }),
   toolVersions: () => invoke<ToolVersions>("tool_versions"),
+  /** Is a newer yt-dlp out? Rust asks GitHub at most every 6 hours. */
+  checkYtdlpUpdate: () => invoke<UpdateCheck>("check_ytdlp_update"),
   updateYtdlp: () => invoke<string>("update_ytdlp"),
   onProgress: (cb: (ev: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("job-progress", (e) => cb(e.payload)),
