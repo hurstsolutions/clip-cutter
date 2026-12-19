@@ -770,6 +770,27 @@ fn a_broken_update_falls_back_to_the_previous_folder() {
     assert!(ensure_updatable_copy(&broken.dir, empty.path()).is_err());
 }
 
+/// The bundled build runs, but nothing runs from the app data folder (a policy that blocks
+/// programs there): every start fails over to the bundled copy, and must not leave another
+/// full copy behind each time.
+#[test]
+fn copies_that_never_run_do_not_pile_up() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.12.12", "aa");
+    std::fs::write(
+        launcher_in(&b.dir),
+        "#!/bin/sh\ncase \"$0\" in */yt-dlp-onedir/*) echo 2026.12.12;; *) exit 1;; esac\n",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert!(ensure_updatable_copy(&b.dir, data.path()).is_err());
+        let names = entries(&data.path().join("yt-dlp"));
+        let folders: Vec<_> = names.iter().filter(|n| n.starts_with("2026")).collect();
+        assert_eq!(folders.len(), 1, "{names:?}");
+        assert_eq!(record(data.path())["active"]["folder"], **folders[0]);
+    }
+}
+
 #[test]
 fn missing_bundle_is_an_error() {
     let data = tempfile::tempdir().unwrap();
