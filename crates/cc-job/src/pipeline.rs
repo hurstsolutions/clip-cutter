@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cc_core::activity::ActivityLine;
 use cc_core::{EditPlan, FfmpegJob, MediaInfo, TimeRange};
-use cc_download::{DlProgress, VideoInfo, VideoUrl};
+use cc_download::{DlProgress, InfoCache, VideoInfo, VideoUrl};
 
 use crate::job::{JobError, Pipeline};
 use crate::paths::sidecar_path;
@@ -69,11 +69,49 @@ pub fn ffmpeg_version(ffmpeg: &Path) -> Option<String> {
 
 pub struct ToolPipeline {
     pub tools: Sidecars,
+    /// The info look-ups of this process (the app's `video_info` and the job's own), so one
+    /// job asks YouTube about its video once. `None`: every step asks yt-dlp again.
+    pub info_cache: Option<Arc<InfoCache>>,
+}
+
+impl ToolPipeline {
+    /// Run the look-up and keep yt-dlp's JSON in `cache` for the download.
+    pub fn fetch_and_keep(
+        tools: &Sidecars,
+        cache: Option<&InfoCache>,
+        url: &VideoUrl,
+        cancel: &Arc<AtomicBool>,
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<VideoInfo, cc_download::DlError> {
+        let got = cc_download::fetch_info(
+            &tools.ytdlp,
+            Some(&tools.ffmpeg),
+            tools.deno.as_deref(),
+            url,
+            cancel,
+            &mut *activity,
+        )?;
+        if let Some(c) = cache {
+            if let Err(e) = c.put(url, &got.json) {
+                activity(ActivityLine::new(
+                    cc_core::activity::Level::Warn,
+                    cc_core::activity::Source::App,
+                    format!("Could not keep the video info for the download: {e}"),
+                ));
+            }
+        }
+        Ok(got.info)
+    }
 }
 
 impl Pipeline for ToolPipeline {
     fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError> {
         Ok(cc_download::validate_url(url)?)
+    }
+
+    fn cached_info(&self, url: &VideoUrl) -> Option<(VideoInfo, Duration)> {
+        let c = self.info_cache.as_ref()?.get(url)?;
+        Some((c.info, c.age))
     }
 
     fn fetch_info(
@@ -82,9 +120,9 @@ impl Pipeline for ToolPipeline {
         cancel: &Arc<AtomicBool>,
         activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<VideoInfo, JobError> {
-        Ok(cc_download::fetch_info(
-            &self.tools.ytdlp,
-            self.tools.deno.as_deref(),
+        Ok(Self::fetch_and_keep(
+            &self.tools,
+            self.info_cache.as_deref(),
             url,
             cancel,
             activity,
@@ -99,11 +137,14 @@ impl Pipeline for ToolPipeline {
         on_progress: &mut dyn FnMut(DlProgress),
         activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError> {
+        // The look-up from Load or from this job's info step: no third look-up.
+        let saved = self.info_cache.as_ref().and_then(|c| c.get(url));
         Ok(cc_download::download(
             &self.tools.ytdlp,
             &self.tools.ffmpeg,
             self.tools.deno.as_deref(),
             url,
+            saved.as_ref().map(|c| c.json.as_str()),
             work_dir,
             cancel,
             on_progress,

@@ -5,7 +5,7 @@
 //! cc-cli --url URL [--ranges TEXT] [--mode separate|joined] [--fade-in] [--fade-out]
 //!        [--between] [--dissolve SECS] --out DIR
 //!        [--ytdlp PATH] [--ffmpeg PATH] [--ffprobe PATH] [--deno PATH]
-//!        [--temp DIR] [--cancel-at STAGE[:PERCENT]]
+//!        [--temp DIR] [--cancel-at STAGE[:PERCENT]] [--load-first]
 //! ```
 //!
 //! In `--ranges`, a literal `\n` (backslash, n) also separates lines. Tool
@@ -13,6 +13,8 @@
 //! parent of the private work folder (default: the OS temp dir).
 //! `--cancel-at` requests cancel (like the app's Cancel button) as soon as a
 //! progress event of that stage at or above PERCENT is seen (for testing).
+//! `--load-first` looks the video up before the job, as the app's Load button does, so the
+//! job reuses that look-up (one YouTube extraction per video, DESIGN.md "Pipeline").
 //!
 //! Prints one line per progress event, then `details: <raw error>` if any, then
 //! `output: <path>` per file.
@@ -30,7 +32,7 @@ use cc_job::pipeline::{Sidecars, ToolPipeline};
 const USAGE: &str = "usage: cc-cli --url URL [--ranges TEXT] [--mode separate|joined] \
 [--fade-in] [--fade-out] [--between] [--dissolve SECS] --out DIR \
 [--ytdlp PATH] [--ffmpeg PATH] [--ffprobe PATH] [--deno PATH] [--temp DIR] \
-[--cancel-at STAGE[:PERCENT]]";
+[--cancel-at STAGE[:PERCENT]] [--load-first]";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -48,6 +50,7 @@ struct Args {
     deno: Option<PathBuf>,
     temp: Option<PathBuf>,
     cancel_at: Option<(Stage, f64)>,
+    load_first: bool,
 }
 
 fn parse_stage(s: &str) -> Option<Stage> {
@@ -100,6 +103,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .map_err(|_| format!("--cancel-at: bad percent {p}"))?;
                 a.cancel_at = Some((stage, pct));
             }
+            "--load-first" => a.load_first = true,
             "-h" | "--help" => return Err(String::new()),
             f => return Err(format!("unknown argument: {f}")),
         }
@@ -194,7 +198,34 @@ fn main() -> ExitCode {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let pipeline = ToolPipeline { tools };
+    let temp_parent = args.temp.clone().unwrap_or_else(std::env::temp_dir);
+    // Removed with its files when it goes out of scope at the end of main.
+    let info_cache = Arc::new(cc_download::InfoCache::new(&temp_parent));
+    if args.load_first {
+        let mut log = |l: cc_core::activity::ActivityLine| {
+            eprintln!(
+                "{}",
+                cc_job::activity::ActivityEvent::new(None, l).log_line()
+            );
+        };
+        let loaded = cc_download::validate_url(&checked.url)
+            .map_err(|e| e.to_string())
+            .and_then(|u| {
+                ToolPipeline::fetch_and_keep(&tools, Some(&info_cache), &u, &cancel, &mut log)
+                    .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok(info) => println!("[load] {}", info.title),
+            Err(e) => {
+                println!("[error] {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let pipeline = ToolPipeline {
+        tools,
+        info_cache: Some(info_cache.clone()),
+    };
     let cancel_at = args.cancel_at;
     let flag = cancel.clone();
     let mut emit = |e: ProgressEvent| {
@@ -216,7 +247,7 @@ fn main() -> ExitCode {
     let mut env = JobEnv {
         id: 1,
         cancel,
-        temp_parent: args.temp.clone().unwrap_or_else(std::env::temp_dir),
+        temp_parent,
         emit: &mut emit,
         on_output: &mut on_output,
         activity: &mut activity,

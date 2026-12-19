@@ -47,6 +47,19 @@ impl Fake {
             .collect()
     }
 
+    /// Every run's argv, oldest first.
+    fn all_calls(&self) -> Vec<Vec<String>> {
+        let all = std::fs::read_to_string(self.dir.path().join("argv.txt.all")).unwrap_or_default();
+        all.split("\u{1}\n")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.lines().map(String::from).collect())
+            .collect()
+    }
+
+    fn calls(&self) -> usize {
+        self.all_calls().len()
+    }
+
     /// TMPDIR, TMP and TEMP as the fake saw them (must all be equal).
     fn temp_env(&self) -> PathBuf {
         let env = std::fs::read_to_string(self.dir.path().join("argv.txt.env")).unwrap();
@@ -109,7 +122,19 @@ fn assert_common(args: &[String]) {
 #[test]
 fn fetch_info_ok() {
     let f = Fake::new("info_ok");
-    let info = fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard).unwrap();
+    let ffmpeg = f.dir.path().join("ffmpeg");
+    let got = fetch_info(
+        &f.exe,
+        Some(&ffmpeg),
+        None,
+        &url(),
+        &never(),
+        &mut activity::discard,
+    )
+    .unwrap();
+    // The whole JSON is kept, for the download.
+    assert!(got.json.contains("\"formats\": []"), "{}", got.json);
+    let info = got.info;
     assert!(!f.argv().iter().any(|a| a.contains("js-runtimes")));
     assert_eq!(info.id, ID);
     assert_eq!(info.title, "Café \"live\" / test");
@@ -118,13 +143,15 @@ fn fetch_info_ok() {
     let args = f.argv();
     assert_common(&args);
     assert!(args.iter().any(|a| a == "--dump-single-json"));
+    let at = args.iter().position(|a| a == "--ffmpeg-location").unwrap();
+    assert_eq!(args[at + 1], ffmpeg.to_str().unwrap());
 }
 
 #[test]
 fn fetch_info_is_verbose_and_logs_cleaned_lines() {
     let f = Fake::new("info_verbose");
     let mut lines: Vec<ActivityLine> = Vec::new();
-    fetch_info(&f.exe, None, &url(), &never(), &mut |l| lines.push(l)).unwrap();
+    fetch_info(&f.exe, None, None, &url(), &never(), &mut |l| lines.push(l)).unwrap();
     assert!(f.argv().iter().any(|a| a == "-v"));
     let find = |t: &str| {
         lines
@@ -166,7 +193,7 @@ fn fetch_info_is_verbose_and_logs_cleaned_lines() {
 fn fetch_info_errors_are_mapped() {
     let f = Fake::new("info_private");
     let mut lines = Vec::new();
-    let e = fetch_info(&f.exe, None, &url(), &never(), &mut |l| lines.push(l)).unwrap_err();
+    let e = fetch_info(&f.exe, None, None, &url(), &never(), &mut |l| lines.push(l)).unwrap_err();
     match e.base() {
         DlError::Unavailable(m) => assert!(m.contains("private"), "{m}"),
         other => panic!("{other:?}"),
@@ -181,7 +208,7 @@ fn fetch_info_errors_are_mapped() {
         .any(|l| l.source == Source::App && l.text.contains("exited with code 1")));
     let f = Fake::new("info_age");
     assert!(matches!(
-        fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard)
+        fetch_info(&f.exe, None, None, &url(), &never(), &mut activity::discard)
             .map_err(|e| e.base().clone()),
         Err(DlError::Unavailable(_))
     ));
@@ -190,7 +217,7 @@ fn fetch_info_errors_are_mapped() {
 #[test]
 fn fetch_info_caps_output() {
     let f = Fake::new("info_huge");
-    match fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard)
+    match fetch_info(&f.exe, None, None, &url(), &never(), &mut activity::discard)
         .map_err(|e| e.base().clone())
     {
         Err(DlError::Ytdlp(m)) => assert!(m.contains("too much"), "{m}"),
@@ -213,7 +240,7 @@ fn fetch_info_cancel_kills_tree() {
     });
     let start = Instant::now();
     assert_eq!(
-        fetch_info(&f.exe, None, &url(), &cancel, &mut activity::discard),
+        fetch_info(&f.exe, None, None, &url(), &cancel, &mut activity::discard),
         Err(DlError::Cancelled)
     );
     assert!(start.elapsed() < Duration::from_secs(15));
@@ -230,7 +257,7 @@ fn already_cancelled_does_not_start() {
     let f = Fake::new("info_ok");
     let cancel = Arc::new(AtomicBool::new(true));
     assert_eq!(
-        fetch_info(&f.exe, None, &url(), &cancel, &mut activity::discard),
+        fetch_info(&f.exe, None, None, &url(), &cancel, &mut activity::discard),
         Err(DlError::Cancelled)
     );
     assert!(!f.dir.path().join("argv.txt").exists());
@@ -240,6 +267,7 @@ fn already_cancelled_does_not_start() {
 fn missing_binary_is_io_error() {
     let r = fetch_info(
         Path::new("/nonexistent/yt-dlp"),
+        None,
         None,
         &url(),
         &never(),
@@ -262,6 +290,7 @@ fn download_ok_with_progress() {
         &ffmpeg,
         Some(&deno),
         &url(),
+        None,
         work.path(),
         &never(),
         &mut |p| {
@@ -365,6 +394,7 @@ fn download_finds_file_without_print() {
         Path::new("ffmpeg"),
         None,
         &url(),
+        None,
         work.path(),
         &never(),
         &mut |_| {},
@@ -384,6 +414,7 @@ fn download_rejects_file_outside_work_dir() {
             Path::new("ffmpeg"),
             None,
             &url(),
+            None,
             work.path(),
             &never(),
             &mut |_| {},
@@ -402,6 +433,7 @@ fn download_error_keeps_ytdlp_output() {
         Path::new("ffmpeg"),
         None,
         &url(),
+        None,
         work.path(),
         &never(),
         &mut |_| {},
@@ -423,6 +455,7 @@ fn download_error_cleans_partials() {
         Path::new("ffmpeg"),
         None,
         &url(),
+        None,
         work.path(),
         &never(),
         &mut |_| {},
@@ -454,6 +487,7 @@ fn download_cancel_kills_and_cleans() {
         Path::new("ffmpeg"),
         None,
         &url(),
+        None,
         work.path(),
         &cancel,
         &mut |p| {
@@ -490,6 +524,7 @@ fn download_needs_existing_work_dir() {
         Path::new("ffmpeg"),
         None,
         &url(),
+        None,
         Path::new("/nonexistent/work"),
         &never(),
         &mut |_| {},
@@ -688,7 +723,7 @@ fn updatable_copy_lifecycle() {
 #[test]
 fn info_and_version_use_a_private_temp_folder_that_is_removed() {
     let f = Fake::new("info_ok");
-    fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard).unwrap();
+    fetch_info(&f.exe, None, None, &url(), &never(), &mut activity::discard).unwrap();
     let tmp = f.temp_env();
     assert!(tmp
         .file_name()
@@ -723,4 +758,150 @@ fn updatable_copy_concurrent_and_no_temp_leftovers() {
         .filter(|n| n != ".bundled-yt-dlp-version" && n != ".copied-from")
         .collect();
     assert_eq!(names, ["yt-dlp"], "temp files left: {names:?}");
+}
+
+/// The info JSON the fake look-up prints, as the app keeps it.
+fn info_json() -> String {
+    format!(r#"{{"id": "{ID}", "title": "T", "duration": 5, "_type": "video", "formats": []}}"#)
+}
+
+#[test]
+fn download_from_info_json_does_not_look_up_again() {
+    let f = Fake::new("dl_ok");
+    let work = tempfile::tempdir().unwrap();
+    let deno = f.dir.path().join("deno");
+    let mut lines = Vec::new();
+    let out = download(
+        &f.exe,
+        Path::new("/opt/ff/ffmpeg"),
+        Some(&deno),
+        &url(),
+        Some(&info_json()),
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut |l| lines.push(l),
+    )
+    .unwrap();
+    assert!(out.ends_with(format!("{ID}.mp4")));
+    let args = f.argv();
+    // One run, from the file: no URL, no `--`.
+    assert_eq!(f.calls(), 1);
+    assert!(
+        !args.iter().any(|a| a == "--" || a.contains("youtube.com")),
+        "{args:?}"
+    );
+    let at = args.iter().position(|a| a == "--load-info-json").unwrap();
+    let file = Path::new(&args[at + 1]);
+    assert!(file.is_absolute());
+    assert_eq!(file, work.path().canonicalize().unwrap().join(".info.json"));
+    // The fake saw the file while it ran (it was private), and it is gone afterwards.
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("argv.txt.json"))
+            .unwrap()
+            .trim(),
+        info_json()
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("argv.txt.json.mode"))
+            .unwrap()
+            .trim(),
+        "600"
+    );
+    assert!(!file.exists());
+    for flag in [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-exec",
+        "--no-cookies",
+        "--restrict-filenames",
+        "--no-playlist",
+    ] {
+        assert!(args.iter().any(|a| a == flag), "missing {flag}");
+    }
+    let after = |flag: &str| args[args.iter().position(|x| x == flag).unwrap() + 1].clone();
+    assert!(after("-f").contains("vcodec!^=av01"));
+    assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
+    assert_eq!(after("--js-runtimes"), format!("deno:{}", deno.display()));
+    assert_eq!(
+        f.temp_env(),
+        work.path().canonicalize().unwrap().join(".tmp")
+    );
+    assert!(
+        lines.iter().any(|l| l.text.contains("no new look-up")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn stale_info_json_falls_back_to_the_link_once() {
+    let f = Fake::new("dl_stale");
+    let work = tempfile::tempdir().unwrap();
+    let mut lines = Vec::new();
+    let out = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        Some(&info_json()),
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut |l| lines.push(l),
+    )
+    .unwrap();
+    assert!(out.ends_with(format!("{ID}.mp4")));
+    let all = f.all_calls();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert!(all[0].iter().any(|a| a == "--load-info-json"));
+    assert_common(&all[1]);
+    assert!(!all[1].iter().any(|a| a == "--load-info-json"));
+    let why = lines
+        .iter()
+        .find(|l| l.text.contains("Trying once more from the link"))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(why.level, Level::Warn);
+    assert!(why.text.contains("HTTP Error 403"), "{}", why.text);
+    let left: Vec<_> = std::fs::read_dir(work.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(format!("{ID}.mp4"))]);
+}
+
+#[test]
+fn other_failures_from_info_json_are_not_retried() {
+    let f = Fake::new("dl_fail");
+    let work = tempfile::tempdir().unwrap();
+    let e = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        Some(&info_json()),
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut activity::discard,
+    )
+    .unwrap_err();
+    assert!(matches!(e.base(), DlError::Unavailable(_)), "{e:?}");
+    assert_eq!(f.calls(), 1);
+    // A stale fallback that fails too reports the second failure, and stops there.
+    let f = Fake::new("dl_stale_always");
+    let e = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        Some(&info_json()),
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut activity::discard,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("403"), "{e}");
+    assert_eq!(f.calls(), 2);
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }

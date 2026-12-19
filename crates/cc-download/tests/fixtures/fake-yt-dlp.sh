@@ -1,7 +1,8 @@
 # Fake yt-dlp for tests (POSIX sh). The test harness prepends a shebang and:
 #   FAKE_MODE=...      behaviour, see the case below
 #   FAKE_LOG=...       file that receives the latest argv, one argument per line
-#                      (every call is also appended to "$FAKE_LOG.all")
+#                      (every call is also appended to "$FAKE_LOG.all", each
+#                      followed by a line with one \001 character)
 #   FAKE_VERSION=...   what --version prints (unless "$0.version" exists)
 #   FAKE_NEW_VERSION=. what -U "updates" to
 #   FAKE_OUTSIDE=...   a path outside the work folder (for escape tests)
@@ -10,6 +11,7 @@
 : > "$FAKE_LOG.tmp"
 for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_LOG.tmp"; done
 cat "$FAKE_LOG.tmp" >> "$FAKE_LOG.all"
+printf '\001\n' >> "$FAKE_LOG.all"
 mv "$FAKE_LOG.tmp" "$FAKE_LOG"
 # The temp folder variables yt-dlp got, and a PyInstaller-like leftover in it.
 printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$TMPDIR" "$TMP" "$TEMP" > "$FAKE_LOG.env"
@@ -17,7 +19,7 @@ if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ]; then
   mkdir -p "$TMPDIR/_MEI$$" && : > "$TMPDIR/_MEI$$/libpython.so"
 fi
 
-work=""; url=""; prev=""; after_dd=0; want_version=0; want_update=0
+work=""; url=""; prev=""; after_dd=0; want_version=0; want_update=0; info_json=""
 for a in "$@"; do
   if [ "$after_dd" = 1 ]; then url="$a"; fi
   case "$a" in
@@ -26,9 +28,20 @@ for a in "$@"; do
     -U) want_update=1 ;;
   esac
   if [ "$prev" = "--paths" ]; then work="$a"; fi
+  if [ "$prev" = "--load-info-json" ]; then info_json="$a"; fi
   prev="$a"
 done
 id="${url##*v=}"
+if [ -n "$info_json" ]; then
+  # What the file held and its mode while yt-dlp ran; the video id comes from it.
+  cat "$info_json" > "$FAKE_LOG.json"
+  if stat -c %a "$info_json" > /dev/null 2>&1; then
+    stat -c %a "$info_json" > "$FAKE_LOG.json.mode"
+  else
+    stat -f %Lp "$info_json" > "$FAKE_LOG.json.mode"
+  fi
+  id=$(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' "$info_json" | head -n 1)
+fi
 
 if [ "$FAKE_MODE" = broken ]; then
   echo "ERROR: broken install" >&2
@@ -87,6 +100,16 @@ case "$FAKE_MODE" in
     ;;
   sleep)
     sleep_forever
+    ;;
+  dl_stale|dl_stale_always)
+    if [ -n "$info_json" ] || [ "$FAKE_MODE" = dl_stale_always ]; then
+      : > "$work/$id.f137.mp4.part"
+      echo "[info] $id: Downloading 1 format(s): 137+140" >&2
+      echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2
+      exit 1
+    fi
+    echo "fake mp4" > "$work/$id.mp4"
+    echo "CCFILE $work/$id.mp4"
     ;;
   dl_ok)
     echo "CCFMT 137+140"

@@ -41,6 +41,9 @@ struct AppState {
     updating: Mutex<()>,
     /// `<app log dir>/clipcutter.log`, set at startup.
     log: OnceLock<Arc<LogFile>>,
+    /// yt-dlp's JSON from `video_info` (and from a job's own look-up), so a job asks YouTube
+    /// about its video once. Removed at exit.
+    info_cache: Arc<cc_download::InfoCache>,
 }
 
 /// Send one activity line to the UI (`activity` event) and append it to the log file.
@@ -135,8 +138,9 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
     blocking(move || {
         let tools = sidecars(&app)?;
         let never = Arc::new(AtomicBool::new(false));
+        let cache = app.state::<AppState>().info_cache.clone();
         let mut sink = |l: ActivityLine| activity(&app, None, l);
-        cc_download::fetch_info(&tools.ytdlp, tools.deno.as_deref(), &url, &never, &mut sink)
+        ToolPipeline::fetch_and_keep(&tools, Some(&cache), &url, &never, &mut sink)
             .map(|v| job::video_info_dto(&v))
             .map_err(|e| {
                 let msg = e.to_string();
@@ -195,6 +199,7 @@ fn start_job(
     drop(no_update);
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
+    let info_cache = state.info_cache.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("clipcutter-job-{id}"))
         .spawn(move || {
@@ -203,7 +208,10 @@ fn start_job(
                 &slot,
                 id,
                 || {
-                    let pipeline = ToolPipeline { tools };
+                    let pipeline = ToolPipeline {
+                        tools,
+                        info_cache: Some(info_cache),
+                    };
                     let mut emit = |e: job::ProgressEvent| {
                         let _ = emitter.emit(PROGRESS_EVENT, e);
                     };
@@ -490,12 +498,15 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building ClipCutter")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 if hold_exit_for_job(app) {
                     api.prevent_exit();
                 }
             }
+            // The process exits without dropping the state: remove the saved look-ups now.
+            tauri::RunEvent::Exit => app.state::<AppState>().info_cache.clear(),
+            _ => {}
         });
 }
 

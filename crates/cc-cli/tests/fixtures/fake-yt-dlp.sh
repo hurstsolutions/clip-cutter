@@ -5,8 +5,10 @@
 #   FAKE_SRC=...    local video to "download" (required for downloads)
 #   FAKE_TITLE=...  title to report (default: a title with characters to sanitize)
 #   FAKE_DURATION=. duration to report (default 60)
+#   FAKE_CALLS=...  if set, a file that gets one line per run: "info <id>",
+#                   "download url <id>" or "download json <id>" (--load-info-json)
 set -eu
-work=""; url=""; prev=""; after_dd=0; mode=""
+work=""; url=""; prev=""; after_dd=0; mode=""; json=""
 for a in "$@"; do
   if [ "$after_dd" = 1 ]; then url="$a"; fi
   case "$a" in
@@ -16,9 +18,18 @@ for a in "$@"; do
     --no-simulate) mode=download ;;
   esac
   if [ "$prev" = "--paths" ]; then work="$a"; fi
+  if [ "$prev" = "--load-info-json" ]; then json="$a"; fi
   prev="$a"
 done
 id="${url##*v=}"
+from=url
+if [ -n "$json" ]; then
+  id=$(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' "$json" | head -n 1)
+  from=json
+fi
+if [ -n "${FAKE_CALLS:-}" ]; then
+  if [ "$mode" = info ]; then echo "info $id" >> "$FAKE_CALLS"; else echo "$mode $from $id" >> "$FAKE_CALLS"; fi
+fi
 title="${FAKE_TITLE:-Test: clip/cutter \"demo\"}"
 case "$mode" in
   info)
