@@ -727,6 +727,39 @@ mod tests {
         }
     }
 
+    /// The yt-dlp builds the app bundles (pinned by SHA-256 in scripts/sidecars.lock.json)
+    /// are the ones yt-dlp signed: each pinned hash is the hash for that file in the
+    /// release's SHA2-256SUMS, whose signature is checked with yt-dlp's key. Bumping
+    /// yt-dlp in the lock needs that release's SUMS and .sig in tests/fixtures.
+    #[test]
+    fn the_bundled_builds_are_the_signed_release() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lock: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(manifest.join("../../scripts/sidecars.lock.json")).unwrap(),
+        )
+        .unwrap();
+        let yt = &lock["tools"]["yt-dlp"];
+        let version = yt["version"].as_str().unwrap();
+        let dir = manifest.join(format!("tests/fixtures/release-{version}"));
+        let sums = std::fs::read(dir.join(SUMS))
+            .unwrap_or_else(|e| panic!("add {SUMS} of yt-dlp {version} to {dir:?}: {e}"));
+        let sig = std::fs::read(dir.join(SUMS_SIG)).unwrap();
+        openpgp::verify_detached(&openpgp::ytdlp_signing_key().unwrap(), &sums, &sig).unwrap();
+        let sums = String::from_utf8(sums).unwrap();
+        let arts = yt["artifacts"].as_object().unwrap();
+        assert!(!arts.is_empty());
+        for (key, a) in arts {
+            let url = a["url"].as_str().unwrap();
+            let want = format!("{RELEASE_DOWNLOAD_BASE}{version}/");
+            let name = url
+                .strip_prefix(&want)
+                .unwrap_or_else(|| panic!("{key}: {url} is not a {version} release file"));
+            let h = sums_entry(&sums, name).unwrap();
+            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(a["sha256"].as_str().unwrap(), hex, "{key}: {name}");
+        }
+    }
+
     /// The real thing, against github.com (needs the network; run with --ignored).
     #[test]
     #[ignore]
