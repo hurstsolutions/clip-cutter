@@ -5,9 +5,19 @@
   yt-dlp_macos is a PyInstaller one-file build: it unpacks libpython and the
   extension modules into a temp folder and loads them. They are ad-hoc signed
   (no Team ID), which library validation under the hardened runtime rejects.
+
+  allow-unsigned-executable-memory: Python's ctypes (imported at start-up) asks
+  libffi for executable memory. Under the hardened runtime that fails, and on
+  Intel Macs libffi then falls back to mapping temp files as code. On a Mac
+  where the app came from a browser download, syspolicyd refuses those loads
+  and libffi retries forever, so yt-dlp hung even on --version (Test build 4,
+  Intel Mac, macOS 14). Apple Silicon is not affected (libffi uses static
+  trampolines there), which is why CI on arm64 runners did not catch it.
 -->
 <plist version="1.0">
 <dict>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
 	<key>com.apple.security.cs.disable-library-validation</key>
 	<true/>
 </dict>
