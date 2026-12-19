@@ -19,7 +19,7 @@ A desktop app for macOS and Windows that downloads a video from a YouTube link, 
 - Choose **Separate clips** (one file per range) or **One joined video** (ranges in the order typed).
 - Optional: fade in from black, fade out to black, and cross dissolves between clips, with an adjustable length (0.1–5 s).
 - Click **Download & cut**. Nothing downloads until you do.
-- **Update yt-dlp** keeps downloads working when YouTube changes, without a new app release.
+- **Update yt-dlp** keeps downloads working when YouTube changes, without a new app release. It downloads the new build from yt-dlp's GitHub releases and checks it against the release's signed checksums before switching to it.
 
 Cuts are frame-accurate (re-encoded to H.264/AAC MP4). Files are never overwritten: a name that's taken gets ` (2)`, ` (3)` and so on.
 

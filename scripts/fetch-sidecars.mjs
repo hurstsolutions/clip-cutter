@@ -1,8 +1,18 @@
 #!/usr/bin/env node
 // Download the pinned yt-dlp, ffmpeg, ffprobe and deno sidecars for one or more Rust
-// target triples and install them as Tauri externalBin files:
+// target triples and install them: ffmpeg, ffprobe and deno as Tauri externalBin files,
 //
 //   app/src-tauri/binaries/<name>-<triple>[.exe]
+//
+// and yt-dlp, the unpacked ("onedir") PyInstaller build (a launcher plus `_internal/`),
+// as a folder that tauri.conf.json bundles as a resource:
+//
+//   app/src-tauri/resources/yt-dlp-onedir/<launcher>, _internal/..., clipcutter-bundle.json
+//
+// The one-file builds unpack ~100 files into a new temp folder on every run, which macOS
+// and Windows Defender scan each time (15-28 s per run on an Intel Mac); the onedir build
+// is scanned once. The folder is the same for every target of one platform, so one run
+// may only fetch targets that share it (e.g. the three macOS triples).
 //
 // Every download is pinned in scripts/sidecars.lock.json (exact release URL +
 // SHA-256). A hash mismatch is a hard error. No dependencies: Node >= 22 only.
@@ -18,15 +28,22 @@
 //   --target <t>[,<t>...]  Target triple(s); repeatable. "all" = every triple in the lock file.
 //   --out <dir>            Output directory (default: app/src-tauri/binaries).
 //   --cache <dir>          Download cache (default: target/sidecar-cache). Cached files are re-verified.
-//   --plain-dir <dir>      Also write plain-named copies (ffmpeg[.exe], ffprobe[.exe], yt-dlp[.exe], deno[.exe])
-//                          for the first target, e.g. to put on PATH for tests.
+//   --plain-dir <dir>      Also write plain-named copies (ffmpeg[.exe], ffprobe[.exe], deno[.exe], and the
+//                          yt-dlp folder as yt-dlp-onedir/) for the first target, e.g. to put on PATH for tests.
 //   --smoke                Run each installed binary with its version flag (only for runnable targets).
+//   --resources <dir>      Where the yt-dlp folder goes (default: app/src-tauri/resources).
 //   --update-lock          Accept the downloaded bytes and write their SHA-256 into the lock file.
 //
 // deno is the JavaScript runtime yt-dlp needs for YouTube (EJS challenge solver;
-// the solver scripts themselves, yt-dlp-ejs, are bundled inside the standalone
-// yt-dlp executables). deno ships as a zip; the member is extracted and its own
-// SHA-256 checked too.
+// the solver scripts themselves, yt-dlp-ejs, are bundled inside the yt-dlp builds).
+// deno ships as a zip; the member is extracted and its own SHA-256 checked too.
+//
+// Unzipping a whole folder (yt-dlp) is strict: only stored/deflated entries, no
+// encryption, no zip64; names must be relative, use "/", and have no "..", "." or empty
+// parts, drive letters or backslashes; no two names may differ only in case; every file
+// is at most MAX_ENTRY_BYTES and all together at most MAX_TOTAL_BYTES; CRC-32 is
+// checked. Symlinks are allowed only with a relative target without ".." (so they stay
+// inside the folder), are created last, and nothing is written through one.
 //
 // Universal macOS (universal-apple-darwin) ffmpeg/ffprobe/deno are made with `lipo -create`
 // (needs `lipo` from Xcode, or `llvm-lipo`; override with the LIPO env var).
@@ -34,7 +51,7 @@
 // Behind an HTTPS proxy, run with NODE_USE_ENV_PROXY=1 so fetch() honours HTTPS_PROXY.
 
 import { createHash } from 'node:crypto';
-import { inflateRawSync } from 'node:zlib';
+import { inflateRawSync, crc32 } from 'node:zlib';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -46,6 +63,12 @@ const LOCK_PATH = path.join(SCRIPT_DIR, 'sidecars.lock.json');
 const TOOLS = ['yt-dlp', 'ffmpeg', 'ffprobe', 'deno'];
 const VERSION_FLAG = { 'yt-dlp': '--version', ffmpeg: '-version', ffprobe: '-version', deno: '--version' };
 const MAX_BYTES = 400 * 1024 * 1024;
+// Unpacked folder limits (yt-dlp onedir: ~175 entries, ~140 MB, largest file ~41 MB).
+const MAX_ENTRY_BYTES = 200 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 600 * 1024 * 1024;
+const MAX_ENTRIES = 10000;
+const YTDLP_DIR = 'yt-dlp-onedir';
+const BUNDLE_MANIFEST = 'clipcutter-bundle.json';
 const ALLOWED_URL = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/download\/[^?#\s]+$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -55,7 +78,7 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const opts = { targets: [], out: null, cache: null, plainDir: null, smoke: false, updateLock: false };
+  const opts = { targets: [], out: null, cache: null, plainDir: null, resources: null, smoke: false, updateLock: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -68,10 +91,11 @@ function parseArgs(argv) {
       case '--out': opts.out = path.resolve(next()); break;
       case '--cache': opts.cache = path.resolve(next()); break;
       case '--plain-dir': opts.plainDir = path.resolve(next()); break;
+      case '--resources': opts.resources = path.resolve(next()); break;
       case '--smoke': opts.smoke = true; break;
       case '--update-lock': opts.updateLock = true; break;
       case '-h': case '--help':
-        console.log('usage: node scripts/fetch-sidecars.mjs [--target <triple>[,...]|all] [--out DIR] [--cache DIR] [--plain-dir DIR] [--smoke] [--update-lock]');
+        console.log('usage: node scripts/fetch-sidecars.mjs [--target <triple>[,...]|all] [--out DIR] [--resources DIR] [--cache DIR] [--plain-dir DIR] [--smoke] [--update-lock]');
         process.exit(0);
         break;
       default: die(`unknown argument: ${a}`);
@@ -101,7 +125,12 @@ function validateLock(lock) {
     for (const [key, a] of Object.entries(t.artifacts)) {
       if (!ALLOWED_URL.test(a.url)) die(`lock: ${tool}/${key}: URL must be a github.com release asset: ${a.url}`);
       if (!SHA256_RE.test(a.sha256 ?? '')) die(`lock: ${tool}/${key}: missing or malformed sha256`);
-      if (a.archive !== undefined) {
+      const dir = a.archive?.type === 'dir';
+      if (tool === 'yt-dlp' && !dir) die(`lock: yt-dlp/${key}: must be an onedir zip (archive type "dir")`);
+      if (dir) {
+        if (tool !== 'yt-dlp') die(`lock: ${tool}/${key}: only yt-dlp is installed as a folder`);
+        if (!/^[A-Za-z0-9_.-]+$/.test(a.archive.launcher ?? '')) die(`lock: ${tool}/${key}: bad launcher name`);
+      } else if (a.archive !== undefined) {
         if (a.archive.type !== 'zip' || !/^[A-Za-z0-9_.-]+$/.test(a.archive.member ?? '')) die(`lock: ${tool}/${key}: bad archive spec`);
         if (!SHA256_RE.test(a.archive.sha256 ?? '')) die(`lock: ${tool}/${key}: archive member needs a sha256`);
       }
@@ -111,6 +140,7 @@ function validateLock(lock) {
     for (const tool of TOOLS) {
       const keys = [].concat(map[tool] ?? []);
       if (keys.length === 0) die(`lock: target ${triple} has no ${tool}`);
+      if (tool === 'yt-dlp' && keys.length !== 1) die(`lock: target ${triple}: yt-dlp must be one artifact (a universal build)`);
       for (const k of keys) if (!lock.tools[tool].artifacts[k]) die(`lock: target ${triple}: unknown ${tool} artifact ${k}`);
     }
   }
@@ -187,41 +217,143 @@ async function fetchArtifact(tool, key, artifact, opts, lock) {
   return cacheFile;
 }
 
-// Minimal ZIP reader (no dependencies): returns the bytes of one top-level member.
-// Supports stored and deflated entries, which is what release zips use.
-function zipExtract(buf, member) {
-  const EOCD = 0x06054b50, CEN = 0x02014b50, LOC = 0x04034b50;
+// Minimal ZIP reader (no dependencies). Supports stored and deflated entries, which is
+// what release zips use. Returns the central directory entries; `read(e)` inflates one.
+function zipEntries(buf) {
+  const EOCD = 0x06054b50, CEN = 0x02014b50;
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--) {
     if (buf.readUInt32LE(i) === EOCD) { eocd = i; break; }
   }
   if (eocd < 0) throw new Error('not a zip file');
   const count = buf.readUInt16LE(eocd + 10);
+  if (count === 0xffff || buf.readUInt32LE(eocd + 16) === 0xffffffff) throw new Error('zip64 archives are not supported');
   let p = buf.readUInt32LE(eocd + 16);
+  const entries = [];
   for (let n = 0; n < count; n++) {
-    if (buf.readUInt32LE(p) !== CEN) throw new Error('corrupt zip central directory');
-    const method = buf.readUInt16LE(p + 10);
-    const csize = buf.readUInt32LE(p + 20);
-    const usize = buf.readUInt32LE(p + 24);
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== CEN) throw new Error('corrupt zip central directory');
     const nameLen = buf.readUInt16LE(p + 28);
     const extraLen = buf.readUInt16LE(p + 30);
     const commentLen = buf.readUInt16LE(p + 32);
-    const local = buf.readUInt32LE(p + 42);
-    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    entries.push({
+      system: buf.readUInt8(p + 5), // "version made by" high byte: 3 = unix, 0 = DOS/Windows
+      flags: buf.readUInt16LE(p + 8),
+      method: buf.readUInt16LE(p + 10),
+      crc: buf.readUInt32LE(p + 16),
+      csize: buf.readUInt32LE(p + 20),
+      usize: buf.readUInt32LE(p + 24),
+      external: buf.readUInt32LE(p + 38),
+      local: buf.readUInt32LE(p + 42),
+      name: buf.toString('utf8', p + 46, p + 46 + nameLen),
+    });
     p += 46 + nameLen + extraLen + commentLen;
-    if (name !== member) continue;
-    if (csize === 0xffffffff || usize === 0xffffffff) throw new Error('zip64 entries are not supported');
-    if (buf.readUInt32LE(local) !== LOC) throw new Error('corrupt zip local header');
-    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
-    const data = buf.subarray(start, start + csize);
-    let out;
-    if (method === 0) out = Buffer.from(data);
-    else if (method === 8) out = inflateRawSync(data, { maxOutputLength: MAX_BYTES });
-    else throw new Error(`unsupported zip compression method ${method}`);
-    if (out.length !== usize) throw new Error(`zip member ${member}: size mismatch`);
-    return out;
   }
-  throw new Error(`zip member ${member} not found`);
+  return entries;
+}
+
+function zipRead(buf, e, maxBytes = MAX_BYTES) {
+  const LOC = 0x04034b50;
+  if (e.flags & 1) throw new Error(`zip member ${e.name}: encrypted`);
+  if (e.csize === 0xffffffff || e.usize === 0xffffffff || e.local === 0xffffffff) throw new Error('zip64 entries are not supported');
+  if (e.usize > maxBytes) throw new Error(`zip member ${e.name}: ${e.usize} bytes is over the ${maxBytes}-byte limit`);
+  if (e.local + 30 > buf.length || buf.readUInt32LE(e.local) !== LOC) throw new Error('corrupt zip local header');
+  const start = e.local + 30 + buf.readUInt16LE(e.local + 26) + buf.readUInt16LE(e.local + 28);
+  if (start + e.csize > buf.length) throw new Error(`zip member ${e.name}: data runs past the end of the file`);
+  const data = buf.subarray(start, start + e.csize);
+  let out;
+  if (e.method === 0) out = Buffer.from(data);
+  else if (e.method === 8) out = inflateRawSync(data, { maxOutputLength: Math.max(1, Math.min(maxBytes, e.usize)) });
+  else throw new Error(`unsupported zip compression method ${e.method}`);
+  if (out.length !== e.usize) throw new Error(`zip member ${e.name}: size mismatch`);
+  if (crc32(out) >>> 0 !== e.crc) throw new Error(`zip member ${e.name}: CRC-32 mismatch`);
+  return out;
+}
+
+// Returns the bytes of one top-level member.
+function zipExtract(buf, member) {
+  const e = zipEntries(buf).find((x) => x.name === member);
+  if (!e) throw new Error(`zip member ${member} not found`);
+  return zipRead(buf, e);
+}
+
+const S_IFMT = 0o170000, S_IFLNK = 0o120000, S_IFDIR = 0o040000;
+
+// The parts of a zip entry name, or an error if the name could leave the folder.
+// Exported for tests (scripts/fetch-sidecars.test.mjs).
+export function safeParts(name) {
+  const bad = (why) => { throw new Error(`unsafe zip entry name ${JSON.stringify(name)}: ${why}`); };
+  if (!name || name.length > 1024) bad('empty or too long');
+  if (/[\\\0:]/.test(name)) bad('backslash, NUL or colon');
+  if (name.startsWith('/')) bad('absolute path');
+  const parts = name.replace(/\/$/, '').split('/');
+  for (const p of parts) {
+    if (p === '' || p === '.' || p === '..') bad('empty, "." or ".." part');
+    if (/[\x00-\x1f]/.test(p)) bad('control character');
+  }
+  return parts;
+}
+
+// A symlink target that stays inside the folder: relative and without "..".
+export function safeLinkTarget(target) {
+  if (!target || target.startsWith('/') || /[\\\0:]/.test(target)) return false;
+  return target.split('/').every((p) => p !== '..') && target.split('/').some((p) => p !== '' && p !== '.');
+}
+
+// Plan an unpack: classify and check every entry without writing anything.
+export function planUnpack(entries, { maxEntry = MAX_ENTRY_BYTES, maxTotal = MAX_TOTAL_BYTES, maxEntries = MAX_ENTRIES } = {}) {
+  if (entries.length > maxEntries) throw new Error(`zip has ${entries.length} entries (limit ${maxEntries})`);
+  const seen = new Set();
+  const plan = [];
+  let total = 0;
+  for (const e of entries) {
+    const parts = safeParts(e.name);
+    const key = parts.join('/').toLowerCase();
+    if (seen.has(key)) throw new Error(`zip has two entries named ${JSON.stringify(e.name)} (ignoring case)`);
+    seen.add(key);
+    const mode = e.system === 3 ? (e.external >>> 16) : 0;
+    let kind = 'file';
+    if (e.name.endsWith('/') || (mode & S_IFMT) === S_IFDIR) kind = 'dir';
+    else if ((mode & S_IFMT) === S_IFLNK) kind = 'link';
+    else if (mode !== 0 && (mode & S_IFMT) !== 0o100000) throw new Error(`zip entry ${e.name}: not a file, folder or symlink`);
+    if (kind !== 'dir') {
+      if (e.usize > maxEntry) throw new Error(`zip entry ${e.name}: ${e.usize} bytes is over the ${maxEntry}-byte limit`);
+      total += e.usize;
+      if (total > maxTotal) throw new Error(`zip unpacks to more than ${maxTotal} bytes`);
+    }
+    plan.push({ entry: e, parts, kind, exec: (mode & 0o111) !== 0 });
+  }
+  // Nothing may be written through a symlink: no entry below a link.
+  const links = new Set(plan.filter((x) => x.kind === 'link').map((x) => x.parts.join('/').toLowerCase()));
+  for (const x of plan) {
+    for (let i = 1; i < x.parts.length; i++) {
+      if (links.has(x.parts.slice(0, i).join('/').toLowerCase())) throw new Error(`zip entry ${x.entry.name} is below a symlink`);
+    }
+  }
+  return plan;
+}
+
+// Unpack a whole zip into `dest` (must not exist) with the checks of planUnpack.
+async function unpackZip(buf, dest, launcher) {
+  const plan = planUnpack(zipEntries(buf));
+  const top = plan.find((x) => x.parts.length === 1 && x.parts[0] === launcher && x.kind === 'file');
+  if (!top) throw new Error(`zip has no launcher ${launcher} at its top`);
+  if (!plan.some((x) => x.parts[0] === '_internal')) throw new Error('zip has no _internal folder');
+  await fs.mkdir(dest, { recursive: false });
+  for (const x of plan) {
+    const target = path.join(dest, ...x.parts);
+    if (x.kind === 'dir') { await fs.mkdir(target, { recursive: true }); continue; }
+    if (x.kind === 'link') continue;
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const exec = x.exec || x === top;
+    await fs.writeFile(target, zipRead(buf, x.entry, MAX_ENTRY_BYTES), { mode: exec ? 0o755 : 0o644, flag: 'wx' });
+  }
+  for (const x of plan.filter((y) => y.kind === 'link')) {
+    const linkTarget = zipRead(buf, x.entry, 4096).toString('utf8');
+    if (!safeLinkTarget(linkTarget)) throw new Error(`zip symlink ${x.entry.name} points outside the folder: ${linkTarget}`);
+    const at = path.join(dest, ...x.parts);
+    await fs.mkdir(path.dirname(at), { recursive: true });
+    await fs.symlink(linkTarget, at);
+  }
 }
 
 // For archive artifacts: extract the member next to the archive and verify its own SHA-256.
@@ -263,6 +395,35 @@ async function install(src, dest) {
   await fs.rename(tmp, dest);
 }
 
+// Unpack the yt-dlp onedir zip into <resources>/yt-dlp-onedir/ (replacing what was there)
+// and write clipcutter-bundle.json, which tells the app the version without running it.
+async function installYtdlpDir(lock, key, zipPath, opts) {
+  const tool = lock.tools['yt-dlp'];
+  const artifact = tool.artifacts[key];
+  const dest = path.join(opts.resources, YTDLP_DIR);
+  const tmp = `${dest}.${process.pid}.tmp`;
+  await fs.mkdir(opts.resources, { recursive: true });
+  for (const f of await fs.readdir(opts.resources)) {
+    if (f.startsWith(`${YTDLP_DIR}.`) && f.endsWith('.tmp')) await fs.rm(path.join(opts.resources, f), { recursive: true, force: true });
+  }
+  try {
+    await unpackZip(await fs.readFile(zipPath), tmp, artifact.archive.launcher);
+    const manifest = {
+      version: tool.version,
+      asset: path.basename(new URL(artifact.url).pathname),
+      sha256: artifact.sha256,
+      launcher: artifact.archive.launcher,
+    };
+    await fs.writeFile(path.join(tmp, BUNDLE_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
+    await fs.rm(dest, { recursive: true, force: true });
+    await fs.rename(tmp, dest);
+  } catch (e) {
+    await fs.rm(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  return dest;
+}
+
 function canRun(triple) {
   const host = `${process.platform}-${process.arch}`;
   if (triple === 'universal-apple-darwin') return process.platform === 'darwin';
@@ -298,6 +459,7 @@ async function main() {
 
   opts.out ??= path.join(ROOT, 'app', 'src-tauri', 'binaries');
   opts.cache ??= path.join(ROOT, 'target', 'sidecar-cache');
+  opts.resources ??= path.join(ROOT, 'app', 'src-tauri', 'resources');
   await fs.mkdir(opts.out, { recursive: true });
   await fs.mkdir(opts.cache, { recursive: true });
   // Leftovers of interrupted runs.
@@ -311,15 +473,39 @@ async function main() {
     if (!fetched.has(id)) {
       let file = await fetchArtifact(tool, key, lock.tools[tool].artifacts[key], opts, lock);
       const spec = lock.tools[tool].artifacts[key].archive;
-      if (spec) file = await extractArtifact(tool, key, file, spec, opts, lock);
+      if (spec && spec.type === 'zip') file = await extractArtifact(tool, key, file, spec, opts, lock);
       fetched.set(id, file);
     }
     return fetched.get(id);
   };
 
+  // yt-dlp: one folder for all targets of this run.
+  const ytKeys = [...new Set(targets.map((t) => lock.targets[t]['yt-dlp']))];
+  let ytdlpDir = null;
+  if (ytKeys.length > 1 && !opts.updateLock) {
+    die(`targets ${targets.join(', ')} need different yt-dlp builds (${ytKeys.join(', ')}); the yt-dlp folder is shared, so fetch them in separate runs`);
+  }
+  for (const key of ytKeys) {
+    console.log(`yt-dlp (${key}):`);
+    const zip = await get('yt-dlp', key);
+    if (ytKeys.length > 1) continue; // --update-lock across platforms: hashes only
+    ytdlpDir = await installYtdlpDir(lock, key, zip, opts);
+    console.log(`  -> ${path.relative(ROOT, ytdlpDir)}/`);
+    const launcher = path.join(ytdlpDir, lock.tools['yt-dlp'].artifacts[key].archive.launcher);
+    const runnable = targets.find((t) => canRun(t));
+    if (opts.smoke && runnable) smoke(launcher, 'yt-dlp');
+    else if (opts.smoke) console.log(`  (smoke test skipped: yt-dlp ${key} does not run on ${process.platform}-${process.arch})`);
+    if (opts.plainDir) {
+      await fs.mkdir(opts.plainDir, { recursive: true });
+      const plain = path.join(opts.plainDir, YTDLP_DIR);
+      await fs.rm(plain, { recursive: true, force: true });
+      await fs.cp(ytdlpDir, plain, { recursive: true, verbatimSymlinks: true });
+    }
+  }
+
   for (const [i, triple] of targets.entries()) {
     console.log(`${triple}:`);
-    for (const tool of TOOLS) {
+    for (const tool of TOOLS.filter((t) => t !== 'yt-dlp')) {
       const keys = [].concat(lock.targets[triple][tool]);
       const dest = path.join(opts.out, `${tool}-${triple}${exeSuffix(triple)}`);
       if (keys.length === 1) {
@@ -339,6 +525,8 @@ async function main() {
         await install(dest, path.join(opts.plainDir, `${tool}${exeSuffix(triple)}`));
       }
     }
+    // An old yt-dlp externalBin from before the onedir switch would only confuse.
+    await fs.rm(path.join(opts.out, `yt-dlp-${triple}${exeSuffix(triple)}`), { force: true });
     if (opts.smoke && !canRun(triple)) console.log(`  (smoke test skipped: ${triple} does not run on ${process.platform}-${process.arch})`);
   }
 
@@ -348,4 +536,7 @@ async function main() {
   }
 }
 
-main().catch((e) => die(e?.stack ?? String(e)));
+// Run only as a script, not when imported by the tests.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => die(e?.stack ?? String(e)));
+}

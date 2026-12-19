@@ -121,8 +121,12 @@ fn tools(a: &Args) -> Result<Sidecars, String> {
         absolute(&p.clone().unwrap_or_else(|| sidecar_path(&dir, name)))
     };
     let t = Sidecars {
-        ytdlp: pick(&a.ytdlp, "yt-dlp"),
+        // The bundled onedir folder next to the executable (dev builds), as the app has it.
+        ytdlp: absolute(&a.ytdlp.clone().unwrap_or_else(|| {
+            cc_download::launcher_in(&cc_job::pipeline::bundled_ytdlp_dir(&dir, &dir))
+        })),
         ytdlp_updatable: false,
+        ytdlp_problem: None,
         ffmpeg: pick(&a.ffmpeg, "ffmpeg"),
         ffprobe: pick(&a.ffprobe, "ffprobe"),
         deno: Some(pick(&a.deno, "deno")).filter(|p| a.deno.is_some() || p.is_file()),

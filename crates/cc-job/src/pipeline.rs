@@ -13,9 +13,12 @@ use crate::paths::sidecar_path;
 
 #[derive(Debug, Clone)]
 pub struct Sidecars {
-    /// The updatable copy in the app data folder, or the bundled binary if the copy failed.
+    /// The launcher of the active version folder in the app data folder
+    /// (`<app data>/yt-dlp/<version>/`), or the bundled one if that failed.
     pub ytdlp: PathBuf,
     pub ytdlp_updatable: bool,
+    /// Why the bundled yt-dlp is used instead of a version folder, if it is.
+    pub ytdlp_problem: Option<String>,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     /// JavaScript runtime yt-dlp needs for YouTube. Optional: if it is missing,
@@ -24,8 +27,12 @@ pub struct Sidecars {
 }
 
 impl Sidecars {
-    pub fn locate(exe_dir: &Path, data_dir: &Path) -> Result<Self, String> {
-        let bundled = sidecar_path(exe_dir, "yt-dlp");
+    /// `exe_dir`: where ffmpeg, ffprobe and deno are (Tauri externalBin). `resource_dir`:
+    /// the app's resources, which hold the bundled yt-dlp folder (`yt-dlp-onedir/`); in
+    /// dev builds and on Linux it may also sit next to the executable.
+    pub fn locate(exe_dir: &Path, resource_dir: &Path, data_dir: &Path) -> Result<Self, String> {
+        let bundle = bundled_ytdlp_dir(exe_dir, resource_dir);
+        let bundled = cc_download::launcher_in(&bundle);
         let ffmpeg = sidecar_path(exe_dir, "ffmpeg");
         let ffprobe = sidecar_path(exe_dir, "ffprobe");
         let deno = Some(sidecar_path(exe_dir, "deno")).filter(|p| p.is_file());
@@ -37,19 +44,33 @@ impl Sidecars {
                 ));
             }
         }
-        let (ytdlp, ytdlp_updatable) = match cc_download::ensure_updatable_copy(&bundled, data_dir)
-        {
-            Ok(p) => (p, true),
-            Err(_) => (bundled, false),
-        };
+        let (ytdlp, ytdlp_updatable, ytdlp_problem) =
+            match cc_download::ensure_updatable_copy(&bundle, data_dir) {
+                Ok(p) => (p, true, None),
+                Err(e) => (bundled, false, Some(e.to_string())),
+            };
         Ok(Self {
             ytdlp,
             ytdlp_updatable,
+            ytdlp_problem,
             ffmpeg,
             ffprobe,
             deno,
         })
     }
+}
+
+/// The bundled yt-dlp folder: `<resources>/yt-dlp-onedir`, else next to the executable.
+pub fn bundled_ytdlp_dir(exe_dir: &Path, resource_dir: &Path) -> PathBuf {
+    let in_resources = cc_download::bundled_dir(resource_dir);
+    if cc_download::launcher_in(&in_resources).is_file() {
+        return in_resources;
+    }
+    let next_to_exe = cc_download::bundled_dir(exe_dir);
+    if cc_download::launcher_in(&next_to_exe).is_file() {
+        return next_to_exe;
+    }
+    in_resources
 }
 
 /// `ffmpeg -version`, first line parsed.
@@ -200,5 +221,25 @@ impl Pipeline for ToolPipeline {
             on_progress,
             activity,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_folder_in_resources_or_next_to_the_exe() {
+        let d = tempfile::tempdir().unwrap();
+        let (exe, res) = (d.path().join("bin"), d.path().join("res"));
+        assert_eq!(bundled_ytdlp_dir(&exe, &res), res.join("yt-dlp-onedir"));
+        let l = cc_download::launcher_in(&exe.join("yt-dlp-onedir"));
+        std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+        std::fs::write(&l, "x").unwrap();
+        assert_eq!(bundled_ytdlp_dir(&exe, &res), exe.join("yt-dlp-onedir"));
+        let l = cc_download::launcher_in(&res.join("yt-dlp-onedir"));
+        std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+        std::fs::write(&l, "x").unwrap();
+        assert_eq!(bundled_ytdlp_dir(&exe, &res), res.join("yt-dlp-onedir"));
     }
 }

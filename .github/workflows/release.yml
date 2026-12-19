@@ -55,7 +55,7 @@ jobs:
           mac+='"sidecars":"universal-apple-darwin,aarch64-apple-darwin,x86_64-apple-darwin",'
           mac+='"rust-targets":"aarch64-apple-darwin x86_64-apple-darwin"}'
           win='{"id":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc","sidecars":"x86_64-pc-windows-msvc","rust-targets":"x86_64-pc-windows-msvc","bundles":"msi,nsis"}'
-          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"appimage"}'
+          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"deb"}'
           case "$PLATFORMS" in
             all) list="$mac,$win,$linux" ;;
             mac) list="$mac" ;;
@@ -130,8 +130,29 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: npx --no-install tauri build --target "$TARGET" --bundles "$BUNDLES" -- --locked
 
+      # yt-dlp_macos.zip is a universal2 build: every Mach-O file in it must hold both slices.
+      - name: Check the bundled yt-dlp folder is universal
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          app="$(find "target/$TARGET/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          dir="$app/Contents/Resources/yt-dlp-onedir"
+          lipo -info "$dir/yt-dlp_macos"
+          lipo -info "$dir/_internal/Python"
+          n=0
+          while IFS= read -r f; do
+            case "$(file -b "$f")" in *Mach-O*) ;; *) continue ;; esac
+            archs=" $(lipo -archs "$f") "
+            case "$archs" in *" x86_64 "*) ;; *) echo "::error::$f has no x86_64 slice ($archs)"; exit 1 ;; esac
+            case "$archs" in *" arm64 "*) ;; *) echo "::error::$f has no arm64 slice ($archs)"; exit 1 ;; esac
+            n=$((n + 1))
+          done < <(find "$dir" -type f)
+          echo "$n Mach-O files, all universal"
+
       # tauri-bundler signs every sidecar with the hardened runtime and one shared entitlements
-      # set; give deno (JIT) and yt-dlp (PyInstaller, library validation off) only what each needs.
+      # set and does not sign resources; give deno (JIT) and the yt-dlp folder (PyInstaller
+      # onedir: every library signed, library validation off for the launcher) only what each needs.
       - name: Re-sign the macOS sidecars with their own entitlements
         if: runner.os == 'macOS'
         env:
@@ -161,6 +182,7 @@ jobs:
           dmg="target/$TARGET/release/bundle/dmg/ClipCutter_${version}_universal.dmg"
           scripts/macos-make-dmg.sh "$app" "$dmg"
           # Check the app as shipped: mount the dmg, verify the signatures, run the sidecars from it.
+          # (--deep does not look into Resources: macos-sign-sidecars.sh checked each yt-dlp file.)
           mnt="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg"
           trap 'hdiutil detach "$mnt" || true' EXIT
@@ -173,7 +195,7 @@ jobs:
         run: |
           mkdir -p dist-release
           find "target/$TARGET/release/bundle" -type f \
-            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.AppImage' \) \
+            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' \) \
             -exec cp {} dist-release/ \;
           ls -la dist-release
           test -n "$(ls -A dist-release)"

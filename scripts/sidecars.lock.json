@@ -1,24 +1,36 @@
 {
   "schema": 1,
-  "comment": "Pinned sidecar downloads for scripts/fetch-sidecars.mjs. Every URL must be a GitHub release asset; sha256 is checked on every download. To bump a version: edit version/urls, run `node scripts/fetch-sidecars.mjs --update-lock --target all`, review the diff, and update THIRD_PARTY_NOTICES.md.",
+  "comment": "Pinned sidecar downloads for scripts/fetch-sidecars.mjs. Every URL must be a GitHub release asset; sha256 is checked on every download. yt-dlp is the unpacked (onedir) PyInstaller build: archive type \"dir\" unpacks the whole zip into app/src-tauri/resources/yt-dlp-onedir/ (a Tauri resource), with \"launcher\" the executable at its top. To bump a version: edit version/urls, run `node scripts/fetch-sidecars.mjs --update-lock --target all`, review the diff, and update THIRD_PARTY_NOTICES.md.",
   "tools": {
     "yt-dlp": {
       "version": "2026.12.12",
-      "license": "Unlicense",
+      "license": "Unlicense (yt-dlp); the PyInstaller builds include Python and GPL-3.0-or-later code, see _internal/THIRD_PARTY_LICENSES.txt",
       "homepage": "https://github.com/yt-dlp/yt-dlp",
       "source": "https://github.com/yt-dlp/yt-dlp/tree/2026.12.12",
       "artifacts": {
         "macos-universal": {
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
-          "sha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos.zip",
+          "sha256": "29148ce37b511c90c7df1972b0c42746b20eef22dfc307224a1364ca3b5e1991",
+          "archive": {
+            "type": "dir",
+            "launcher": "yt-dlp_macos"
+          }
         },
         "windows-x64": {
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
-          "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_win.zip",
+          "sha256": "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7",
+          "archive": {
+            "type": "dir",
+            "launcher": "yt-dlp.exe"
+          }
         },
         "linux-x64": {
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux",
-          "sha256": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux.zip",
+          "sha256": "37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367",
+          "archive": {
+            "type": "dir",
+            "launcher": "yt-dlp_linux"
+          }
         }
       }
     },

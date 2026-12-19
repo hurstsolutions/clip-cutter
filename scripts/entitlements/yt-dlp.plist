@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Entitlements for the bundled yt-dlp only (see scripts/macos-sign-sidecars.sh).
-  yt-dlp_macos is a PyInstaller one-file build: it unpacks libpython and the
-  extension modules into a temp folder and loads them. They are ad-hoc signed
-  (no Team ID), which library validation under the hardened runtime rejects.
+  Entitlements for the bundled yt-dlp launcher only (see scripts/macos-sign-sidecars.sh).
+  yt-dlp_macos is the launcher of a PyInstaller onedir build: it loads libpython and
+  the extension modules from its _internal/ folder. They are ad-hoc signed (no Team
+  ID), which library validation under the hardened runtime rejects.
 
   allow-unsigned-executable-memory: Python's ctypes (imported at start-up) asks
   libffi for executable memory. Under the hardened runtime that fails, and on

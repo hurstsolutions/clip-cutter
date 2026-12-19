@@ -59,7 +59,7 @@ impl ToolCache {
 
     /// The cached sidecars, or `locate()` them now. The caller must hold the
     /// yt-dlp update lock (passed as `_update`): locating can (re)write the
-    /// updatable yt-dlp copy, which must never overlap with `yt-dlp -U`.
+    /// updatable yt-dlp version folders, which must never overlap with an update.
     /// Failures are not cached, so a later call tries again.
     pub fn get_or_locate<T>(
         &self,
@@ -91,6 +91,13 @@ impl ToolCache {
     pub fn set_ytdlp_version(&self, v: Option<String>) {
         *lock(&self.ytdlp_version) = v;
     }
+
+    /// After an update: run the new version folder's launcher from now on.
+    pub fn set_ytdlp_path(&self, p: std::path::PathBuf) {
+        if let Some(t) = lock(&self.tools).as_mut() {
+            t.ytdlp = p;
+        }
+    }
 }
 
 fn cached_or(m: &Mutex<Option<String>>, read: impl FnOnce() -> Option<String>) -> Option<String> {
@@ -112,7 +119,8 @@ pub const UPDATE_CHECK_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
 /// for six hours.
 pub const FAILED_CHECK_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
-pub const NOT_UPDATABLE: &str = "yt-dlp cannot be updated: the app data folder is not writable.";
+pub const NOT_UPDATABLE: &str =
+    "yt-dlp cannot be updated: ClipCutter runs the bundled copy because its version folder in the app data folder could not be prepared (see the log).";
 
 /// The `check_ytdlp_update` payload.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -233,7 +241,7 @@ impl UpdateCheckCache {
             .filter(|c| c.latest.is_some() && c.current.is_some() && !c.update_available)
     }
 
-    /// After `yt-dlp -U`: the copy is at `current` now. Keep the known latest version (and
+    /// After an update: the copy is at `current` now. Keep the known latest version (and
     /// its age) so the button goes away without asking GitHub again.
     pub fn after_update(&self, current: Option<String>, updatable: bool) {
         let mut last = lock(&self.last);
@@ -379,6 +387,7 @@ mod tests {
         Sidecars {
             ytdlp: PathBuf::from("/x/yt-dlp"),
             ytdlp_updatable: true,
+            ytdlp_problem: None,
             ffmpeg: PathBuf::from("/x/ffmpeg"),
             ffprobe: PathBuf::from("/x/ffprobe"),
             deno: None,

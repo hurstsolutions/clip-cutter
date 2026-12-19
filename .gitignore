@@ -160,3 +160,4 @@ vite.config.ts.timestamp-*
 target/
 app/src-tauri/binaries/
 app/src-tauri/gen/
+app/src-tauri/resources/yt-dlp-onedir/

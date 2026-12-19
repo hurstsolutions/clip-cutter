@@ -3,7 +3,7 @@
 //! tree (yt-dlp spawns ffmpeg, and the PyInstaller builds of yt-dlp run as a
 //! bootloader plus a child).
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -49,6 +49,56 @@ enum Event {
     Line(Stream, String),
     Overflow,
     Closed,
+}
+
+/// Folders with a running child of this process, counted. Holding the registry's lock
+/// while deleting a folder means no child can start from it meanwhile.
+fn in_use_registry() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, usize>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks the folder of `program` as in use until dropped.
+pub(crate) struct InUse(Option<PathBuf>);
+
+impl InUse {
+    pub(crate) fn new(program: &Path) -> Self {
+        let dir = program
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        if let Some(d) = &dir {
+            *in_use_registry().entry(d.clone()).or_default() += 1;
+        }
+        Self(dir)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(d) = &self.0 {
+            let mut reg = in_use_registry();
+            if let Some(n) = reg.get_mut(d) {
+                *n -= 1;
+                if *n == 0 {
+                    reg.remove(d);
+                }
+            }
+        }
+    }
+}
+
+/// Run `delete` unless a child of this process runs from `dir` or a folder inside it.
+pub(crate) fn unless_in_use(dir: &Path, delete: impl FnOnce()) {
+    let reg = in_use_registry();
+    if reg.keys().any(|d| d.starts_with(dir)) {
+        return;
+    }
+    delete();
+    drop(reg);
 }
 
 /// Build a `Command` for `program` with the platform flags every child needs.
@@ -211,6 +261,14 @@ pub(crate) fn run(
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "yt-dlp".into());
+    // The onedir launchers are yt-dlp_macos / yt-dlp_linux: errors still say "yt-dlp".
+    let name = if name.starts_with("yt-dlp") {
+        "yt-dlp".to_string()
+    } else {
+        name
+    };
+    // The program's folder must not be deleted while it runs (see store::cleanup).
+    let _in_use = InUse::new(Path::new(cmd.get_program()));
     let mut child =
         spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start {name}: {e}")))?;
     let (tx, rx) = mpsc::channel();

@@ -486,15 +486,6 @@ fn versions() {
     assert!(!looks_like_version("v2026.12.12"));
     assert!(version_key("2026.12.12") > version_key("2026.02.28"));
     assert!(version_key("2026.12.12.1") > version_key("2026.12.12"));
-    assert_eq!(
-        parse_update_output("Current version: stable@2026.01.01 from yt-dlp/yt-dlp\nUpdated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp").as_deref(),
-        Some("2026.12.12")
-    );
-    assert_eq!(
-        parse_update_output("Latest version: stable@2026.12.12 from yt-dlp/yt-dlp\nyt-dlp is up to date (stable@2026.12.12 from yt-dlp/yt-dlp)").as_deref(),
-        Some("2026.12.12")
-    );
-    assert_eq!(parse_update_output("nothing"), None);
 }
 
 #[test]
@@ -708,6 +699,22 @@ fn fake_ytdlp(path: &Path, log: &Path, version: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A bundled onedir folder: launcher (logs each run to `log`), `_internal/`, manifest.
+#[cfg(unix)]
+fn fake_bundle(dir: &Path, log: &Path, version: &str, zip_sha: &str) {
+    std::fs::create_dir_all(dir.join("_internal")).unwrap();
+    std::fs::write(dir.join("_internal/base_library.zip"), "lib").unwrap();
+    fake_ytdlp(&launcher_in(dir), log, version);
+    std::fs::write(
+        dir.join("clipcutter-bundle.json"),
+        format!(
+            r#"{{"version":"{version}","asset":"x.zip","sha256":"{zip_sha}","launcher":"{}"}}"#,
+            launcher_name()
+        ),
+    )
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn ytdlp_version_runs_once_per_start() {
@@ -718,50 +725,36 @@ fn ytdlp_version_runs_once_per_start() {
             .map(|s| s.lines().count())
             .unwrap_or(0)
     };
-    let bundled = d.path().join("bundled-yt-dlp");
+    let bundled = d.path().join("bundle");
     let data = d.path().join("data");
-    fake_ytdlp(&bundled, &log, "2026.01.01");
+    fake_bundle(&bundled, &log, "2026.01.01", "aa");
     // A new process forgets what it read.
     let restart = || version_memo().clear();
 
-    // First start: the copy is made without running anything; showing the
-    // version runs the copy once.
+    // First start: the folder is copied and run once; the version display reuses that.
     let copy = ensure_updatable_copy(&bundled, &data).unwrap();
-    assert_eq!(runs(), 0);
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(copy, data.join("yt-dlp/2026.01.01").join(launcher_name()));
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
     assert_eq!(runs(), 1);
 
-    // Second start: copy and bundled binary are compared (the bundled version
-    // is then stamped); the version display reuses the copy's answer.
+    // Every later start: one run, and never the bundled one.
     restart();
     assert_eq!(ensure_updatable_copy(&bundled, &data).unwrap(), copy);
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
+    assert_eq!(runs(), 2);
+
+    // App update with another bundled build: a new folder, run once.
+    restart();
+    std::fs::remove_dir_all(&bundled).unwrap();
+    fake_bundle(&bundled, &log, "2026.12.12.1", "bb");
+    let new = ensure_updatable_copy(&bundled, &data).unwrap();
+    assert_eq!(new, data.join("yt-dlp/2026.12.12.1").join(launcher_name()));
+    assert_eq!(ytdlp_version(&new).unwrap(), "2026.12.12.1");
     assert_eq!(runs(), 3);
-
-    // Every later start: one run.
-    restart();
-    ensure_updatable_copy(&bundled, &data).unwrap();
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
-    assert_eq!(runs(), 4);
-
-    // App update with a newer bundled yt-dlp and a copy never updated with -U:
-    // the copy is replaced without running either binary; the version display
-    // then runs the new copy once.
-    restart();
-    fake_ytdlp(&bundled, &log, "2026.12.12.1");
-    ensure_updatable_copy(&bundled, &data).unwrap();
-    assert_eq!(runs(), 4);
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12.1");
-    assert_eq!(runs(), 5);
     let logged = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        logged
-            .lines()
-            .filter(|l| l.ends_with("bundled-yt-dlp"))
-            .count(),
-        1
-    );
+    assert!(!logged.contains(&bundled.display().to_string()), "{logged}");
+    // The old folder is gone once the new one ran.
+    assert!(!data.join("yt-dlp/2026.01.01").exists());
 }
 
 #[test]

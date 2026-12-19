@@ -416,8 +416,12 @@ dependencies = [
 name = "cc-download"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "cc-core",
+ "crc32fast",
+ "flate2",
  "libc",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

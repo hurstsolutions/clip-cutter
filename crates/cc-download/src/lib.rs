@@ -9,13 +9,23 @@ use cc_core::activity::{self, ActivityLine, Feed, Level, Sink, Source};
 
 mod info_cache;
 mod latest;
+mod openpgp;
 mod process;
+mod store;
+mod unzip;
+mod update;
 
 pub use info_cache::{CachedInfo, InfoCache, INFO_DIR_PREFIX, INFO_MAX_AGE};
 pub use latest::{
     is_newer, latest_ytdlp_version, parse_latest_release, CHECK_TIMEOUT, LATEST_RELEASE_URL,
     MAX_RESPONSE_BYTES,
 };
+
+pub use store::{
+    active_ytdlp, bundled_dir, ensure_updatable_copy, launcher_in, launcher_name, release_asset,
+    store_root, ActiveYtdlp, Origin, BUNDLE_DIR, FIRST_RUN_TIMEOUT, STORE_DIR,
+};
+pub use update::{active_launcher, update_ytdlp, ASSET_HOSTS, MAX_ZIP_BYTES};
 
 use process::{Limits, Stream};
 
@@ -318,7 +328,6 @@ const PRINT_FILE: &str = "after_move:CCFILE %(filepath)s";
 /// The first run on a Mac can be slow: macOS checks the files yt-dlp unpacks (DESIGN.md).
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(180);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Downloads have no total limit, but give up if yt-dlp prints nothing for this long.
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_INFO_JSON: usize = 8 * 1024 * 1024;
@@ -1316,15 +1325,23 @@ pub fn ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
     if let Some(v) = known_version(ytdlp) {
         return Ok(v);
     }
-    read_ytdlp_version(ytdlp)
+    read_ytdlp_version(ytdlp, VERSION_TIMEOUT)
+}
+
+/// [`ytdlp_version`] with another time limit (the first run of a new version folder).
+pub fn ytdlp_version_within(ytdlp: &Path, timeout: Duration) -> Result<String, DlError> {
+    if let Some(v) = known_version(ytdlp) {
+        return Ok(v);
+    }
+    read_ytdlp_version(ytdlp, timeout)
 }
 
 /// Always runs the binary, and remembers the answer.
-fn read_ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
+fn read_ytdlp_version(ytdlp: &Path, timeout: Duration) -> Result<String, DlError> {
     let out = run_simple(
         ytdlp,
-        &["--ignore-config", "--version"],
-        VERSION_TIMEOUT,
+        &["--ignore-config", "--no-plugin-dirs", "--version"],
+        timeout,
         "printing its version",
         None,
     )?;
@@ -1340,9 +1357,9 @@ fn read_ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
 
 /// Identifies one build of a binary file: size and modification time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified_nanos: u128,
+pub(crate) struct FileStamp {
+    pub(crate) len: u64,
+    pub(crate) modified_nanos: u128,
 }
 
 impl FileStamp {
@@ -1384,91 +1401,6 @@ fn remember_version(p: &Path, v: &str) {
     }
 }
 
-fn forget_version(p: &Path) {
-    version_memo().remove(p);
-}
-
-/// File next to the updatable copy that records the bundled binary's version
-/// with its size and modification time, so the bundled yt-dlp is run only
-/// after it changed (an app update), not at every start.
-const BUNDLED_STAMP: &str = ".bundled-yt-dlp-version";
-
-fn read_bundled_stamp(file: &Path, bundled: &FileStamp) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let mut l = text.lines();
-    let len: u64 = l.next()?.parse().ok()?;
-    let modified_nanos: u128 = l.next()?.parse().ok()?;
-    let v = l.next()?.trim();
-    (FileStamp {
-        len,
-        modified_nanos,
-    } == *bundled
-        && looks_like_version(v))
-    .then(|| v.to_string())
-}
-
-/// File next to the updatable copy recording which bundled binary it was copied from (its
-/// size and modification time) and whether `yt-dlp -U` has updated the copy since.
-pub(crate) const COPIED_FROM: &str = ".copied-from";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CopyRecord {
-    /// The bundled binary the copy came from; `None` if unknown.
-    pub from: Option<FileStamp>,
-    /// The copy was updated with `yt-dlp -U` after it was copied.
-    pub updated: bool,
-}
-
-impl CopyRecord {
-    pub fn read(bin: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(bin.join(COPIED_FROM)).ok()?;
-        let mut l = text.lines().map(str::trim);
-        let len: u64 = l.next()?.parse().ok()?;
-        let modified_nanos: u128 = l.next()?.parse().ok()?;
-        let updated = match l.next()? {
-            "updated" => true,
-            "copied" => false,
-            _ => return None,
-        };
-        let from = (len, modified_nanos) != (0, 0);
-        Some(Self {
-            from: from.then_some(FileStamp {
-                len,
-                modified_nanos,
-            }),
-            updated,
-        })
-    }
-
-    pub fn write(&self, bin: &Path) -> std::io::Result<()> {
-        let (len, nanos) = self
-            .from
-            .as_ref()
-            .map_or((0, 0), |s| (s.len, s.modified_nanos));
-        let state = if self.updated { "updated" } else { "copied" };
-        std::fs::write(bin.join(COPIED_FROM), format!("{len}\n{nanos}\n{state}\n"))
-    }
-}
-
-/// Version of the bundled yt-dlp, from the stamp file when it still matches.
-fn bundled_version(bundled: &Path, stamp_file: &Path) -> Result<String, DlError> {
-    let stamp = FileStamp::of(bundled);
-    if let Some(v) = stamp
-        .as_ref()
-        .and_then(|s| read_bundled_stamp(stamp_file, s))
-    {
-        return Ok(v);
-    }
-    let v = ytdlp_version(bundled)?;
-    if let Some(s) = stamp {
-        let _ = std::fs::write(
-            stamp_file,
-            format!("{}\n{}\n{v}\n", s.len, s.modified_nanos),
-        );
-    }
-    Ok(v)
-}
-
 /// yt-dlp versions look like `2026.12.12` or `2026.12.12.232415` (nightly).
 fn looks_like_version(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
@@ -1480,145 +1412,6 @@ fn looks_like_version(s: &str) -> bool {
 
 fn version_key(s: &str) -> Vec<u64> {
     s.split('.').map(|p| p.parse().unwrap_or(0)).collect()
-}
-
-fn exe_name() -> &'static str {
-    if cfg!(windows) {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    }
-}
-
-/// Ensure `<data_dir>/bin/yt-dlp[.exe]` exists (copied from `bundled` if missing) and return it.
-///
-/// The copy is replaced by the bundled binary when it is missing, does not
-/// run, or is older than the bundled one (e.g. after an app update).
-pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf, DlError> {
-    let bin = data_dir.join("bin");
-    std::fs::create_dir_all(&bin).map_err(|e| DlError::Io(format!("{}: {e}", bin.display())))?;
-    let copy = bin.join(exe_name());
-    let stamp_file = bin.join(BUNDLED_STAMP);
-    let bundled_stamp = FileStamp::of(bundled);
-    // The app was updated and the copy is still the old bundled binary (never `yt-dlp -U`'d):
-    // replace it without running it. A copy from an older build can be broken in a way that
-    // makes it hang (build 4 on Intel Macs), and it is no newer than what it was copied from.
-    // No record (copies made before records existed) counts as "the app changed".
-    let record = CopyRecord::read(&bin);
-    let stale = match &record {
-        None => true,
-        Some(r) => !r.updated && (r.from.is_none() || r.from != bundled_stamp),
-    };
-    // Every version read here is remembered (see `ytdlp_version`), so the app's
-    // version display does not run yt-dlp again; the bundled binary's version is
-    // also kept in a stamp file, so a normal start runs yt-dlp once (the copy).
-    if copy.is_file() && !stale {
-        if let Ok(have) = ytdlp_version(&copy) {
-            match bundled_version(bundled, &stamp_file) {
-                Ok(b) if version_key(&b) > version_key(&have) => {}
-                // Copy is current, or the bundled one cannot tell us: keep the copy.
-                _ => return Ok(copy),
-            }
-        }
-    }
-    // Write to a fresh, uniquely named file next to the target and rename it
-    // over the target, so a half-written copy is never run and two callers can
-    // not write the same temp file. The app also never runs this concurrently
-    // with `update_ytdlp` (it holds its update lock).
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{}.", exe_name()))
-        .suffix(".tmp")
-        .tempfile_in(&bin)
-        .map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
-    let mut src =
-        std::fs::File::open(bundled).map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
-    std::io::copy(&mut src, tmp.as_file_mut())
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|e| DlError::Io(format!("copy yt-dlp: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| DlError::Io(format!("chmod yt-dlp: {e}")))?;
-    }
-    // On error the temp file is removed when `tmp` is dropped. The returned
-    // handle is closed right away so the file is not open for writing when run.
-    drop(
-        tmp.persist(&copy)
-            .map_err(|e| DlError::Io(format!("install yt-dlp: {}", e.error)))?,
-    );
-    let _ = CopyRecord {
-        from: bundled_stamp,
-        updated: false,
-    }
-    .write(&bin);
-    // The copy is the bundled binary: its version is the bundled one, if known.
-    forget_version(&copy);
-    if let Some(v) = FileStamp::of(bundled).and_then(|s| read_bundled_stamp(&stamp_file, &s)) {
-        remember_version(&copy, &v);
-    }
-    Ok(copy)
-}
-
-/// Run `yt-dlp -v -U` on the updatable copy; returns the new version. Its whole output goes
-/// to `activity` (not rate-limited), whether the update works or not.
-pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError> {
-    // What the copy was before, to tell a real update from "yt-dlp is up to date".
-    let before_stamp = FileStamp::of(ytdlp_copy);
-    let before_version = ytdlp_version(ytdlp_copy).ok();
-    let mut feed = Feed::unlimited(activity);
-    feed.app(format!(
-        "Updating yt-dlp (yt-dlp -U, gives up after {} s)",
-        UPDATE_TIMEOUT.as_secs()
-    ));
-    let out = run_simple(
-        ytdlp_copy,
-        &[
-            "--ignore-config",
-            "--no-cache-dir",
-            "--color",
-            "never",
-            "-v",
-            "-U",
-        ],
-        UPDATE_TIMEOUT,
-        "updating itself",
-        Some(&mut feed),
-    )?;
-    // Trust what the binary now says (read again: the file may have been
-    // replaced within the clock's resolution); fall back to the update message.
-    forget_version(ytdlp_copy);
-    let v = read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))?;
-    // From now on the copy is kept across app updates while it is newer than the bundled one.
-    // Only if `-U` really changed it: "yt-dlp is up to date" leaves the copy the bundled
-    // binary, which an app update must still replace.
-    let changed = before_version.as_deref() != Some(v.as_str())
-        || before_stamp.is_none()
-        || FileStamp::of(ytdlp_copy) != before_stamp;
-    if let Some(bin) = ytdlp_copy.parent() {
-        let record = CopyRecord::read(bin);
-        let was_updated = record.as_ref().is_some_and(|r| r.updated);
-        if changed && !was_updated {
-            let _ = CopyRecord {
-                from: record.and_then(|r| r.from),
-                updated: true,
-            }
-            .write(bin);
-        }
-    }
-    feed.app(format!("yt-dlp is now version {v}"));
-    Ok(v)
-}
-
-/// The version from "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp"
-/// or "yt-dlp is up to date (stable@2026.12.12 from yt-dlp/yt-dlp)".
-pub(crate) fn parse_update_output(out: &str) -> Option<String> {
-    out.lines()
-        .filter(|l| l.contains("Updated yt-dlp to") || l.contains("is up to date"))
-        .flat_map(|l| l.split(|c: char| c.is_whitespace() || matches!(c, '@' | '(' | ')')))
-        .find(|t| looks_like_version(t))
-        .map(str::to_string)
 }
 
 #[cfg(test)]

@@ -223,6 +223,8 @@ pub fn app_bundle(exe_dir: &Path) -> Option<PathBuf> {
 /// Where everything is, for the report.
 pub struct Places {
     pub exe_dir: PathBuf,
+    /// Tauri's resource folder, with the bundled yt-dlp folder.
+    pub resource_dir: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
     /// Whether the yt-dlp copy may be run now (not while it is being updated or replaced).
@@ -292,23 +294,20 @@ fn same_file_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Whether `p` can be written (opened for appending, nothing written).
-fn writable(p: &Path) -> bool {
-    std::fs::OpenOptions::new().append(true).open(p).is_ok()
-}
-
 /// The plain-text report. Every line is cleaned like the activity log (home as `~`, no URLs
 /// other than canonical video URLs, at most 500 characters).
 pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> String {
     let exe = |name: &str| cc_job::paths::sidecar_path(&places.exe_dir, name);
-    let bundled = exe("yt-dlp");
+    let bundle_dir = cc_job::pipeline::bundled_ytdlp_dir(&places.exe_dir, &places.resource_dir);
+    let bundled = cc_download::launcher_in(&bundle_dir);
     let ffmpeg = exe("ffmpeg");
     let ffprobe = exe("ffprobe");
     let deno = exe("deno");
-    let copy = places.data_dir.as_ref().map(|d| {
-        d.join("bin")
-            .join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
-    });
+    let active = places
+        .data_dir
+        .as_deref()
+        .and_then(cc_download::active_ytdlp);
+    let copy = active.as_ref().map(|a| a.launcher.clone());
 
     // All tools answer at the same time, so a hanging one costs at most VERSION_WAIT.
     let run =
@@ -364,8 +363,8 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
         "skipped: yt-dlp is being updated or prepared right now"
     };
     match &copy {
-        Some(c) => out.push(check_line("yt-dlp (copy)", c, c_copy.as_ref(), copy_note)),
-        None => out.push("  yt-dlp (copy): no app data folder".into()),
+        Some(c) => out.push(check_line("yt-dlp (active)", c, c_copy.as_ref(), copy_note)),
+        None => out.push("  yt-dlp (active): no version folder yet".into()),
     }
     out.push(check_line(
         "yt-dlp (bundled)",
@@ -382,40 +381,56 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
     });
     out.push(update_check_line(places.update_check.as_ref()));
     out.push(String::new());
-    match &copy {
-        Some(c) => {
-            let exists = c.is_file();
-            out.push(format!("yt-dlp copy exists: {}", yes(exists)));
-            if exists {
-                out.push(format!("yt-dlp copy writable: {}", yes(writable(c))));
-                let folder_ok = c.parent().is_some_and(|d| {
-                    tempfile::Builder::new()
-                        .prefix(".clipcutter-diag-")
-                        .tempfile_in(d)
-                        .is_ok()
-                });
-                out.push(format!("yt-dlp copy folder writable: {}", yes(folder_ok)));
+    match (&active, &places.data_dir) {
+        (Some(a), _) => {
+            out.push(format!(
+                "yt-dlp active version folder: {} (version {}, from {}, has run since it was installed: {})",
+                a.dir.display(),
+                if a.version.is_empty() { "unknown" } else { &a.version },
+                a.origin.describe(),
+                yes(a.confirmed)
+            ));
+            if let Some(p) = &a.previous {
                 out.push(format!(
-                    "yt-dlp copy same as the bundled one: {}",
-                    match same_file_contents(c, &bundled) {
-                        Ok(true) => "yes".to_string(),
-                        Ok(false) => "no (updated with yt-dlp -U, or from another build)".into(),
-                        Err(e) => format!("could not compare ({e})"),
-                    }
+                    "yt-dlp previous version folder (kept until the active one has run): {p}"
                 ));
-                if let Some(rec) = c
-                    .parent()
-                    .and_then(|d| std::fs::read_to_string(d.join(".copied-from")).ok())
-                {
-                    let state = rec.lines().nth(2).unwrap_or("?").trim().to_string();
-                    out.push(format!("yt-dlp copy record: {state}"));
-                } else {
-                    out.push("yt-dlp copy record: none".into());
-                }
-                out.push(format!("Quarantine (yt-dlp copy): {}", quarantine(c)));
             }
+            let root = cc_download::store_root(places.data_dir.as_deref().unwrap_or(Path::new("")));
+            let mut others: Vec<String> = std::fs::read_dir(&root)
+                .map(|r| {
+                    r.flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            others.sort();
+            out.push(format!(
+                "yt-dlp folders in the app data folder: {}",
+                others.join(", ")
+            ));
+            let folder_ok = tempfile::Builder::new()
+                .prefix(".clipcutter-diag-")
+                .tempfile_in(&root)
+                .is_ok();
+            out.push(format!("yt-dlp folder writable: {}", yes(folder_ok)));
+            out.push(format!(
+                "yt-dlp active launcher same as the bundled one: {}",
+                match same_file_contents(&a.launcher, &bundled) {
+                    Ok(true) => "yes".to_string(),
+                    Ok(false) => "no (an update, or from another build)".into(),
+                    Err(e) => format!("could not compare ({e})"),
+                }
+            ));
+            out.push(format!(
+                "Quarantine (active yt-dlp): {}",
+                quarantine(&a.launcher)
+            ));
         }
-        None => out.push("yt-dlp copy: no app data folder".into()),
+        (None, Some(_)) => {
+            out.push("yt-dlp active version folder: none (runs the bundled copy)".into())
+        }
+        (None, None) => out.push("yt-dlp copy: no app data folder".into()),
     }
     out.push(format!(
         "Quarantine (bundled yt-dlp): {}",
@@ -479,14 +494,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let exe_dir = d.path().join("app");
         let data = d.path().join("data");
+        let res = d.path().join("res");
+        let bundle = res.join(cc_download::BUNDLE_DIR);
         std::fs::create_dir_all(&exe_dir).unwrap();
-        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::create_dir_all(bundle.join("_internal")).unwrap();
         let tool = |p: &Path, out: &str| {
             std::fs::write(p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        tool(&exe_dir.join("yt-dlp"), "2026.12.12");
-        tool(&data.join("bin/yt-dlp"), "2026.12.12");
+        tool(&cc_download::launcher_in(&bundle), "2026.12.12");
+        std::fs::write(
+            bundle.join("clipcutter-bundle.json"),
+            r#"{"version":"2026.12.12","sha256":"aa"}"#,
+        )
+        .unwrap();
+        cc_download::ensure_updatable_copy(&bundle, &data).unwrap();
         tool(&exe_dir.join("ffmpeg"), "ffmpeg version 7.1");
         std::fs::write(
             exe_dir.join("ffprobe"),
@@ -504,6 +526,7 @@ mod tests {
         let r = report(
             &Places {
                 exe_dir: exe_dir.clone(),
+                resource_dir: res.clone(),
                 data_dir: Some(data.clone()),
                 log_dir: None,
                 may_run_copy: true,
@@ -514,7 +537,7 @@ mod tests {
         );
         assert!(r.contains("App: ClipCutter 0.1.0"), "{r}");
         assert!(
-            r.contains("yt-dlp (copy): ") && r.contains("-> 2026.12.12 (answered in"),
+            r.contains("yt-dlp (active): ") && r.contains("-> 2026.12.12 (answered in"),
             "{r}"
         );
         assert!(
@@ -523,10 +546,18 @@ mod tests {
         );
         assert!(r.contains("ffprobe: ") && r.contains("FAILED after"), "{r}");
         assert!(r.contains("deno: not bundled"), "{r}");
-        assert!(r.contains("yt-dlp copy exists: yes"), "{r}");
+        assert!(
+            r.contains("yt-dlp active version folder: ")
+                && r.contains("2026.12.12 (version 2026.12.12, from the app bundle, has run since it was installed: yes)"),
+            "{r}"
+        );
+        assert!(
+            r.contains("yt-dlp folders in the app data folder: 2026.12.12\n"),
+            "{r}"
+        );
         assert!(r.contains("yt-dlp latest release: not checked yet"), "{r}");
         assert!(
-            r.contains("yt-dlp copy same as the bundled one: yes"),
+            r.contains("yt-dlp active launcher same as the bundled one: yes"),
             "{r}"
         );
         assert!(r.contains("Last 100 log lines:\nline 50 <url>\n"), "{r}");
@@ -536,6 +567,7 @@ mod tests {
         let r = report(
             &Places {
                 exe_dir,
+                resource_dir: res,
                 data_dir: Some(data),
                 log_dir: None,
                 may_run_copy: false,

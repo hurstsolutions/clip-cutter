@@ -108,6 +108,9 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm audit --audit-level=high
       - run: npm test
+      - name: Test scripts/fetch-sidecars.mjs (zip safety rules)
+        working-directory: .
+        run: node --test scripts/fetch-sidecars.test.mjs
       - run: npm run build
 
   build:

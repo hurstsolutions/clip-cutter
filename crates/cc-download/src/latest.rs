@@ -17,7 +17,7 @@ pub const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 /// The version of the latest stable yt-dlp release, e.g. `2026.12.12`. Blocks for at most
 /// [`CHECK_TIMEOUT`]. Any failure (offline, rate-limited, bad answer) is a [`DlError::Network`].
 pub fn latest_ytdlp_version() -> Result<String, DlError> {
-    let agent = agent();
+    let agent = agent(CHECK_TIMEOUT, "application/vnd.github+json");
     let mut resp = agent
         .get(LATEST_RELEASE_URL)
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -39,8 +39,9 @@ pub fn latest_ytdlp_version() -> Result<String, DlError> {
 
 // ring's provider is deprecated only for lacking post-quantum key exchange; it builds on every
 // target without cmake or nasm, and nothing secret travels over this connection.
+/// No redirects are followed (callers check each one), https only, the given total time.
 #[allow(deprecated)]
-fn agent() -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration, accept: &str) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         // The system's trust store (Keychain, Windows certificate store), so a company proxy or
@@ -49,12 +50,13 @@ fn agent() -> ureq::Agent {
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
     ureq::Agent::config_builder()
-        .timeout_global(Some(CHECK_TIMEOUT))
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(15)))
         .max_redirects(0)
         .https_only(true)
         .http_status_as_error(false)
         .user_agent(format!("ClipCutter/{}", env!("CARGO_PKG_VERSION")))
-        .accept("application/vnd.github+json")
+        .accept(accept)
         .tls_config(tls)
         .build()
         .new_agent()

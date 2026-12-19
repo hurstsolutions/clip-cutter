@@ -534,38 +534,9 @@ fn download_needs_existing_work_dir() {
 }
 
 #[test]
-fn version_and_update() {
+fn version_of_a_good_and_a_broken_build() {
     let f = Fake::new("info_ok");
     assert_eq!(ytdlp_version(&f.exe).unwrap(), "2026.01.01");
-    let mut lines = Vec::new();
-    assert_eq!(
-        update_ytdlp(&f.exe, &mut |l| lines.push(l)).unwrap(),
-        "2026.12.12"
-    );
-    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    for want in [
-        "Current version: stable@2026.01.01 from yt-dlp/yt-dlp",
-        "Updating to stable@2026.12.12 from yt-dlp/yt-dlp ...",
-        "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp",
-        "yt-dlp is now version 2026.12.12",
-    ] {
-        assert!(texts.contains(&want), "{want} not in {texts:#?}");
-    }
-    assert_eq!(ytdlp_version(&f.exe).unwrap(), "2026.12.12");
-    let all = std::fs::read_to_string(f.dir.path().join("argv.txt.all")).unwrap();
-    assert!(all.lines().any(|a| a == "-U"));
-
-    let f = Fake::new("update_fail");
-    let mut lines = Vec::new();
-    let e = update_ytdlp(&f.exe, &mut |l| lines.push(l)).unwrap_err();
-    assert!(matches!(e.base(), DlError::Ytdlp(_)), "{e:?}");
-    // The whole `yt-dlp -U` output is logged, also on failure.
-    assert!(lines
-        .iter()
-        .any(|l| l.text.contains("Unable to obtain version info")));
-    assert!(lines
-        .iter()
-        .any(|l| l.text.contains("[debug] Fetching release info: <url>")));
     let f = Fake::new("broken");
     assert!(ytdlp_version(&f.exe).is_err());
 }
@@ -588,159 +559,6 @@ fn version_check_times_a_tool() {
     assert!(v.result.unwrap_err().contains("could not start deno"));
 }
 
-/// A copy that hangs when run and records that it was run in `marker`.
-fn hanging_copy(copy: &Path, marker: &Path) {
-    std::fs::write(
-        copy,
-        format!("#!/bin/sh\n: > '{}'\nsleep 60\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// Build 4's copies (no record, same version as the bundled binary, hanging on Intel Macs)
-/// are replaced on the first start of a newer build without being run.
-#[test]
-fn copy_without_record_is_replaced_without_running_it() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.12.12");
-    let bin = data.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let copy = bin.join("yt-dlp");
-    let marker = data.path().join("ran");
-    hanging_copy(&copy, &marker);
-    let t = Instant::now();
-    assert_eq!(
-        ensure_updatable_copy(&bundled.exe, data.path()).unwrap(),
-        copy
-    );
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    assert!(!marker.exists(), "the old copy was run");
-    assert_eq!(
-        std::fs::read(&copy).unwrap(),
-        std::fs::read(&bundled.exe).unwrap()
-    );
-    let rec = std::fs::read_to_string(bin.join(".copied-from")).unwrap();
-    assert!(rec.ends_with("copied\n"), "{rec}");
-}
-
-#[test]
-fn copy_is_kept_while_the_bundled_binary_is_unchanged() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.12.12");
-    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    let mut body = std::fs::read(&copy).unwrap();
-    body.extend_from_slice(b"\n# still the copy\n");
-    std::fs::write(&copy, &body).unwrap();
-    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert_eq!(std::fs::read(&copy).unwrap(), body, "copy was replaced");
-}
-
-#[test]
-fn app_update_replaces_a_copy_that_was_never_updated() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.12.12");
-    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    let marker = data.path().join("ran");
-    hanging_copy(&copy, &marker);
-    // A new app build: same version, different file.
-    let mut body = std::fs::read(&bundled.exe).unwrap();
-    body.extend_from_slice(b"\n# build 5\n");
-    std::fs::write(&bundled.exe, &body).unwrap();
-    let t = Instant::now();
-    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(10));
-    assert!(!marker.exists(), "the old copy was run");
-    assert_eq!(std::fs::read(&copy).unwrap(), body);
-}
-
-#[test]
-fn app_update_keeps_a_copy_updated_with_dash_u_if_newer() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.01.01");
-    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert_eq!(
-        update_ytdlp(&copy, &mut activity::discard).unwrap(),
-        "2026.12.12"
-    );
-    let rec = std::fs::read_to_string(data.path().join("bin/.copied-from")).unwrap();
-    assert!(rec.ends_with("updated\n"), "{rec}");
-    let copied = std::fs::read(&copy).unwrap();
-    // New app build with an older yt-dlp than the updated copy: the copy stays.
-    let older = Fake::with_version("info_ok", "2026.06.01");
-    ensure_updatable_copy(&older.exe, data.path()).unwrap();
-    assert_eq!(std::fs::read(&copy).unwrap(), copied);
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12");
-    // ... and a newer one replaces it (today's version comparison).
-    let newer = Fake::with_version("info_ok", "2027.01.01");
-    ensure_updatable_copy(&newer.exe, data.path()).unwrap();
-    std::fs::remove_file(format!("{}.version", copy.display())).ok();
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2027.01.01");
-}
-
-#[test]
-fn dash_u_with_nothing_newer_does_not_mark_the_copy_updated() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("update_none", "2026.12.12");
-    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    let record = data.path().join("bin/.copied-from");
-    let before = std::fs::read_to_string(&record).unwrap();
-    assert!(!before.ends_with("updated\n"), "{before}");
-    assert_eq!(
-        update_ytdlp(&copy, &mut activity::discard).unwrap(),
-        "2026.12.12"
-    );
-    assert_eq!(std::fs::read_to_string(&record).unwrap(), before);
-    // So a new app build (same version, another file) still replaces the copy.
-    let mut body = std::fs::read(&bundled.exe).unwrap();
-    body.extend_from_slice(b"\n# build 6\n");
-    std::fs::write(&bundled.exe, &body).unwrap();
-    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert_eq!(std::fs::read(&copy).unwrap(), body);
-}
-
-#[test]
-fn updatable_copy_lifecycle() {
-    let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.01.01");
-
-    // Missing: copied, executable.
-    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert_eq!(copy, data.path().join("bin").join("yt-dlp"));
-    let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755);
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
-
-    // Updated copy is newer than bundled: kept.
-    assert_eq!(
-        update_ytdlp(&copy, &mut activity::discard).unwrap(),
-        "2026.12.12"
-    );
-    assert_eq!(
-        ensure_updatable_copy(&bundled.exe, data.path()).unwrap(),
-        copy
-    );
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12");
-
-    // Newer app bundle than the copy: re-copied.
-    std::fs::remove_file(copy.with_extension("version")).ok();
-    std::fs::write(format!("{}.version", copy.display()), "2026.02.01\n").unwrap();
-    // Versions are remembered per binary (size + mtime): make the copy a
-    // different file, as a real older copy would be.
-    let mut body = std::fs::read(&copy).unwrap();
-    body.extend_from_slice(b"\n# older copy\n");
-    std::fs::write(&copy, body).unwrap();
-    let newer = Fake::with_version("info_ok", "2026.06.01");
-    ensure_updatable_copy(&newer.exe, data.path()).unwrap();
-    std::fs::remove_file(format!("{}.version", copy.display())).unwrap();
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.06.01");
-
-    // Broken copy: replaced.
-    std::fs::write(&copy, "#!/bin/sh\nexit 1\n").unwrap();
-    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
-}
-
 #[test]
 fn info_and_version_use_a_private_temp_folder_that_is_removed() {
     let f = Fake::new("info_ok");
@@ -758,27 +576,225 @@ fn info_and_version_use_a_private_temp_folder_that_is_removed() {
     assert!(!tmp2.exists());
 }
 
+/// A script that hangs when run and records that it was run in `marker`.
+fn hanging(path: &Path, marker: &Path) {
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\n: > '{}'\nsleep 60\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A bundled onedir folder: the fake as launcher, `_internal/`, and the manifest
+/// fetch-sidecars.mjs writes (`zip_sha` identifies the build).
+struct Bundle {
+    _fake: Fake,
+    dir: PathBuf,
+}
+
+fn bundle(version: &str, zip_sha: &str) -> Bundle {
+    let fake = Fake::with_version("info_ok", version);
+    let dir = fake.dir.path().join("yt-dlp-onedir");
+    std::fs::create_dir_all(dir.join("_internal")).unwrap();
+    std::fs::write(dir.join("_internal/base_library.zip"), "lib").unwrap();
+    std::fs::copy(&fake.exe, launcher_in(&dir)).unwrap();
+    std::fs::write(
+        dir.join("clipcutter-bundle.json"),
+        format!(
+            r#"{{"version":"{version}","asset":"x.zip","sha256":"{zip_sha}","launcher":"{}"}}"#,
+            launcher_name()
+        ),
+    )
+    .unwrap();
+    Bundle { _fake: fake, dir }
+}
+
+fn record(data: &Path) -> serde_json::Value {
+    let t = std::fs::read_to_string(data.join("yt-dlp/active.json")).unwrap();
+    serde_json::from_str(&t).unwrap()
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The single-file copy of earlier builds (which hung on Intel Macs) is removed on the
+/// first start without being run, and the bundled folder is copied in its place.
+#[test]
+fn first_start_copies_the_bundle_and_removes_the_old_single_file_copy() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.12.12", "aa");
+    let bin = data.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = data.path().join("ran");
+    hanging(&bin.join("yt-dlp"), &marker);
+    std::fs::write(bin.join(".copied-from"), "1\n2\ncopied\n").unwrap();
+    std::fs::write(bin.join(".bundled-yt-dlp-version"), "1\n2\n2026.12.12\n").unwrap();
+    let t = Instant::now();
+    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(!marker.exists(), "the old copy was run");
+    assert!(!bin.exists());
+    let dir = data.path().join("yt-dlp/2026.12.12");
+    assert_eq!(copy, launcher_in(&dir));
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(launcher_in(&b.dir)).unwrap()
+    );
+    assert!(dir.join("_internal/base_library.zip").is_file());
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    let r = record(data.path());
+    assert_eq!(r["active"]["folder"], "2026.12.12");
+    assert_eq!(r["active"]["origin"], "bundle");
+    assert_eq!(r["active"]["bundle_id"], "sha256:aa");
+    assert_eq!(r["confirmed"], true);
+    let a = active_ytdlp(data.path()).unwrap();
+    assert_eq!(a.origin, Origin::Bundle);
+    assert_eq!(a.version, "2026.12.12");
+    assert_eq!(
+        entries(&data.path().join("yt-dlp")),
+        [".lock", "2026.12.12", "active.json"]
+    );
+}
+
+#[test]
+fn the_copy_is_kept_while_the_bundle_is_unchanged() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.12.12", "aa");
+    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let marker = copy.parent().unwrap().join("_internal/still-mine");
+    std::fs::write(&marker, "x").unwrap();
+    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), copy);
+    assert!(marker.exists(), "the folder was replaced");
+}
+
+/// An app update with another bundled build replaces a copy from the bundle without
+/// running the old one, even for the same version (a rebuilt bundle).
+#[test]
+fn an_app_update_replaces_a_copy_from_the_bundle() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.12.12", "aa");
+    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let marker = data.path().join("ran");
+    hanging(&copy, &marker);
+    let b2 = bundle("2026.12.12", "bb");
+    let t = Instant::now();
+    let new = ensure_updatable_copy(&b2.dir, data.path()).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(!marker.exists(), "the old copy was run");
+    assert_eq!(new, launcher_in(&data.path().join("yt-dlp/2026.12.12-2")));
+    assert_eq!(record(data.path())["active"]["bundle_id"], "sha256:bb");
+    // The old folder went once the new one had run.
+    assert_eq!(
+        entries(&data.path().join("yt-dlp")),
+        [".lock", "2026.12.12-2", "active.json"]
+    );
+}
+
+/// Make the active folder look like it came from "Update yt-dlp".
+fn mark_updated(data: &Path, version: &str) -> PathBuf {
+    let root = data.join("yt-dlp");
+    let dir = root.join(version);
+    std::fs::create_dir_all(dir.join("_internal")).unwrap();
+    let f = Fake::with_version("info_ok", version);
+    std::fs::copy(&f.exe, launcher_in(&dir)).unwrap();
+    // The fake logs into its own folder: keep it for the rest of the test.
+    std::mem::forget(f);
+    let mut r = record(data);
+    r["previous"] = r["active"].clone();
+    r["active"] = serde_json::json!({"folder": version, "version": version, "origin": "update"});
+    r["confirmed"] = serde_json::json!(false);
+    std::fs::write(root.join("active.json"), r.to_string()).unwrap();
+    launcher_in(&dir)
+}
+
+#[test]
+fn an_updated_copy_stays_unless_the_bundle_is_newer() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.01.01", "aa");
+    ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let updated = mark_updated(data.path(), "2026.12.12");
+    // Next start: the update runs once, then the bundle copy (previous) is removed.
+    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), updated);
+    assert_eq!(record(data.path())["confirmed"], true);
+    assert!(!data.path().join("yt-dlp/2026.01.01").exists());
+    // An app build with an older yt-dlp keeps the update ...
+    let older = bundle("2026.06.01", "bb");
+    assert_eq!(
+        ensure_updatable_copy(&older.dir, data.path()).unwrap(),
+        updated
+    );
+    assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Update);
+    // ... a newer one replaces it.
+    let newer = bundle("2027.01.01", "cc");
+    let copy = ensure_updatable_copy(&newer.dir, data.path()).unwrap();
+    assert_eq!(copy, launcher_in(&data.path().join("yt-dlp/2027.01.01")));
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2027.01.01");
+    assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Bundle);
+}
+
+/// A new folder that does not run: back to the previous one (the newest good one).
+#[test]
+fn a_broken_update_falls_back_to_the_previous_folder() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.01.01", "aa");
+    let good = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let bad = mark_updated(data.path(), "2026.12.12");
+    std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), good);
+    let r = record(data.path());
+    assert_eq!(r["active"]["folder"], "2026.01.01");
+    assert_eq!(r["confirmed"], true);
+    assert!(!data.path().join("yt-dlp/2026.12.12").exists());
+    // A broken active folder with nothing to go back to: a fresh copy of the bundle.
+    std::fs::write(&good, "#!/bin/sh\nexit 1\n").unwrap();
+    let fresh = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    assert_eq!(ytdlp_version(&fresh).unwrap(), "2026.01.01");
+    assert_ne!(fresh, good);
+    // An app update whose bundled build does not run: the working folder stays.
+    let broken = bundle("2026.02.02", "dd");
+    std::fs::write(launcher_in(&broken.dir), "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(
+        ensure_updatable_copy(&broken.dir, data.path()).unwrap(),
+        fresh
+    );
+    // Nothing that runs at all is an error (the app then runs the bundled one directly).
+    let empty = tempfile::tempdir().unwrap();
+    assert!(ensure_updatable_copy(&broken.dir, empty.path()).is_err());
+}
+
+#[test]
+fn missing_bundle_is_an_error() {
+    let data = tempfile::tempdir().unwrap();
+    assert!(ensure_updatable_copy(Path::new("/nonexistent/yt-dlp-onedir"), data.path()).is_err());
+}
+
 #[test]
 fn updatable_copy_concurrent_and_no_temp_leftovers() {
     let data = tempfile::tempdir().unwrap();
-    let bundled = Fake::with_version("info_ok", "2026.01.01");
-    let copy = data.path().join("bin").join("yt-dlp");
+    let b = bundle("2026.01.01", "aa");
+    let want = launcher_in(&data.path().join("yt-dlp/2026.01.01"));
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..6)
-            .map(|_| s.spawn(|| ensure_updatable_copy(&bundled.exe, data.path())))
+            .map(|_| s.spawn(|| ensure_updatable_copy(&b.dir, data.path())))
             .collect();
         for h in hs {
-            assert_eq!(h.join().unwrap().unwrap(), copy);
+            assert_eq!(h.join().unwrap().unwrap(), want);
         }
     });
-    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
-    let names: Vec<String> = std::fs::read_dir(data.path().join("bin"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        // The bundled binary's version stamp and the copy record are not leftovers.
-        .filter(|n| n != ".bundled-yt-dlp-version" && n != ".copied-from")
-        .collect();
-    assert_eq!(names, ["yt-dlp"], "temp files left: {names:?}");
+    assert_eq!(ytdlp_version(&want).unwrap(), "2026.01.01");
+    assert_eq!(
+        entries(&data.path().join("yt-dlp")),
+        [".lock", "2026.01.01", "active.json"],
+        "temp files left"
+    );
 }
 
 /// The info JSON the fake look-up prints, as the app keeps it.
