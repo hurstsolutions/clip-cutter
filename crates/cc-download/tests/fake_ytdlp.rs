@@ -300,6 +300,17 @@ fn download_ok_with_progress() {
         ),
         (Some(1000), Some(250.0), Some(2.0), 1, 2)
     );
+    // QA build 5: once merging, the last stream's numbers are gone and the step stays
+    // "Merging" (it went back to "Downloading audio (2 of 2)" with stale numbers).
+    let merge_at = msgs.iter().position(|m| m.starts_with("Merging")).unwrap();
+    for p in &steps[merge_at..] {
+        assert!(p.merging, "{msgs:#?}");
+        assert_eq!(
+            (p.downloaded_bytes, p.total_bytes, p.speed_bps, p.eta_secs),
+            (None, None, None, None)
+        );
+    }
+    assert_eq!(steps.last().unwrap().fraction, 1.0);
     assert!(lines
         .iter()
         .any(|l| l.progress && l.text.starts_with("Downloading video")));
