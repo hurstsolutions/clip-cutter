@@ -14,6 +14,24 @@ export interface ProgressEvent {
   outputs: string[];
   /** Raw technical text for an error (stderr tail etc.); shown collapsed. */
   details?: string | null;
+  /** Download stage only; any of these may be missing. */
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+  speedBps?: number | null;
+  etaSecs?: number | null;
+}
+
+export type ActivityLevel = "info" | "warn" | "error" | "debug";
+
+/** Payload of the `activity` event (docs/DESIGN.md, "Activity log"). */
+export interface ActivityEvent {
+  /** null for work outside a job (video info, yt-dlp update, startup checks). */
+  jobId: number | null;
+  /** Milliseconds since 1970 (UTC). */
+  at: number;
+  level: ActivityLevel;
+  source: string;
+  text: string;
 }
 
 export interface JobRequest {
@@ -170,6 +188,8 @@ export function formatProgress(ev: ProgressEvent): ProgressView {
   if (ev.stage === "process" && ev.clip && ev.clipCount && ev.clipCount > 1) {
     stageText = `Processing clip ${ev.clip} of ${ev.clipCount}`;
   }
+  // Rust names the current step in plain words; prefer it while running.
+  if (!isFinal(ev.stage) && ev.message?.trim()) stageText = stepFromMessage(ev);
   if (ev.stage === "error" && ev.message) stageText = `Failed: ${ev.message}`;
   else if (isFinal(ev.stage) && ev.message) stageText = ev.message;
   return { value, percentText: `${Math.floor(value)}%`, stageText };
@@ -206,15 +226,16 @@ export interface Controls {
 
 export function controlStates(s: UiState, f: Pick<FormValues, "fadeIn" | "fadeOut" | "between">): Controls {
   const busy = s.running || s.updating;
+  // Loading info and updating yt-dlp both run yt-dlp: one at a time.
   const rangesOk = s.rangesText.trim() === "" || (s.ranges !== null && s.ranges.ok);
   return {
-    load: !s.loading && !s.running,
+    load: !s.loading && !s.running && !s.updating,
     start: !busy && !s.loading && s.video !== null && rangesOk && s.outputDir.trim() !== "",
     cancel: s.running && !s.cancelling,
     between: !s.running && s.mode === "joined",
     dissolve: !s.running && usesDissolve({ mode: s.mode, ...f }),
     changeFolder: !s.running,
-    update: !busy,
+    update: !busy && !s.loading,
     inputs: !s.running,
   };
 }
@@ -273,4 +294,167 @@ export class JobTracker {
     }
     return true;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Status while something runs: step, elapsed time, stalls, download numbers.
+
+/** Seconds without any output after which the status says it is still waiting. */
+export const STALL_SECS = 20;
+
+const hasNum = (n: number | null | undefined): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+function hasDownloadFields(ev: ProgressEvent): boolean {
+  return [ev.downloadedBytes, ev.totalBytes, ev.speedBps, ev.etaSecs].some(hasNum);
+}
+
+/**
+ * The step without the numbers: "Downloading video (1 of 2): 45 MB of 120 MB, ..."
+ * becomes "Downloading video (1 of 2)" when the numbers are also sent as fields
+ * (they are shown on their own line, and the step line is announced to screen
+ * readers, so it should not change every two seconds).
+ */
+export function stepFromMessage(ev: ProgressEvent): string {
+  const msg = ev.message.trim();
+  if (!hasDownloadFields(ev)) return msg;
+  const m = /^(.*?):\s+\d/.exec(msg);
+  return m && m[1].trim() ? m[1].trim() : msg;
+}
+
+/** Decimal units, as Finder and Explorer show sizes: 45 MB, 1.2 GB. */
+export function formatBytes(n: number | null | undefined): string {
+  if (!hasNum(n)) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000;
+    i++;
+  }
+  if (i === 0) return `${Math.round(v)} B`;
+  // one decimal below 10 (3.1 MB), whole numbers above (45 MB)
+  const txt = v < 10 ? v.toFixed(1).replace(/\.0$/, "") : String(Math.round(v));
+  return `${txt} ${units[i]}`;
+}
+
+export function formatSpeed(bps: number | null | undefined): string {
+  if (!hasNum(bps)) return "";
+  return `${formatBytes(bps)}/s`;
+}
+
+/** "5 s", "2 min 5 s", "1 h 4 min". */
+export function formatSecs(secs: number): string {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return `${s} s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return m ? `${h} h ${m} min` : `${h} h`;
+  return r ? `${m} min ${r} s` : `${m} min`;
+}
+
+export function formatEta(secs: number | null | undefined): string {
+  if (!hasNum(secs)) return "";
+  return `about ${formatSecs(secs)} left`;
+}
+
+/** "45 MB of 120 MB · 3.1 MB/s · about 25 s left"; parts that are missing are left out. */
+export function downloadLine(ev: ProgressEvent): string {
+  const parts: string[] = [];
+  const got = formatBytes(ev.downloadedBytes);
+  const total = formatBytes(ev.totalBytes);
+  if (got && total) parts.push(`${got} of ${total}`);
+  else if (got) parts.push(`${got} so far`);
+  else if (total) parts.push(`${total} in total`);
+  const speed = formatSpeed(ev.speedBps);
+  if (speed) parts.push(speed);
+  const eta = formatEta(ev.etaSecs);
+  if (eta) parts.push(eta);
+  return parts.join(" · ");
+}
+
+/** Elapsed counter: 0:05, 12:34, 1:02:03. */
+export function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+
+export interface BusyTimes {
+  startedAt: number;
+  /** Last time anything was heard (activity line or progress event). */
+  lastHeardAt: number;
+  now: number;
+  /** Who we are waiting for, e.g. "yt-dlp". */
+  waitingFor: string;
+}
+
+/** "Elapsed 0:25", plus "Still waiting for yt-dlp — no output for 25 s" after STALL_SECS of silence. */
+export function busyMeta(t: BusyTimes): { elapsed: string; stall: string } {
+  const elapsed = `Elapsed ${formatElapsed(t.now - t.startedAt)}`;
+  const quiet = Math.floor((t.now - Math.max(t.startedAt, t.lastHeardAt)) / 1000);
+  const stall = quiet >= STALL_SECS ? `Still waiting for ${t.waitingFor} — no output for ${formatSecs(quiet)}` : "";
+  return { elapsed, stall };
+}
+
+/** Which tool a job is waiting on in each stage, for the stall text. */
+export function toolForStage(stage: Stage): string {
+  switch (stage) {
+    case "probe":
+      return "ffprobe";
+    case "process":
+      return "ffmpeg";
+    default:
+      return "yt-dlp";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Activity log buffer.
+
+export const ACTIVITY_CAP = 1000;
+
+/** Local time of day, 24 h: "14:03:09". */
+export function formatClock(at: number): string {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return "--:--:--";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/** One line for copying: "14:03:09 yt-dlp text" (warn/error/debug marked). */
+export function activityLineText(ev: ActivityEvent): string {
+  const lvl = ev.level === "info" ? "" : ` ${ev.level}`;
+  return `${formatClock(ev.at)} ${ev.source}${lvl}: ${ev.text}`;
+}
+
+export function isShown(ev: ActivityEvent, showDebug: boolean): boolean {
+  return showDebug || ev.level !== "debug";
+}
+
+/** Keeps the newest `cap` activity lines. */
+export class ActivityBuffer {
+  private items: ActivityEvent[] = [];
+  constructor(readonly cap = ACTIVITY_CAP) {}
+
+  /** Adds a line; returns the line dropped to stay under the cap, if any. */
+  push(ev: ActivityEvent): ActivityEvent | null {
+    this.items.push(ev);
+    return this.items.length > this.cap ? (this.items.shift() ?? null) : null;
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  visible(showDebug: boolean): ActivityEvent[] {
+    return this.items.filter((e) => isShown(e, showDebug));
+  }
+}
+
+/** Whether a scrolled box is at (or within a few pixels of) its bottom. */
+export function isAtBottom(scrollTop: number, scrollHeight: number, clientHeight: number, slack = 8): boolean {
+  return scrollHeight - scrollTop - clientHeight <= slack;
 }

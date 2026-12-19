@@ -1,7 +1,7 @@
 // Thin wrappers over the Tauri commands in src-tauri/src/lib.rs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { JobRequest, ProgressEvent, RangesCheck, VideoInfo } from "./logic";
+import type { ActivityEvent, JobRequest, ProgressEvent, RangesCheck, VideoInfo } from "./logic";
 
 export interface ToolVersions {
   ytDlp: string | null;
@@ -21,6 +21,13 @@ export const api = {
   updateYtdlp: () => invoke<string>("update_ytdlp"),
   onProgress: (cb: (ev: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("job-progress", (e) => cb(e.payload)),
+  onActivity: (cb: (ev: ActivityEvent) => void): Promise<UnlistenFn> =>
+    listen<ActivityEvent>("activity", (e) => cb(e.payload)),
+  /** Last 200 KB of the log file. */
+  readLog: () => invoke<string>("read_log"),
+  openLogFolder: () => invoke<void>("open_log_folder"),
+  /** Plain-text report for a bug report. */
+  diagnostics: () => invoke<string>("diagnostics"),
 };
 
 export type Api = typeof api;

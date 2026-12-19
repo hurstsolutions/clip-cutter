@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACTIVITY_CAP,
+  ActivityBuffer,
   JobTracker,
+  activityLineText,
+  busyMeta,
+  downloadLine,
+  formatBytes,
+  formatClock,
+  formatElapsed,
+  formatEta,
+  formatSecs,
+  formatSpeed,
+  isAtBottom,
+  stepFromMessage,
+  toolForStage,
+  type ActivityEvent,
   buildRequest,
   controlStates,
   fileName,
@@ -243,5 +258,130 @@ describe("JobTracker", () => {
     t.abort();
     expect(t.active).toBe(false);
     expect(t.accept(ev())).toBe(false);
+  });
+});
+
+describe("download line", () => {
+  it("formats bytes in decimal units", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(999)).toBe("999 B");
+    expect(formatBytes(1500)).toBe("1.5 KB");
+    expect(formatBytes(45_000_000)).toBe("45 MB");
+    expect(formatBytes(3_100_000)).toBe("3.1 MB");
+    expect(formatBytes(5_000_000)).toBe("5 MB");
+    expect(formatBytes(1_230_000_000)).toBe("1.2 GB");
+    expect(formatBytes(120_400_000)).toBe("120 MB");
+    expect(formatBytes(null)).toBe("");
+    expect(formatBytes(undefined)).toBe("");
+    expect(formatBytes(-1)).toBe("");
+    expect(formatBytes(Number.NaN)).toBe("");
+  });
+
+  it("formats speed and time left", () => {
+    expect(formatSpeed(3_100_000)).toBe("3.1 MB/s");
+    expect(formatSpeed(null)).toBe("");
+    expect(formatEta(25)).toBe("about 25 s left");
+    expect(formatEta(125)).toBe("about 2 min 5 s left");
+    expect(formatEta(3840)).toBe("about 1 h 4 min left");
+    expect(formatEta(undefined)).toBe("");
+    expect(formatSecs(60)).toBe("1 min");
+    expect(formatSecs(7200)).toBe("2 h");
+  });
+
+  it("joins what is there", () => {
+    const full = ev({ downloadedBytes: 45e6, totalBytes: 120e6, speedBps: 3.1e6, etaSecs: 25 });
+    expect(downloadLine(full)).toBe("45 MB of 120 MB · 3.1 MB/s · about 25 s left");
+    expect(downloadLine(ev({ downloadedBytes: 45e6 }))).toBe("45 MB so far");
+    expect(downloadLine(ev({ totalBytes: 1.2e9, etaSecs: 90 }))).toBe("1.2 GB in total · about 1 min 30 s left");
+    expect(downloadLine(ev({ speedBps: 800_000, totalBytes: null }))).toBe("800 KB/s");
+    expect(downloadLine(ev())).toBe("");
+  });
+
+  it("takes the numbers out of the step when they come as fields", () => {
+    const msg = "Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s, about 25 s left";
+    expect(stepFromMessage(ev({ message: msg, downloadedBytes: 45e6 }))).toBe("Downloading video (1 of 2)");
+    expect(stepFromMessage(ev({ message: msg }))).toBe(msg);
+    expect(stepFromMessage(ev({ message: "Joining the clips", speedBps: 1 }))).toBe("Joining the clips");
+    expect(formatProgress(ev({ stage: "process", message: "Making the dissolve between clips 1 and 2" })).stageText).toBe(
+      "Making the dissolve between clips 1 and 2",
+    );
+    expect(formatProgress(ev({ stage: "download", message: "" })).stageText).toBe("Downloading");
+  });
+});
+
+describe("elapsed and stall text", () => {
+  it("formats the elapsed counter", () => {
+    expect(formatElapsed(0)).toBe("0:00");
+    expect(formatElapsed(5_999)).toBe("0:05");
+    expect(formatElapsed(754_000)).toBe("12:34");
+    expect(formatElapsed(3_723_000)).toBe("1:02:03");
+    expect(formatElapsed(-5)).toBe("0:00");
+  });
+
+  it("says plainly when nothing has been heard for 20 s", () => {
+    const t = { startedAt: 0, lastHeardAt: 0, waitingFor: "yt-dlp" };
+    expect(busyMeta({ ...t, now: 19_999 })).toEqual({ elapsed: "Elapsed 0:19", stall: "" });
+    expect(busyMeta({ ...t, now: 20_000 }).stall).toBe("Still waiting for yt-dlp — no output for 20 s");
+    expect(busyMeta({ ...t, lastHeardAt: 5_000, now: 30_000 })).toEqual({
+      elapsed: "Elapsed 0:30",
+      stall: "Still waiting for yt-dlp — no output for 25 s",
+    });
+    expect(busyMeta({ ...t, lastHeardAt: 25_000, now: 30_000 }).stall).toBe("");
+    expect(busyMeta({ ...t, waitingFor: "ffmpeg", now: 150_000 }).stall).toBe(
+      "Still waiting for ffmpeg — no output for 2 min 30 s",
+    );
+  });
+
+  it("names the tool for each stage", () => {
+    expect(toolForStage("info")).toBe("yt-dlp");
+    expect(toolForStage("download")).toBe("yt-dlp");
+    expect(toolForStage("probe")).toBe("ffprobe");
+    expect(toolForStage("process")).toBe("ffmpeg");
+  });
+});
+
+describe("activity buffer", () => {
+  const a = (o: Partial<ActivityEvent> = {}): ActivityEvent => ({
+    jobId: null,
+    at: 0,
+    level: "info",
+    source: "app",
+    text: "x",
+    ...o,
+  });
+
+  it("keeps the newest lines up to the cap", () => {
+    const b = new ActivityBuffer(3);
+    expect(b.push(a({ text: "1" }))).toBeNull();
+    b.push(a({ text: "2" }));
+    b.push(a({ text: "3" }));
+    expect(b.push(a({ text: "4" }))?.text).toBe("1");
+    expect(b.size).toBe(3);
+    expect(b.visible(true).map((e) => e.text)).toEqual(["2", "3", "4"]);
+    expect(new ActivityBuffer().cap).toBe(ACTIVITY_CAP);
+    expect(ACTIVITY_CAP).toBe(1000);
+  });
+
+  it("hides debug lines unless asked", () => {
+    const b = new ActivityBuffer();
+    b.push(a({ text: "step" }));
+    b.push(a({ level: "debug", text: "[debug] x" }));
+    b.push(a({ level: "warn", text: "slow" }));
+    expect(b.visible(false).map((e) => e.text)).toEqual(["step", "slow"]);
+    expect(b.visible(true).length).toBe(3);
+  });
+
+  it("formats lines and the clock", () => {
+    const at = new Date(2026, 11, 19, 9, 5, 7).getTime();
+    expect(formatClock(at)).toBe("09:05:07");
+    expect(formatClock(Number.NaN)).toBe("--:--:--");
+    expect(activityLineText(a({ at, source: "yt-dlp", text: "hi" }))).toBe("09:05:07 yt-dlp: hi");
+    expect(activityLineText(a({ at, level: "error", source: "ffmpeg", text: "boom" }))).toBe("09:05:07 ffmpeg error: boom");
+  });
+
+  it("knows when the list is scrolled to the bottom", () => {
+    expect(isAtBottom(0, 100, 100)).toBe(true);
+    expect(isAtBottom(895, 1000, 100)).toBe(true);
+    expect(isAtBottom(500, 1000, 100)).toBe(false);
   });
 });

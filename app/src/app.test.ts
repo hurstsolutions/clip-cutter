@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api } from "./api";
 import { mountApp } from "./app";
-import type { ProgressEvent } from "./logic";
+import type { ActivityEvent, ProgressEvent, VideoInfo } from "./logic";
 
 import html from "../index.html?raw";
 const body = html.slice(html.indexOf("<body>") + 6, html.indexOf("</body>"));
@@ -26,6 +26,10 @@ function fakeApi(over: Partial<Api> = {}) {
     toolVersions: vi.fn(async () => ({ ytDlp: "2026.11.01", ffmpeg: "7.1" })),
     updateYtdlp: vi.fn(async () => "2026.12.01"),
     onProgress: vi.fn(async () => () => {}),
+    onActivity: vi.fn(async () => () => {}),
+    readLog: vi.fn(async () => ""),
+    openLogFolder: vi.fn(async () => {}),
+    diagnostics: vi.fn(async () => "ClipCutter 0.1.0\nmacOS 15.2 arm64"),
     ...over,
   };
   return a as unknown as Api & typeof a;
@@ -185,44 +189,49 @@ describe("app", () => {
 
     it("shows details collapsed, as text only", async () => {
       await failWith({ details: '<img src=x onerror="alert(1)">\nError opening output' });
-      const d = $<HTMLDetailsElement>("error-details");
+      const d = $<HTMLDetailsElement>("job-details");
+      expect($("job-error").hidden).toBe(false);
       expect(d.hidden).toBe(false);
       expect(d.open).toBe(false);
-      expect(d.querySelector("summary")!.textContent).toBe("Technical details");
-      expect($("error-details-text").textContent).toBe('<img src=x onerror="alert(1)">\nError opening output');
+      expect(d.querySelector("summary")!.textContent).toBe("Details");
+      expect($("job-copy-diagnostics").textContent).toBe("Copy diagnostics");
+      expect($("job-open-log").textContent).toBe("Open log folder");
+      expect($("job-details-text").textContent).toBe('<img src=x onerror="alert(1)">\nError opening output');
       expect(d.querySelector("img")).toBeNull();
       expect($("stage").textContent).toBe("Failed: ffmpeg failed.");
     });
 
-    it("stays hidden without details and is cleared by the next job", async () => {
+    it("without details: buttons only; cleared by the next job", async () => {
       await failWith({ details: null });
-      expect($("error-details").hidden).toBe(true);
+      expect($("job-error").hidden).toBe(false);
+      expect($("job-details").hidden).toBe(true);
+      expect($("job-copy-diagnostics")).not.toBeNull();
       document.body.innerHTML = body;
       await failWith({ details: "trace" });
-      expect($("error-details").hidden).toBe(false);
+      expect($("job-details").hidden).toBe(false);
       $("start").click();
       await flush();
-      expect($("error-details").hidden).toBe(true);
-      expect($("error-details-text").textContent).toBe("");
+      expect($("job-error").hidden).toBe(true);
+      expect($("job-details-text").textContent).toBe("");
     });
 
     it("copies the details", async () => {
       const writeText = vi.fn(async () => {});
       Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
       await failWith({ details: "stderr tail" });
-      $("copy-details").click();
+      $("job-copy-details").click();
       await flush();
       expect(writeText).toHaveBeenCalledWith("stderr tail");
-      expect($("copy-status").textContent).toBe("Copied.");
+      expect($("job-copy-status").textContent).toBe("Copied.");
     });
 
     it("says so when copying fails", async () => {
       const writeText = vi.fn(async () => Promise.reject(new Error("denied")));
       Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
       await failWith({ details: "stderr tail" });
-      $("copy-details").click();
+      $("job-copy-details").click();
       await flush();
-      expect($("copy-status").textContent).toBe("Could not copy. Select the text and copy it instead.");
+      expect($("job-copy-status").textContent).toBe("Could not copy. Select the text and copy it instead.");
     });
   });
 
@@ -247,5 +256,282 @@ describe("app", () => {
     await flush();
     await flush();
     expect($("update-status").textContent).toBe("yt-dlp is now 2026.12.01.");
+  });
+
+  describe("status while busy", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 11, 19, 14, 0, 0));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+    it("counts elapsed time while loading video info, then says it is waiting", async () => {
+      let activity: (e: ActivityEvent) => void = () => {};
+      let resolve: (v: VideoInfo) => void = () => {};
+      const api = fakeApi({
+        onActivity: vi.fn(async (cb: (e: ActivityEvent) => void) => {
+          activity = cb;
+          return () => {};
+        }),
+        videoInfo: vi.fn(() => new Promise<VideoInfo>((r) => (resolve = r))),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
+      $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await tick(0);
+      expect($("video-status").textContent).toBe("Getting video info from YouTube…");
+      expect($("video-status").getAttribute("aria-live")).toBe("polite");
+      expect($("video-meta").textContent).toBe("Elapsed 0:00");
+      await tick(5000);
+      expect($("video-meta").textContent).toBe("Elapsed 0:05");
+      activity({ jobId: null, at: Date.now(), level: "info", source: "yt-dlp", text: "[youtube] dQw4w9WgXcQ: Downloading webpage" });
+      activity({ jobId: null, at: Date.now(), level: "debug", source: "yt-dlp", text: "[debug] noise" });
+      expect($("video-last").textContent).toBe("yt-dlp: [youtube] dQw4w9WgXcQ: Downloading webpage");
+      await tick(25000);
+      expect($("video-meta").textContent).toBe("Elapsed 0:30 · Still waiting for yt-dlp — no output for 25 s");
+      expect($("video-meta").classList.contains("stalled")).toBe(true);
+      resolve({ id: "dQw4w9WgXcQ", title: "T", durationSecs: 10, thumbnail: null });
+      await tick(0);
+      expect($("video-meta").hidden).toBe(true);
+      expect($("video-last").hidden).toBe(true);
+      expect($("video-status").textContent).toBe("");
+    });
+
+    it("shows the download line for a job and job-only activity", async () => {
+      let progress: (e: ProgressEvent) => void = () => {};
+      let activity: (e: ActivityEvent) => void = () => {};
+      const api = fakeApi({
+        onProgress: vi.fn(async (cb: (e: ProgressEvent) => void) => {
+          progress = cb;
+          return () => {};
+        }),
+        onActivity: vi.fn(async (cb: (e: ActivityEvent) => void) => {
+          activity = cb;
+          return () => {};
+        }),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
+      $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await tick(0);
+      await tick(0);
+      $("start").click();
+      await tick(0);
+      progress({
+        jobId: 1,
+        stage: "download",
+        percent: 37.5,
+        message: "Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s, about 25 s left",
+        outputs: [],
+        downloadedBytes: 45_000_000,
+        totalBytes: 120_000_000,
+        speedBps: 3_100_000,
+        etaSecs: 25,
+      });
+      expect($("stage").textContent).toBe("Downloading video (1 of 2)");
+      expect($("job-download").textContent).toBe("45 MB of 120 MB · 3.1 MB/s · about 25 s left");
+      activity({ jobId: null, at: Date.now(), level: "info", source: "app", text: "startup check" });
+      activity({ jobId: 1, at: Date.now(), level: "info", source: "yt-dlp", text: "[download] 37.5%" });
+      expect($("job-last").textContent).toBe("yt-dlp: [download] 37.5%");
+      await tick(21000);
+      expect($("job-meta").textContent).toBe("Elapsed 0:21 · Still waiting for yt-dlp — no output for 21 s");
+      progress({ jobId: 1, stage: "process", percent: 50, clip: 1, clipCount: 2, message: "Cutting clip 1 of 2", outputs: [] });
+      expect($("stage").textContent).toBe("Cutting clip 1 of 2");
+      expect($("job-download").hidden).toBe(true);
+      expect($("job-meta").textContent).toBe("Elapsed 0:21");
+      await tick(20000);
+      expect($("job-meta").textContent).toContain("Still waiting for ffmpeg");
+      progress({ jobId: 1, stage: "done", percent: 100, message: "Done", outputs: [] });
+      expect($("job-meta").hidden).toBe(true);
+    });
+  });
+
+  describe("activity log", () => {
+    const line = (o: Partial<ActivityEvent> = {}): ActivityEvent => ({
+      jobId: null,
+      at: Date.UTC(2026, 11, 19, 13, 0, 0),
+      level: "info",
+      source: "yt-dlp",
+      text: "hello",
+      ...o,
+    });
+
+    async function mountWithActivity() {
+      let activity: (e: ActivityEvent) => void = () => {};
+      const api = fakeApi({
+        onActivity: vi.fn(async (cb: (e: ActivityEvent) => void) => {
+          activity = cb;
+          return () => {};
+        }),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      return { api, send: (e: ActivityEvent) => activity(e) };
+    }
+
+    beforeEach(() => localStorage.clear());
+
+    it("is collapsed by default and remembers open/closed", async () => {
+      await mountWithActivity();
+      const d = $<HTMLDetailsElement>("activity");
+      expect(d.open).toBe(false);
+      expect(d.querySelector("summary")!.textContent).toBe("Activity");
+      d.open = true;
+      d.dispatchEvent(new Event("toggle"));
+      expect(localStorage.getItem("clipcutter.activityOpen")).toBe("1");
+      document.body.innerHTML = body;
+      await mountWithActivity();
+      expect($<HTMLDetailsElement>("activity").open).toBe(true);
+    });
+
+    it("shows lines as text, hides debug lines unless asked", async () => {
+      const { send } = await mountWithActivity();
+      expect($("activity-empty").hidden).toBe(false);
+      send(line({ text: '<img src=x onerror="alert(1)">' }));
+      send(line({ level: "debug", text: "[debug] Command-line config" }));
+      send(line({ level: "error", source: "ffmpeg", text: "boom" }));
+      const list = $("activity-lines");
+      expect(list.children.length).toBe(2);
+      expect(list.querySelector("img")).toBeNull();
+      expect(list.children[0].querySelector(".text")!.textContent).toBe('<img src=x onerror="alert(1)">');
+      expect(list.children[0].querySelector(".source")!.textContent).toBe("yt-dlp");
+      expect(list.children[0].querySelector("time")!.textContent).toMatch(/^\d\d:\d\d:\d\d$/);
+      expect(list.children[1].textContent).toContain("error: boom");
+      expect($("activity-empty").hidden).toBe(true);
+      const debug = $<HTMLInputElement>("show-debug");
+      debug.checked = true;
+      debug.dispatchEvent(new Event("change"));
+      expect(list.children.length).toBe(3);
+      expect(list.children[1].textContent).toContain("[debug] Command-line config");
+    });
+
+    it("keeps at most 1000 lines", async () => {
+      const { send } = await mountWithActivity();
+      for (let i = 0; i < 1005; i++) send(line({ text: `line ${i}` }));
+      const list = $("activity-lines");
+      expect(list.children.length).toBe(1000);
+      expect(list.firstElementChild!.querySelector(".text")!.textContent).toBe("line 5");
+      expect(list.lastElementChild!.querySelector(".text")!.textContent).toBe("line 1004");
+    });
+  });
+
+  describe("diagnostics and log folder", () => {
+    it("copies diagnostics from the footer", async () => {
+      const writeText = vi.fn(async () => {});
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      $("footer-copy-diagnostics").click();
+      await flush();
+      await flush();
+      expect(api.diagnostics).toHaveBeenCalled();
+      expect(writeText).toHaveBeenCalledWith("ClipCutter 0.1.0\nmacOS 15.2 arm64");
+      expect($("footer-help-status").textContent).toBe("Diagnostics copied. Paste them into your bug report.");
+      expect($("footer-diagnostics-text").hidden).toBe(true);
+    });
+
+    it("shows the report in a read-only box when the clipboard is refused", async () => {
+      const writeText = vi.fn(async () => Promise.reject(new Error("denied")));
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      $("footer-copy-diagnostics").click();
+      await flush();
+      await flush();
+      const area = $<HTMLTextAreaElement>("footer-diagnostics-text");
+      expect(area.hidden).toBe(false);
+      expect(area.readOnly).toBe(true);
+      expect(area.value).toBe("ClipCutter 0.1.0\nmacOS 15.2 arm64");
+      expect($("footer-help-status").textContent).toContain("Could not copy automatically");
+    });
+
+    it("also falls back when there is no clipboard at all", async () => {
+      Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+      await mountApp(document, fakeApi(), { debounceMs: 0 });
+      $("footer-copy-diagnostics").click();
+      await flush();
+      await flush();
+      expect($<HTMLTextAreaElement>("footer-diagnostics-text").hidden).toBe(false);
+    });
+
+    it("says when diagnostics or the log folder fail", async () => {
+      const api = fakeApi({
+        diagnostics: vi.fn(async () => Promise.reject("no log dir")),
+        openLogFolder: vi.fn(async () => Promise.reject("Finder refused")),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      $("footer-copy-diagnostics").click();
+      await flush();
+      expect($("footer-help-status").textContent).toBe("Could not collect diagnostics: no log dir");
+      $("footer-open-log").click();
+      await flush();
+      await flush();
+      expect(api.openLogFolder).toHaveBeenCalled();
+      expect($("footer-help-status").textContent).toBe("Could not open the log folder: Finder refused");
+    });
+  });
+
+  it("shows a video load error with the lines heard and the help buttons", async () => {
+    let activity: (e: ActivityEvent) => void = () => {};
+    const api = fakeApi({
+      onActivity: vi.fn(async (cb: (e: ActivityEvent) => void) => {
+        activity = cb;
+        return () => {};
+      }),
+      videoInfo: vi.fn(async () => {
+        activity({ jobId: null, at: Date.now(), level: "error", source: "yt-dlp", text: "ERROR: timed out" });
+        return Promise.reject("Getting video info timed out after 180 s.");
+      }),
+    });
+    await mountApp(document, api, { debounceMs: 0 });
+    await loadVideo();
+    expect($("video-status").textContent).toBe("Getting video info timed out after 180 s.");
+    expect($("video-error").hidden).toBe(false);
+    expect($("video-details").hidden).toBe(false);
+    expect($("video-details-text").textContent).toContain("yt-dlp error: ERROR: timed out");
+    expect($("video-copy-diagnostics")).not.toBeNull();
+    $("video-open-log").click();
+    await flush();
+    expect(api.openLogFolder).toHaveBeenCalled();
+    // a new load clears it
+    vi.mocked(api.videoInfo).mockImplementation(async () => ({ id: "dQw4w9WgXcQ", title: "T", durationSecs: 10, thumbnail: null }));
+    await loadVideo();
+    expect($("video-error").hidden).toBe(true);
+  });
+
+  it("shows a failed yt-dlp update with details", async () => {
+    let activity: (e: ActivityEvent) => void = () => {};
+    let reject: (e: unknown) => void = () => {};
+    const api = fakeApi({
+      onActivity: vi.fn(async (cb: (e: ActivityEvent) => void) => {
+        activity = cb;
+        return () => {};
+      }),
+      updateYtdlp: vi.fn(() => new Promise<string>((_r, j) => (reject = j))),
+    });
+    await mountApp(document, api, { debounceMs: 0 });
+    $("update").click();
+    await flush();
+    expect($("update-status").textContent).toBe("Updating yt-dlp…");
+    expect($("update-meta").hidden).toBe(false);
+    expect($("update-meta").textContent).toMatch(/^Elapsed 0:0\d$/);
+    expect($<HTMLButtonElement>("load").disabled).toBe(true);
+    activity({ jobId: null, at: Date.now(), level: "info", source: "yt-dlp", text: "Updating to stable@2026.12.01" });
+    activity({ jobId: null, at: Date.now(), level: "error", source: "yt-dlp", text: "ERROR: Unable to write to ~/Library/..." });
+    expect($("update-last").textContent).toBe("yt-dlp: ERROR: Unable to write to ~/Library/...");
+    reject("yt-dlp update failed: exit status 1");
+    await flush();
+    await flush();
+    expect($("update-status").textContent).toBe("Update failed: yt-dlp update failed: exit status 1");
+    expect($("update-meta").hidden).toBe(true);
+    expect($("update-error").hidden).toBe(false);
+    expect($("update-details-text").textContent).toContain("Unable to write");
+    expect($("update-details").querySelector("summary")!.textContent).toBe("Details");
+    // help buttons live in the footer right next to it
+    expect($("footer-copy-diagnostics")).not.toBeNull();
+    expect($("footer-open-log")).not.toBeNull();
+    expect($<HTMLButtonElement>("update").disabled).toBe(false);
   });
 });
