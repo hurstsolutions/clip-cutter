@@ -2,6 +2,7 @@
 import type { Api } from "./api";
 import { errorText } from "./api";
 import {
+  ActivityBuffer,
   JobTracker,
   LENGTH_UNKNOWN,
   buildRequest,
@@ -12,11 +13,174 @@ import {
   isFinal,
   knownLength,
   rangesSummary,
+  activityLineText,
+  busyMeta,
+  downloadLine,
+  formatClock,
+  isAtBottom,
+  isShown,
+  toolForStage,
+  type ActivityEvent,
   type FormValues,
   type Mode,
   type ProgressEvent,
+  type Stage,
   type UiState,
 } from "./logic";
+
+const ACTIVITY_OPEN_KEY = "clipcutter.activityOpen";
+/** Lines kept per running task, for an error's Details when Rust sends none. */
+const TASK_LINES = 40;
+
+type BusyKind = "video" | "job" | "update";
+
+interface Busy {
+  startedAt: number;
+  lastHeardAt: number;
+  waitingFor: () => string;
+  matches: (ev: ActivityEvent) => boolean;
+  lines: ActivityEvent[];
+  last: ActivityEvent | null;
+  meta: HTMLElement;
+  lastEl: HTMLElement;
+}
+
+/** "Copy diagnostics" and "Open log folder", with a fallback box when the clipboard is refused. */
+function helpActions(doc: Document, api: Api, prefix: string, link = false): HTMLElement {
+  const box = doc.createElement("div");
+  box.className = "help-actions";
+  const row = doc.createElement("p");
+  row.className = "row small";
+  const copy = doc.createElement("button");
+  copy.type = "button";
+  copy.id = `${prefix}-copy-diagnostics`;
+  copy.textContent = "Copy diagnostics";
+  const open = doc.createElement("button");
+  open.type = "button";
+  open.id = `${prefix}-open-log`;
+  open.textContent = "Open log folder";
+  if (link) {
+    copy.className = "link";
+    open.className = "link";
+  }
+  const status = doc.createElement("span");
+  status.id = `${prefix}-help-status`;
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  row.append(copy, open, status);
+  const label = doc.createElement("label");
+  label.htmlFor = `${prefix}-diagnostics-text`;
+  label.className = "small";
+  label.textContent = "Diagnostics report (select all and copy it):";
+  label.hidden = true;
+  const area = doc.createElement("textarea");
+  area.id = `${prefix}-diagnostics-text`;
+  area.className = "diagnostics-text";
+  area.readOnly = true;
+  area.rows = 8;
+  area.spellcheck = false;
+  area.hidden = true;
+  box.append(row, label, area);
+
+  copy.addEventListener("click", async () => {
+    status.textContent = "Collecting diagnostics…";
+    status.classList.remove("error");
+    let text: string;
+    try {
+      text = await api.diagnostics();
+    } catch (e) {
+      status.textContent = `Could not collect diagnostics: ${errorText(e)}`;
+      status.classList.add("error");
+      return;
+    }
+    try {
+      const clip = doc.defaultView?.navigator.clipboard;
+      if (!clip) throw new Error("no clipboard");
+      await clip.writeText(text);
+      status.textContent = "Diagnostics copied. Paste them into your bug report.";
+      label.hidden = true;
+      area.hidden = true;
+    } catch {
+      status.textContent = "Could not copy automatically. The report is below: select it and copy it.";
+      area.value = text;
+      label.hidden = false;
+      area.hidden = false;
+      area.focus();
+      area.select();
+    }
+  });
+  open.addEventListener("click", () => {
+    status.classList.remove("error");
+    api.openLogFolder().then(
+      () => (status.textContent = ""),
+      (e) => {
+        status.textContent = `Could not open the log folder: ${errorText(e)}`;
+        status.classList.add("error");
+      },
+    );
+  });
+  return box;
+}
+
+interface ErrorPanel {
+  show(details: string): void;
+  hide(): void;
+}
+
+/** "Details" disclosure (text only) plus, optionally, the help buttons. */
+function errorPanel(doc: Document, api: Api, box: HTMLElement, prefix: string, withHelp = true): ErrorPanel {
+  const details = doc.createElement("details");
+  details.id = `${prefix}-details`;
+  details.className = "error-details";
+  const summary = doc.createElement("summary");
+  summary.textContent = "Details";
+  const pre = doc.createElement("pre");
+  pre.id = `${prefix}-details-text`;
+  pre.className = "small";
+  const row = doc.createElement("p");
+  row.className = "small";
+  const copy = doc.createElement("button");
+  copy.type = "button";
+  copy.id = `${prefix}-copy-details`;
+  copy.textContent = "Copy details";
+  const status = doc.createElement("span");
+  status.id = `${prefix}-copy-status`;
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  row.append(copy, " ", status);
+  details.append(summary, pre, row);
+  box.replaceChildren(details);
+  if (withHelp) box.append(helpActions(doc, api, prefix));
+  box.hidden = true;
+
+  copy.addEventListener("click", async () => {
+    try {
+      const clip = doc.defaultView?.navigator.clipboard;
+      if (!clip) throw new Error("no clipboard");
+      await clip.writeText(pre.textContent ?? "");
+      status.textContent = "Copied.";
+    } catch {
+      status.textContent = "Could not copy. Select the text and copy it instead.";
+    }
+  });
+
+  return {
+    show(text: string) {
+      const t = text.trim();
+      pre.textContent = t;
+      status.textContent = "";
+      details.open = false;
+      details.hidden = t === "";
+      box.hidden = t === "" && !withHelp;
+    },
+    hide() {
+      pre.textContent = "";
+      status.textContent = "";
+      details.open = false;
+      box.hidden = true;
+    },
+  };
+}
 
 function $<T extends HTMLElement>(doc: Document, id: string): T {
   const el = doc.getElementById(id);
@@ -51,10 +215,21 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     start: $<HTMLButtonElement>(doc, "start"),
     cancel: $<HTMLButtonElement>(doc, "cancel"),
     progressBox: $(doc, "progress-box"),
-    errorDetails: $<HTMLDetailsElement>(doc, "error-details"),
-    errorDetailsText: $(doc, "error-details-text"),
-    copyDetails: $<HTMLButtonElement>(doc, "copy-details"),
-    copyStatus: $(doc, "copy-status"),
+    videoMeta: $(doc, "video-meta"),
+    videoLast: $(doc, "video-last"),
+    videoError: $(doc, "video-error"),
+    jobDownload: $(doc, "job-download"),
+    jobMeta: $(doc, "job-meta"),
+    jobLast: $(doc, "job-last"),
+    jobError: $(doc, "job-error"),
+    updateMeta: $(doc, "update-meta"),
+    updateLast: $(doc, "update-last"),
+    updateError: $(doc, "update-error"),
+    footerHelp: $(doc, "footer-help"),
+    activity: $<HTMLDetailsElement>(doc, "activity"),
+    showDebug: $<HTMLInputElement>(doc, "show-debug"),
+    activityLines: $<HTMLOListElement>(doc, "activity-lines"),
+    activityEmpty: $(doc, "activity-empty"),
     progress: $<HTMLProgressElement>(doc, "progress"),
     stage: $(doc, "stage"),
     percent: $(doc, "percent"),
@@ -82,6 +257,117 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   let loadedUrl = "";
   let rangesSeq = 0;
   let rangesTimer: ReturnType<typeof setTimeout> | undefined;
+  let jobStage: Stage = "info";
+
+  const videoErr = errorPanel(doc, api, el.videoError, "video");
+  const jobErr = errorPanel(doc, api, el.jobError, "job");
+  // the footer has the help buttons already
+  const updateErr = errorPanel(doc, api, el.updateError, "update", false);
+  el.footerHelp.replaceChildren(helpActions(doc, api, "footer", true));
+
+  // --- what is running right now ------------------------------------------
+  const busy = new Map<BusyKind, Busy>();
+  let ticker: ReturnType<typeof setInterval> | undefined;
+
+  function renderBusy(b: Busy) {
+    const m = busyMeta({ startedAt: b.startedAt, lastHeardAt: b.lastHeardAt, now: Date.now(), waitingFor: b.waitingFor() });
+    b.meta.textContent = m.stall ? `${m.elapsed} · ${m.stall}` : m.elapsed;
+    b.meta.classList.toggle("stalled", m.stall !== "");
+    b.meta.hidden = false;
+    b.lastEl.textContent = b.last ? `${b.last.source}: ${b.last.text}` : "";
+    b.lastEl.hidden = !b.last;
+  }
+
+  function beginBusy(kind: BusyKind, meta: HTMLElement, lastEl: HTMLElement, waitingFor: () => string, matches: (ev: ActivityEvent) => boolean) {
+    const now = Date.now();
+    const b: Busy = { startedAt: now, lastHeardAt: now, waitingFor, matches, lines: [], last: null, meta, lastEl };
+    busy.set(kind, b);
+    renderBusy(b);
+    if (ticker === undefined) {
+      ticker = setInterval(() => busy.forEach(renderBusy), 1000);
+    }
+  }
+
+  /** Stops the counter; returns the lines heard while it ran (for Details). */
+  function endBusy(kind: BusyKind): string {
+    const b = busy.get(kind);
+    if (!b) return "";
+    busy.delete(kind);
+    b.meta.hidden = true;
+    b.meta.textContent = "";
+    b.lastEl.hidden = true;
+    b.lastEl.textContent = "";
+    if (busy.size === 0 && ticker !== undefined) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+    return b.lines.map(activityLineText).join("\n");
+  }
+
+  function heard(kind: BusyKind) {
+    const b = busy.get(kind);
+    if (!b) return;
+    b.lastHeardAt = Date.now();
+    renderBusy(b);
+  }
+
+  // --- activity log ---------------------------------------------------------
+  const log = new ActivityBuffer();
+
+  function activityItem(ev: ActivityEvent): HTMLLIElement {
+    const li = doc.createElement("li");
+    li.className = `level-${ev.level}`;
+    const time = doc.createElement("time");
+    time.className = "at";
+    time.dateTime = new Date(Number.isFinite(ev.at) ? ev.at : 0).toISOString();
+    time.textContent = formatClock(ev.at);
+    const src = doc.createElement("span");
+    src.className = "source";
+    src.textContent = ev.source;
+    const text = doc.createElement("span");
+    text.className = "text";
+    text.textContent = ev.level === "info" ? ev.text : `${ev.level}: ${ev.text}`;
+    li.append(time, " ", src, " ", text);
+    return li;
+  }
+
+  function stickToBottom(fn: () => void) {
+    const box = el.activityLines;
+    const atBottom = isAtBottom(box.scrollTop, box.scrollHeight, box.clientHeight);
+    fn();
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function renderActivity() {
+    const items = log.visible(el.showDebug.checked).map(activityItem);
+    el.activityLines.replaceChildren(...items);
+    el.activityEmpty.hidden = items.length > 0;
+    el.activityLines.scrollTop = el.activityLines.scrollHeight;
+  }
+
+  function onActivity(ev: ActivityEvent) {
+    if (!ev || typeof ev.text !== "string") return;
+    const showDebug = el.showDebug.checked;
+    const dropped = log.push(ev);
+    stickToBottom(() => {
+      if (dropped && isShown(dropped, showDebug)) el.activityLines.firstElementChild?.remove();
+      if (isShown(ev, showDebug)) el.activityLines.append(activityItem(ev));
+    });
+    el.activityEmpty.hidden = el.activityLines.childElementCount > 0;
+    for (const [kind, b] of busy) {
+      if (!b.matches(ev)) continue;
+      if (ev.level !== "debug") {
+        b.last = ev;
+        b.lines.push(ev);
+        if (b.lines.length > TASK_LINES) b.lines.shift();
+      }
+      heard(kind);
+    }
+  }
+
+  const outsideJob = (ev: ActivityEvent) => ev.jobId === null;
+  const ofThisJob = (ev: ActivityEvent) =>
+    ev.jobId !== null && (tracker.jobId !== null ? ev.jobId === tracker.jobId : tracker.active);
 
   const formValues = (): FormValues => ({
     url: el.url.value,
@@ -118,6 +404,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   }
 
   function setVideoError(msg: string) {
+    if (msg === "") videoErr.hide();
     el.videoStatus.textContent = msg;
     el.videoStatus.classList.toggle("error", msg !== "");
   }
@@ -162,7 +449,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     state.video = null;
     el.card.hidden = true;
     setVideoError("");
-    el.videoStatus.textContent = "Loading video info…";
+    el.videoStatus.textContent = "Getting video info from YouTube…";
+    beginBusy("video", el.videoMeta, el.videoLast, () => "yt-dlp", outsideJob);
     render();
     try {
       const raw = await api.videoInfo(url);
@@ -181,8 +469,11 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       }
       el.card.hidden = false;
       el.videoStatus.textContent = "";
+      endBusy("video");
     } catch (e) {
+      const lines = endBusy("video");
       setVideoError(errorText(e));
+      videoErr.show(lines);
     } finally {
       state.loading = false;
       render();
@@ -213,43 +504,31 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.results.hidden = paths.length === 0;
   }
 
-  /** Technical details of a failed job, collapsed under the message. Text only. */
-  function showDetails(details: string | null | undefined) {
-    const text = details?.trim() ?? "";
-    el.errorDetailsText.textContent = text;
-    el.copyStatus.textContent = "";
-    el.errorDetails.open = false;
-    el.errorDetails.hidden = text === "";
-  }
-
-  async function copyDetails() {
-    const text = el.errorDetailsText.textContent ?? "";
-    try {
-      const clip = doc.defaultView?.navigator.clipboard;
-      if (!clip) throw new Error("no clipboard");
-      await clip.writeText(text);
-      el.copyStatus.textContent = "Copied.";
-    } catch {
-      el.copyStatus.textContent = "Could not copy. Select the text and copy it instead.";
-    }
-  }
-
   function onProgress(ev: ProgressEvent) {
     if (!tracker.accept(ev)) return;
     const v = formatProgress(ev);
+    const final = isFinal(ev.stage);
+    jobStage = ev.stage;
     el.progressBox.hidden = false;
     el.progress.value = v.value;
     el.stage.textContent = v.stageText;
-    el.percent.textContent = isFinal(ev.stage) ? "" : v.percentText;
+    el.percent.textContent = final ? "" : v.percentText;
     el.progressBox.classList.toggle("error", ev.stage === "error");
-    showDetails(ev.stage === "error" ? ev.details : null);
-    if (isFinal(ev.stage)) {
-      state.running = false;
-      state.cancelling = false;
-      showOutputs(ev.outputs ?? []);
-      render();
-      el.start.focus();
+    const dl = !final && ev.stage === "download" ? downloadLine(ev) : "";
+    el.jobDownload.textContent = dl;
+    el.jobDownload.hidden = dl === "";
+    if (!final) {
+      heard("job");
+      return;
     }
+    const lines = endBusy("job");
+    if (ev.stage === "error") jobErr.show(ev.details?.trim() || lines);
+    else jobErr.hide();
+    state.running = false;
+    state.cancelling = false;
+    showOutputs(ev.outputs ?? []);
+    render();
+    el.start.focus();
   }
 
   async function startJob() {
@@ -267,11 +546,14 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     showOutputs([]);
     el.progressBox.hidden = false;
     el.progressBox.classList.remove("error");
-    showDetails(null);
+    jobErr.hide();
+    el.jobDownload.hidden = true;
     el.progress.value = 0;
     el.stage.textContent = "Starting…";
     el.percent.textContent = "";
     tracker.begin();
+    jobStage = "info";
+    beginBusy("job", el.jobMeta, el.jobLast, () => toolForStage(jobStage), ofThisJob);
     render();
     el.cancel.focus();
     try {
@@ -279,6 +561,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       if (!tracker.started(id)) return; // finished already; the final event handled it
     } catch (e) {
       tracker.abort();
+      endBusy("job");
       state.running = false;
       el.progressBox.hidden = true;
       el.formError.textContent = errorText(e);
@@ -322,14 +605,21 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
 
   async function updateYtdlp() {
     state.updating = true;
-    el.updateStatus.textContent = "Updating…";
+    el.updateStatus.textContent = "Updating yt-dlp…";
+    el.updateStatus.classList.remove("error");
+    updateErr.hide();
+    beginBusy("update", el.updateMeta, el.updateLast, () => "yt-dlp", outsideJob);
     render();
     try {
       const v = await api.updateYtdlp();
+      endBusy("update");
       el.updateStatus.textContent = `yt-dlp is now ${v}.`;
       await refreshVersions();
     } catch (e) {
+      const lines = endBusy("update");
       el.updateStatus.textContent = `Update failed: ${errorText(e)}`;
+      el.updateStatus.classList.add("error");
+      updateErr.show(lines);
     } finally {
       state.updating = false;
       render();
@@ -361,8 +651,22 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   el.start.addEventListener("click", () => void startJob());
   el.cancel.addEventListener("click", () => void cancelJob());
   el.update.addEventListener("click", () => void updateYtdlp());
-  el.copyDetails.addEventListener("click", () => void copyDetails());
+  el.showDebug.addEventListener("change", renderActivity);
+  try {
+    el.activity.open = doc.defaultView?.localStorage.getItem(ACTIVITY_OPEN_KEY) === "1";
+  } catch {
+    // storage blocked: stay collapsed
+  }
+  el.activity.addEventListener("toggle", () => {
+    try {
+      doc.defaultView?.localStorage.setItem(ACTIVITY_OPEN_KEY, el.activity.open ? "1" : "0");
+    } catch {
+      // not remembered, that is fine
+    }
+    if (el.activity.open) el.activityLines.scrollTop = el.activityLines.scrollHeight;
+  });
 
+  const unlistenActivity = await api.onActivity(onActivity);
   const unlisten = await api.onProgress(onProgress);
   render();
   try {
@@ -373,5 +677,5 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   render();
   void refreshVersions();
 
-  return { state, unlisten, onProgress };
+  return { state, unlisten, unlistenActivity, onProgress, onActivity };
 }

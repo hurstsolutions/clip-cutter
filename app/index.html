@@ -21,6 +21,9 @@
           <button id="load" type="submit">Load</button>
         </form>
         <p id="video-status" class="status" role="status" aria-live="polite"></p>
+        <p id="video-meta" class="small muted busy-meta" hidden></p>
+        <p id="video-last" class="small muted last-line" hidden></p>
+        <div id="video-error" class="error-panel" hidden></div>
         <div id="video-card" class="video-card" hidden>
           <img id="thumb" alt="" width="160" height="90" referrerpolicy="no-referrer" />
           <div>
@@ -70,14 +73,10 @@
         <div id="progress-box" hidden>
           <progress id="progress" max="100" value="0" aria-labelledby="stage"></progress>
           <p class="row small"><span id="stage" role="status" aria-live="polite"></span><span id="percent" class="muted"></span></p>
-          <details id="error-details" class="error-details" hidden>
-            <summary>Technical details</summary>
-            <pre id="error-details-text" class="small"></pre>
-            <p class="small">
-              <button id="copy-details" type="button">Copy</button>
-              <span id="copy-status" role="status" aria-live="polite"></span>
-            </p>
-          </details>
+          <p id="job-download" class="small muted" hidden></p>
+          <p id="job-meta" class="small muted busy-meta" hidden></p>
+          <p id="job-last" class="small muted last-line" hidden></p>
+          <div id="job-error" class="error-panel" hidden></div>
         </div>
         <p id="form-error" class="status error" role="alert"></p>
         <div id="results" hidden>
@@ -85,6 +84,14 @@
           <ul id="outputs" class="outputs"></ul>
         </div>
       </section>
+
+      <details id="activity" class="activity">
+        <summary>Activity</summary>
+        <p class="small muted">What ClipCutter and its tools are doing, newest at the bottom. Everything here is also written to the log file.</p>
+        <label class="choice small"><input type="checkbox" id="show-debug" /> Show debug lines</label>
+        <ol id="activity-lines" class="activity-lines" tabindex="0" aria-label="Activity lines"></ol>
+        <p id="activity-empty" class="small muted">Nothing yet.</p>
+      </details>
     </main>
     <footer>
       <p class="small muted">
@@ -92,6 +99,10 @@
         <button id="update" type="button" class="link">Update yt-dlp</button>
         <span id="update-status" role="status" aria-live="polite"></span>
       </p>
+      <p id="update-meta" class="small muted busy-meta" hidden></p>
+      <p id="update-last" class="small muted last-line" hidden></p>
+      <div id="update-error" class="error-panel" hidden></div>
+      <div id="footer-help" class="small muted"></div>
       <p class="small muted">Only download videos you have the right to download.</p>
     </footer>
   </body>
