@@ -316,9 +316,10 @@ pub(crate) fn update_with(
     drop(zip);
     let _lock = store::lock_store(&root)?;
     // The record was read without the lock (the download takes minutes). If another
-    // ClipCutter window switched it meanwhile, writing ours would drop its folder from
-    // the record and let cleanup delete the folder that window runs from.
-    if Record::read(&root).as_ref() != Some(&rec) {
+    // ClipCutter window switched it to another folder meanwhile (confirming it is fine),
+    // writing ours would drop that folder from the record and let cleanup delete the
+    // folder that window runs from.
+    if Record::read(&root).map(|r| r.active.folder).as_ref() != Some(&rec.active.folder) {
         return Err(DlError::Io(
             "yt-dlp was changed by another ClipCutter window while this update downloaded; \
              restart ClipCutter and try again"
