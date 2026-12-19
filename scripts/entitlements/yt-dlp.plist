@@ -10,7 +10,7 @@
   libffi for executable memory. Under the hardened runtime that fails, and on
   Intel Macs libffi then falls back to mapping temp files as code. On a Mac
   where the app came from a browser download, syspolicyd refuses those loads
-  and libffi retries forever, so yt-dlp hung even on --version (Test build 4,
+  and libffi retries forever, so yt-dlp hung even when asked for its version (Test build 4,
   Intel Mac, macOS 14). Apple Silicon is not affected (libffi uses static
   trampolines there), which is why CI on arm64 runners did not catch it.
 -->

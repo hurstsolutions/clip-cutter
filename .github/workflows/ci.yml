@@ -71,6 +71,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Check the macOS entitlements files are valid XML
+        run: |
+          for f in scripts/entitlements/*.plist; do
+            python3 -I -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$f"
+          done
       - name: cargo fmt
         run: cargo fmt --all --check
 
