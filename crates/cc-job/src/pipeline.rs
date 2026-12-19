@@ -160,7 +160,7 @@ impl Pipeline for ToolPipeline {
     ) -> Result<PathBuf, JobError> {
         // The look-up from Load or from this job's info step: no third look-up.
         let saved = self.info_cache.as_ref().and_then(|c| c.get(url));
-        Ok(cc_download::download(
+        let result = cc_download::download(
             &self.tools.ytdlp,
             &self.tools.ffmpeg,
             self.tools.deno.as_deref(),
@@ -170,7 +170,16 @@ impl Pipeline for ToolPipeline {
             cancel,
             on_progress,
             activity,
-        )?)
+        );
+        // The saved info has done its job: the next job for this video looks it up afresh.
+        // If its links had gone stale (the download fell back to the URL), this also keeps
+        // the next job from trying them again.
+        if saved.is_some() {
+            if let Some(c) = &self.info_cache {
+                c.remove(url);
+            }
+        }
+        Ok(result?)
     }
 
     fn probe(

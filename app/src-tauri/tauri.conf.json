@@ -54,7 +54,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg", "msi", "nsis", "appimage"],
+    "targets": ["app", "dmg", "msi", "nsis", "deb"],
     "category": "Video",
     "shortDescription": "Download a YouTube video and cut it into clips",
     "icon": [

@@ -379,7 +379,8 @@ fn error_mapping() {
         DlError::Ytdlp(m) => assert_eq!(
             m,
             "YouTube asked to confirm you're not a bot. This usually passes after a few \
-             minutes; wait and try again. Updating yt-dlp can also help."
+             minutes; wait and try again. If an \"Update yt-dlp\" button shows at the \
+             bottom, updating can also help."
         ),
         e => panic!("{e:?}"),
     }
@@ -392,7 +393,8 @@ fn error_mapping() {
     match map_error("ERROR: unable to download video data: HTTP Error 403: Forbidden") {
         DlError::Ytdlp(m) => assert_eq!(
             m,
-            "unable to download video data: HTTP Error 403: Forbidden. Updating yt-dlp often fixes this."
+            "unable to download video data: HTTP Error 403: Forbidden. If an \"Update yt-dlp\" \
+             button shows at the bottom, updating often fixes this."
         ),
         e => panic!("{e:?}"),
     }

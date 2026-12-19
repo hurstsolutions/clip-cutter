@@ -458,7 +458,8 @@ pub(crate) fn download_args(
 
 /// The message for YouTube's "Sign in to confirm you're not a bot".
 pub const BOT_CHECK: &str = "YouTube asked to confirm you're not a bot. This usually passes \
-after a few minutes; wait and try again. Updating yt-dlp can also help.";
+after a few minutes; wait and try again. If an \"Update yt-dlp\" button shows at the bottom, \
+updating can also help.";
 
 /// The download from the saved info JSON failed in a way that a fresh look at the video page
 /// can fix: the stream links in it expired or were refused.
@@ -522,7 +523,9 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
         if !msg.ends_with(['.', '!', '?']) {
             msg.push('.');
         }
-        return DlError::Ytdlp(format!("{msg} Updating yt-dlp often fixes this."));
+        return DlError::Ytdlp(format!(
+            "{msg} If an \"Update yt-dlp\" button shows at the bottom, updating often fixes this."
+        ));
     }
     DlError::Ytdlp(last_error_line(stderr))
 }

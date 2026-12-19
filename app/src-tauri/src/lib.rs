@@ -435,6 +435,8 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
         let mut sink = |l: ActivityLine| activity(&app, None, l);
         match cc_download::update_ytdlp(&tools.ytdlp, &mut sink) {
             Ok(v) => {
+                // Video info saved by the old yt-dlp is not reused by the new one.
+                st.info_cache.clear();
                 // The new version folder is active now; later runs use its launcher. The
                 // old folder is removed at the next start, after the new one has run.
                 if let Some(p) = app
