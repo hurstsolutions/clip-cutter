@@ -201,6 +201,66 @@ export function fileName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+// --- YouTube links ----------------------------------------------------------
+
+const YT_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"]);
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+const MAX_URL_LEN = 2048;
+
+/**
+ * The video id of a link that looks like one YouTube video, else null. A light
+ * copy of `cc_download::validate_url` so the UI knows when to start the info
+ * lookup; Rust still does the real check. Different forms of the same video
+ * (youtu.be, shorts, `&t=`) give the same id.
+ */
+export function youtubeVideoId(input: string): string | null {
+  const s = input.trim();
+  if (s === "" || s.length > MAX_URL_LEN) return null;
+  // ASCII without spaces or control characters, like Rust; no backslashes.
+  if (!/^[\x21-\x7e]+$/.test(s) || s.includes("\\")) return null;
+  const m = /^https?:\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#.*)?$/i.exec(s);
+  if (!m) return null;
+  const host = m[1].toLowerCase(); // a user name or port never matches the list
+  if (!YT_HOSTS.has(host)) return null;
+  let path = m[2];
+  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  const query = m[3] ?? "";
+  let id: string | null = null;
+  if (host === "youtu.be") {
+    const rest = path.startsWith("/") ? path.slice(1) : "";
+    id = rest.includes("/") ? null : rest;
+  } else if (path === "/watch") {
+    const ids = query.split("&").filter((kv) => kv.startsWith("v="));
+    id = ids.length === 1 ? ids[0].slice(2) : null;
+  } else {
+    for (const prefix of ["/shorts/", "/live/", "/embed/"]) {
+      if (path.startsWith(prefix)) {
+        const rest = path.slice(prefix.length);
+        id = rest.includes("/") ? null : rest;
+        break;
+      }
+    }
+  }
+  return id !== null && VIDEO_ID.test(id) ? id : null;
+}
+
+export const BAD_LINK_HINT = "That doesn't look like a YouTube video link.";
+
+/** The short text next to "Download & cut" that says why it cannot start yet. */
+export function startHint(s: {
+  lookingUp: boolean;
+  video: VideoInfo | null;
+  running: boolean;
+  rangesText: string;
+  ranges: RangesCheck | null;
+}): string {
+  if (s.running) return "";
+  if (s.lookingUp) return "Loading the video info…";
+  if (!s.video) return "Paste a YouTube video link above.";
+  if (s.rangesText.trim() !== "" && s.ranges !== null && !s.ranges.ok) return "Fix the time ranges above.";
+  return "";
+}
+
 export interface UiState {
   loading: boolean;
   video: VideoInfo | null;
@@ -214,7 +274,6 @@ export interface UiState {
 }
 
 export interface Controls {
-  load: boolean;
   start: boolean;
   cancel: boolean;
   between: boolean;
@@ -229,7 +288,6 @@ export function controlStates(s: UiState, f: Pick<FormValues, "fadeIn" | "fadeOu
   // Loading info and updating yt-dlp both run yt-dlp: one at a time.
   const rangesOk = s.rangesText.trim() === "" || (s.ranges !== null && s.ranges.ok);
   return {
-    load: !s.loading && !s.running && !s.updating,
     start: !busy && !s.loading && s.video !== null && rangesOk && s.outputDir.trim() !== "",
     cancel: s.running && !s.cancelling,
     between: !s.running && s.mode === "joined",

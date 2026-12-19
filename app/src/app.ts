@@ -20,12 +20,16 @@ import {
   isAtBottom,
   isShown,
   toolForStage,
+  youtubeVideoId,
+  startHint,
+  BAD_LINK_HINT,
   type ActivityEvent,
   type FormValues,
   type Mode,
   type ProgressEvent,
   type Stage,
   type UiState,
+  type VideoInfo,
 } from "./logic";
 
 const ACTIVITY_OPEN_KEY = "clipcutter.activityOpen";
@@ -191,14 +195,22 @@ function $<T extends HTMLElement>(doc: Document, id: string): T {
 export interface MountOptions {
   /** Delay before live range validation, ms. */
   debounceMs?: number;
+  /** Pause in typing after which the link is looked up, ms. */
+  urlDebounceMs?: number;
+}
+
+interface Lookup {
+  id: string;
+  url: string;
 }
 
 export async function mountApp(doc: Document, api: Api, opts: MountOptions = {}) {
   const debounceMs = opts.debounceMs ?? 250;
+  const urlDebounceMs = opts.urlDebounceMs ?? 600;
   const el = {
     urlForm: $<HTMLFormElement>(doc, "url-form"),
     url: $<HTMLInputElement>(doc, "url"),
-    load: $<HTMLButtonElement>(doc, "load"),
+    urlHint: $(doc, "url-hint"),
     videoStatus: $(doc, "video-status"),
     card: $(doc, "video-card"),
     thumb: $<HTMLImageElement>(doc, "thumb"),
@@ -213,6 +225,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     folder: $<HTMLOutputElement>(doc, "folder"),
     changeFolder: $<HTMLButtonElement>(doc, "change-folder"),
     start: $<HTMLButtonElement>(doc, "start"),
+    startHint: $(doc, "start-hint"),
     cancel: $<HTMLButtonElement>(doc, "cancel"),
     progressBox: $(doc, "progress-box"),
     videoMeta: $(doc, "video-meta"),
@@ -254,12 +267,36 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     updating: false,
   };
   const tracker = new JobTracker();
-  let loadedUrl = "";
+  // Video info lookups. video_info has no cancel and yt-dlp runs one at a time,
+  // so a lookup for a link that changed is left to finish, its result is
+  // ignored, and the lookup for the new link starts after it.
+  /** The video in the link field right now (null: empty or not a video link). */
+  let wantedId: string | null = null;
+  /** Video info that loaded, by video id (going back to a link needs no new lookup). */
+  const loaded = new Map<string, VideoInfo>();
+  /** Last video a lookup was started for: never the same one twice in a row. */
+  let lastRequestedId: string | null = null;
+  let inflight: (Lookup & { seq: number }) | null = null;
+  /** Waiting for the running lookup (or a yt-dlp update) to finish. */
+  let pending: Lookup | null = null;
+  let lookupSeq = 0;
+  /** The lookup whose result is still wanted; 0 = none. */
+  let currentSeq = 0;
+  let urlTimer: ReturnType<typeof setTimeout> | undefined;
+  let pasted = false;
   let rangesSeq = 0;
   let rangesTimer: ReturnType<typeof setTimeout> | undefined;
   let jobStage: Stage = "info";
 
   const videoErr = errorPanel(doc, api, el.videoError, "video");
+  const retryRow = doc.createElement("p");
+  retryRow.className = "row retry-row";
+  const retry = doc.createElement("button");
+  retry.type = "button";
+  retry.id = "video-retry";
+  retry.textContent = "Try again";
+  retryRow.append(retry);
+  el.videoError.prepend(retryRow);
   const jobErr = errorPanel(doc, api, el.jobError, "job");
   // the footer has the help buttons already
   const updateErr = errorPanel(doc, api, el.updateError, "update", false);
@@ -382,7 +419,6 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
 
   function render() {
     const c = controlStates(state, formValues());
-    el.load.disabled = !c.load;
     el.url.disabled = !c.inputs;
     el.ranges.disabled = !c.inputs;
     modeInputs.forEach((m) => (m.disabled = !c.inputs));
@@ -395,12 +431,22 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.cancel.hidden = !state.running;
     el.cancel.disabled = !c.cancel;
     el.update.disabled = !c.update;
-    el.load.textContent = state.loading ? "Loading…" : "Load";
+    retry.disabled = state.loading || state.running;
+    el.startHint.textContent = startHint({
+      lookingUp: pending !== null || (inflight !== null && inflight.seq === currentSeq),
+      video: state.video,
+      running: state.running,
+      rangesText: state.rangesText,
+      ranges: state.ranges,
+    });
     el.folder.textContent = state.outputDir || "–";
     const sum = rangesSummary(state.rangesText, state.ranges, state.video?.durationSecs != null);
-    el.rangesStatus.textContent = state.video || state.rangesText.trim() === "" ? sum.text : "Load a video to check the ranges.";
+    el.rangesStatus.textContent =
+      state.video || state.rangesText.trim() === "" ? sum.text : "The ranges are checked once the video info has loaded.";
     el.rangesStatus.classList.toggle("error", sum.error);
     el.ranges.setAttribute("aria-invalid", sum.error ? "true" : "false");
+    // A lookup waiting for a yt-dlp update starts once the update is done.
+    if (pending && !inflight && !state.updating && !state.running) void runLookup(pending);
   }
 
   function setVideoError(msg: string) {
@@ -438,47 +484,127 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     rangesTimer = setTimeout(() => void checkRanges(), debounceMs);
   }
 
-  async function loadVideo() {
-    const url = el.url.value.trim();
-    if (!url) {
-      setVideoError("Enter a YouTube link.");
-      el.url.focus();
+  function showCard(info: VideoInfo | null) {
+    if (!info) {
+      el.card.hidden = true;
       return;
     }
-    state.loading = true;
-    state.video = null;
-    el.card.hidden = true;
+    el.title.textContent = info.title;
+    el.duration.textContent = info.durationSecs != null ? `Length ${formatDuration(info.durationSecs)}` : LENGTH_UNKNOWN;
+    if (info.thumbnail) {
+      el.thumb.src = info.thumbnail;
+      el.thumb.hidden = false;
+    } else {
+      el.thumb.removeAttribute("src");
+      el.thumb.hidden = true;
+    }
+    el.card.hidden = false;
+  }
+
+  /** The video shown is the one in the field, or none. */
+  function syncVideo() {
+    const video = (wantedId !== null && loaded.get(wantedId)) || null;
+    if (video === state.video) return;
+    state.video = video;
+    showCard(video);
+    void checkRanges();
+  }
+
+  /** Status line while a lookup runs or waits; false when none does. */
+  function lookupStatus(): boolean {
+    let text: string;
+    if (inflight && inflight.seq === currentSeq) text = "Getting video info from YouTube…";
+    else if (inflight && pending) text = "Finishing the previous lookup, then loading this link…";
+    else if (inflight) text = "Finishing the previous lookup…";
+    else if (pending && state.updating) text = "Waiting for the yt-dlp update to finish…";
+    else if (pending) text = "Getting video info from YouTube…";
+    else return false;
     setVideoError("");
-    el.videoStatus.textContent = "Getting video info from YouTube…";
+    el.videoStatus.textContent = text;
+    return true;
+  }
+
+  /** The field changed: which video does it name now? */
+  function urlChanged() {
+    const id = youtubeVideoId(el.url.value);
+    wantedId = id;
+    if (inflight) currentSeq = inflight.id === id ? inflight.seq : 0;
+    if (pending && pending.id !== id) {
+      pending = null;
+      state.loading = inflight !== null;
+    }
+    if (id !== null || el.url.value.trim() === "") el.urlHint.textContent = "";
+    syncVideo();
+    // An error or status about another link goes away.
+    if (!lookupStatus() && id !== lastRequestedId) setVideoError("");
+    render();
+  }
+
+  /** The user stopped typing, pasted, or pressed Enter. */
+  function settleUrl(force = false) {
+    clearTimeout(urlTimer);
+    urlTimer = undefined;
+    urlChanged();
+    const raw = el.url.value.trim();
+    if (raw === "") return;
+    const id = wantedId;
+    if (id === null) {
+      el.urlHint.textContent = BAD_LINK_HINT;
+      return;
+    }
+    if (inflight?.id === id || pending?.id === id || state.video) return;
+    // Enter asks again for a link whose lookup failed; typing does not.
+    if (id === lastRequestedId && !force) return;
+    requestLookup({ id, url: raw });
+  }
+
+  function requestLookup(l: Lookup) {
+    lastRequestedId = l.id;
+    if (inflight || state.updating) {
+      pending = l;
+      setVideoError("");
+      lookupStatus();
+      state.loading = true;
+      render();
+      return;
+    }
+    void runLookup(l);
+  }
+
+  async function runLookup(l: Lookup) {
+    const seq = ++lookupSeq;
+    inflight = { ...l, seq };
+    currentSeq = seq;
+    pending = null;
+    state.loading = true;
+    lookupStatus();
+    endBusy("video");
     beginBusy("video", el.videoMeta, el.videoLast, () => "yt-dlp", outsideJob);
     render();
+    let ok = false;
     try {
-      const raw = await api.videoInfo(url);
+      const raw = await api.videoInfo(l.url);
       // A length of 0 means "unknown": use the unknown-length path everywhere.
-      const info = { ...raw, durationSecs: knownLength(raw.durationSecs) };
-      state.video = info;
-      loadedUrl = url;
-      el.title.textContent = info.title;
-      el.duration.textContent = info.durationSecs != null ? `Length ${formatDuration(info.durationSecs)}` : LENGTH_UNKNOWN;
-      if (info.thumbnail) {
-        el.thumb.src = info.thumbnail;
-        el.thumb.hidden = false;
-      } else {
-        el.thumb.removeAttribute("src");
-        el.thumb.hidden = true;
-      }
-      el.card.hidden = false;
-      el.videoStatus.textContent = "";
-      endBusy("video");
+      loaded.set(l.id, { ...raw, durationSecs: knownLength(raw.durationSecs) });
+      ok = true;
     } catch (e) {
       const lines = endBusy("video");
-      setVideoError(errorText(e));
-      videoErr.show(lines);
-    } finally {
-      state.loading = false;
-      render();
+      if (seq === currentSeq) {
+        setVideoError(errorText(e));
+        videoErr.show(lines);
+      }
     }
-    await checkRanges();
+    endBusy("video");
+    inflight = null;
+    state.loading = pending !== null;
+    if (seq === currentSeq) {
+      currentSeq = 0;
+      if (ok) el.videoStatus.textContent = "";
+    } else if (!lookupStatus()) {
+      el.videoStatus.textContent = "";
+    }
+    syncVideo();
+    render(); // starts the pending lookup, if any
   }
 
   function showOutputs(paths: string[]) {
@@ -533,8 +659,10 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
 
   async function startJob() {
     el.formError.textContent = "";
-    if (el.url.value.trim() !== loadedUrl) {
-      el.formError.textContent = "The link changed. Press Load first.";
+    // Never download anything other than the video shown.
+    const id = youtubeVideoId(el.url.value);
+    if (!state.video || id === null || loaded.get(id) !== state.video) {
+      el.formError.textContent = "Wait for the video info to load first.";
       return;
     }
     const built = buildRequest(formValues());
@@ -627,17 +755,31 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   }
 
   // events
+  // Enter in the field: look the link up now (the form never submits).
   el.urlForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    void loadVideo();
+    settleUrl(true);
   });
-  el.url.addEventListener("input", () => {
-    if (state.video && el.url.value.trim() !== loadedUrl) {
-      state.video = null;
-      state.ranges = null;
-      el.card.hidden = true;
-      render();
-    }
+  el.url.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    settleUrl(true);
+  });
+  el.url.addEventListener("paste", () => (pasted = true));
+  el.url.addEventListener("input", (e) => {
+    const type = (e as InputEvent).inputType ?? "";
+    const now = pasted || type === "insertFromPaste" || type === "insertFromDrop";
+    pasted = false;
+    clearTimeout(urlTimer);
+    el.urlHint.textContent = "";
+    urlChanged();
+    if (now) settleUrl();
+    else urlTimer = setTimeout(() => settleUrl(), urlDebounceMs);
+  });
+  retry.addEventListener("click", () => {
+    const id = youtubeVideoId(el.url.value);
+    if (id === null || inflight || state.running) return;
+    requestLookup({ id, url: el.url.value.trim() });
   });
   el.ranges.addEventListener("input", scheduleRangesCheck);
   for (const m of modeInputs) {

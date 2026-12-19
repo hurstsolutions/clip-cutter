@@ -37,9 +37,20 @@ function fakeApi(over: Partial<Api> = {}) {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
+/** Puts a link in the field as typing (one input event) or pasting does. */
+function typeUrl(value: string, how: "type" | "paste" = "type") {
+  const u = $<HTMLInputElement>("url");
+  u.value = value;
+  if (how === "paste") u.dispatchEvent(new Event("paste"));
+  u.dispatchEvent(new InputEvent("input", { inputType: how === "paste" ? "insertFromPaste" : "insertText" }));
+}
+
+function pressEnter() {
+  $("url").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+}
+
 async function loadVideo() {
-  $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
-  $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  typeUrl("https://youtu.be/dQw4w9WgXcQ", "paste");
   await flush();
   await flush();
 }
@@ -286,8 +297,7 @@ describe("app", () => {
         videoInfo: vi.fn(() => new Promise<VideoInfo>((r) => (resolve = r))),
       });
       await mountApp(document, api, { debounceMs: 0 });
-      $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
-      $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      typeUrl("https://youtu.be/dQw4w9WgXcQ", "paste");
       await tick(0);
       expect($("video-status").textContent).toBe("Getting video info from YouTube…");
       expect($("video-status").getAttribute("aria-live")).toBe("polite");
@@ -321,8 +331,7 @@ describe("app", () => {
         }),
       });
       await mountApp(document, api, { debounceMs: 0 });
-      $<HTMLInputElement>("url").value = "https://youtu.be/dQw4w9WgXcQ";
-      $<HTMLFormElement>("url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      typeUrl("https://youtu.be/dQw4w9WgXcQ", "paste");
       await tick(0);
       await tick(0);
       $("start").click();
@@ -502,10 +511,15 @@ describe("app", () => {
     $("video-open-log").click();
     await flush();
     expect(api.openLogFolder).toHaveBeenCalled();
-    // a new load clears it
+    // Try again repeats the lookup and clears it
+    expect($("video-retry").textContent).toBe("Try again");
     vi.mocked(api.videoInfo).mockImplementation(async () => ({ id: "dQw4w9WgXcQ", title: "T", durationSecs: 10, thumbnail: null }));
-    await loadVideo();
+    $("video-retry").click();
+    await flush();
+    await flush();
+    expect(api.videoInfo).toHaveBeenCalledTimes(2);
     expect($("video-error").hidden).toBe(true);
+    expect($("video-card").hidden).toBe(false);
   });
 
   it("shows a failed yt-dlp update with details", async () => {
@@ -524,7 +538,6 @@ describe("app", () => {
     expect($("update-status").textContent).toBe("Updating yt-dlp…");
     expect($("update-meta").hidden).toBe(false);
     expect($("update-meta").textContent).toMatch(/^Elapsed 0:0\d$/);
-    expect($<HTMLButtonElement>("load").disabled).toBe(true);
     activity({ jobId: null, at: Date.now(), level: "info", source: "yt-dlp", text: "Updating to stable@2026.12.01" });
     activity({ jobId: null, at: Date.now(), level: "error", source: "yt-dlp", text: "ERROR: Unable to write to ~/Library/..." });
     expect($("update-last").textContent).toBe("yt-dlp: ERROR: Unable to write to ~/Library/...");
@@ -540,5 +553,223 @@ describe("app", () => {
     expect($("footer-copy-diagnostics")).not.toBeNull();
     expect($("footer-open-log")).not.toBeNull();
     expect($<HTMLButtonElement>("update").disabled).toBe(false);
+  });
+
+  describe("loading the video by itself", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+    const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+    const ID = "dQw4w9WgXcQ";
+    const info = (id: string, title = id): VideoInfo => ({ id, title, durationSecs: 100, thumbnail: null });
+
+    /** videoInfo calls that the test resolves or rejects by hand. */
+    function manualLookups() {
+      const calls: { url: string; resolve: (v: VideoInfo) => void; reject: (e: unknown) => void }[] = [];
+      let running = 0;
+      let maxRunning = 0;
+      const videoInfo = vi.fn(
+        (url: string) =>
+          new Promise<VideoInfo>((resolve, reject) => {
+            running++;
+            maxRunning = Math.max(maxRunning, running);
+            const done = <T,>(f: (x: T) => void) => (x: T) => {
+              running--;
+              f(x);
+            };
+            calls.push({ url, resolve: done(resolve), reject: done(reject) });
+          }),
+      );
+      return { calls, videoInfo, maxRunning: () => maxRunning };
+    }
+
+    it("has no Load button and keeps the field's label", async () => {
+      await mountApp(document, fakeApi(), { debounceMs: 0 });
+      expect(document.getElementById("load")).toBeNull();
+      expect(document.querySelector('label[for="url"]')!.textContent).toBe("YouTube link");
+      expect($("video-status").getAttribute("aria-live")).toBe("polite");
+      expect($("start").textContent).toBe("Download & cut");
+    });
+
+    it("starts right away on paste and shows that it is busy", async () => {
+      const m = manualLookups();
+      const api = fakeApi({ videoInfo: m.videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      expect(api.videoInfo).toHaveBeenCalledWith(`https://youtu.be/${ID}`);
+      expect($("video-status").textContent).toBe("Getting video info from YouTube…");
+      expect($("video-meta").hidden).toBe(false);
+      expect($("start-hint").textContent).toBe("Loading the video info…");
+      expect($<HTMLButtonElement>("start").disabled).toBe(true);
+      m.calls[0].resolve(info(ID, "Song"));
+      await tick();
+      expect($("video-title").textContent).toBe("Song");
+      expect($("video-meta").hidden).toBe(true);
+      expect($("start-hint").textContent).toBe("");
+      expect($<HTMLButtonElement>("start").disabled).toBe(false);
+      // never downloads by itself
+      await tick(5000);
+      expect(api.startJob).not.toHaveBeenCalled();
+      $("start").click();
+      await tick();
+      expect(api.startJob).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts 600 ms after typing stops", async () => {
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl("https://youtu.be/dQw4w9W");
+      await tick(300);
+      typeUrl(`https://youtu.be/${ID}`);
+      await tick(599);
+      expect(api.videoInfo).not.toHaveBeenCalled();
+      expect($("url-hint").textContent).toBe("");
+      await tick(1);
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+      await tick();
+      expect($("video-card").hidden).toBe(false);
+    });
+
+    it("Enter starts right away", async () => {
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://www.youtube.com/watch?v=${ID}`);
+      pressEnter();
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+      await tick(1000);
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not look up the same video twice in a row, in any link form", async () => {
+      const api = fakeApi({ videoInfo: vi.fn(async () => info(ID)) });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      await tick();
+      for (const u of [`https://www.youtube.com/watch?v=${ID}&t=42s`, `https://www.youtube.com/shorts/${ID}`, `https://youtu.be/${ID}`]) {
+        typeUrl(u, "paste");
+        await tick(1000);
+        pressEnter();
+        await tick();
+        expect($("video-card").hidden).toBe(false);
+      }
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores a stale result and loads the new link after it, one lookup at a time", async () => {
+      const m = manualLookups();
+      const api = fakeApi({ videoInfo: m.videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl("https://youtu.be/aaaaaaaaaaa", "paste");
+      typeUrl("https://youtu.be/bbbbbbbbbbb", "paste");
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+      expect($("video-status").textContent).toBe("Finishing the previous lookup, then loading this link…");
+      expect($("start-hint").textContent).toBe("Loading the video info…");
+      m.calls[0].resolve(info("aaaaaaaaaaa", "Old"));
+      await tick();
+      expect($("video-title").textContent).not.toBe("Old");
+      expect(api.videoInfo).toHaveBeenCalledTimes(2);
+      expect(m.calls[1].url).toBe("https://youtu.be/bbbbbbbbbbb");
+      expect($("video-card").hidden).toBe(true);
+      expect($("video-status").textContent).toBe("Getting video info from YouTube…");
+      m.calls[1].resolve(info("bbbbbbbbbbb", "New"));
+      await tick();
+      expect($("video-title").textContent).toBe("New");
+      expect($("video-card").hidden).toBe(false);
+      expect(m.maxRunning()).toBe(1);
+    });
+
+    it("ignores a stale error too", async () => {
+      const m = manualLookups();
+      const api = fakeApi({ videoInfo: m.videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl("https://youtu.be/aaaaaaaaaaa", "paste");
+      typeUrl("https://youtu.be/bbbbbbbbbbb", "paste");
+      m.calls[0].reject("video unavailable");
+      await tick();
+      expect($("video-status").textContent).toBe("Getting video info from YouTube…");
+      expect($("video-error").hidden).toBe(true);
+      m.calls[1].resolve(info("bbbbbbbbbbb", "New"));
+      await tick();
+      expect($("video-title").textContent).toBe("New");
+    });
+
+    it("clearing the field clears the video card", async () => {
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      await tick();
+      expect($("video-card").hidden).toBe(false);
+      typeUrl("");
+      expect($("video-card").hidden).toBe(true);
+      expect($<HTMLButtonElement>("start").disabled).toBe(true);
+      expect($("start-hint").textContent).toBe("Paste a YouTube video link above.");
+      await tick(1000);
+      expect($("url-hint").textContent).toBe("");
+    });
+
+    it("a changed link disables Download at once, before its lookup", async () => {
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      await tick();
+      expect($<HTMLButtonElement>("start").disabled).toBe(false);
+      typeUrl("https://youtu.be/bbbbbbbbbbb");
+      expect($<HTMLButtonElement>("start").disabled).toBe(true);
+      $("start").click();
+      await tick();
+      expect(api.startJob).not.toHaveBeenCalled();
+    });
+
+    it("hints at an invalid link only after typing stops or on paste, without a lookup", async () => {
+      const api = fakeApi();
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl("https://vimeo.com/123456");
+      await tick(300);
+      expect($("url-hint").textContent).toBe("");
+      await tick(300);
+      expect($("url-hint").textContent).toBe("That doesn't look like a YouTube video link.");
+      typeUrl("https://vimeo.com/1234567");
+      expect($("url-hint").textContent).toBe("");
+      document.body.innerHTML = body;
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl("https://www.youtube.com/playlist?list=PL1", "paste");
+      expect($("url-hint").textContent).toBe("That doesn't look like a YouTube video link.");
+      expect(api.videoInfo).not.toHaveBeenCalled();
+    });
+
+    it("Try again repeats a failed lookup; typing the same link does not", async () => {
+      const videoInfo = vi.fn(async (): Promise<VideoInfo> => Promise.reject("Getting video info timed out after 180 s."));
+      const api = fakeApi({ videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      await tick();
+      expect($("video-status").textContent).toBe("Getting video info timed out after 180 s.");
+      expect($("video-error").hidden).toBe(false);
+      expect($("video-copy-diagnostics")).not.toBeNull();
+      typeUrl(`https://youtu.be/${ID}?t=1`);
+      await tick(1000);
+      expect(videoInfo).toHaveBeenCalledTimes(1);
+      expect($("video-status").textContent).toBe("Getting video info timed out after 180 s.");
+      videoInfo.mockImplementation(async () => info(ID, "Back"));
+      $("video-retry").click();
+      await tick();
+      expect(videoInfo).toHaveBeenCalledTimes(2);
+      expect($("video-title").textContent).toBe("Back");
+      expect($("video-error").hidden).toBe(true);
+      expect($<HTMLButtonElement>("start").disabled).toBe(false);
+    });
+
+    it("waits for a yt-dlp update before looking up", async () => {
+      let finish: (v: string) => void = () => {};
+      const api = fakeApi({ updateYtdlp: vi.fn(() => new Promise<string>((r) => (finish = r))) });
+      await mountApp(document, api, { debounceMs: 0 });
+      $("update").click();
+      await tick();
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      expect(api.videoInfo).not.toHaveBeenCalled();
+      expect($("video-status").textContent).toBe("Waiting for the yt-dlp update to finish…");
+      finish("2026.12.12");
+      await tick();
+      expect(api.videoInfo).toHaveBeenCalledTimes(1);
+    });
   });
 });

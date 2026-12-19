@@ -18,7 +18,7 @@ binaries (sidecars) yt-dlp, deno (JavaScript runtime yt-dlp needs for YouTube), 
 Pipeline for one job:
 
 1. `cc_download::validate_url` accepts only a single YouTube video URL (see Rules).
-2. `cc_download::fetch_info` runs `yt-dlp --dump-single-json` and returns title, id and duration.
+2. `cc_download::fetch_info` runs `yt-dlp --dump-single-json` and returns title, id and duration. The UI starts this by itself as soon as the link field holds something that looks like one YouTube video (on paste or Enter at once, otherwise 600 ms after typing stops); there is no Load button. One lookup runs at a time; a result for a link that has since changed is ignored, and the same video id is not looked up twice in a row. Nothing downloads until the user presses "Download & cut".
 3. The user enters ranges; the UI validates them live with `cc_core::parse_ranges` (via a Tauri command).
 4. `cc_download::download` downloads the full video into a private temp work folder as `<id>.mp4`.
 5. `cc_core::probe` reads duration, audio presence, size and frame rate with ffprobe.
