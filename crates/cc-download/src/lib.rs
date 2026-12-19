@@ -1390,6 +1390,9 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
 /// Run `yt-dlp -v -U` on the updatable copy; returns the new version. Its whole output goes
 /// to `activity` (not rate-limited), whether the update works or not.
 pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError> {
+    // What the copy was before, to tell a real update from "yt-dlp is up to date".
+    let before_stamp = FileStamp::of(ytdlp_copy);
+    let before_version = ytdlp_version(ytdlp_copy).ok();
     let mut feed = Feed::unlimited(activity);
     feed.app(format!(
         "Updating yt-dlp (yt-dlp -U, gives up after {} s)",
@@ -1414,13 +1417,21 @@ pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError
     forget_version(ytdlp_copy);
     let v = read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))?;
     // From now on the copy is kept across app updates while it is newer than the bundled one.
+    // Only if `-U` really changed it: "yt-dlp is up to date" leaves the copy the bundled
+    // binary, which an app update must still replace.
+    let changed = before_version.as_deref() != Some(v.as_str())
+        || before_stamp.is_none()
+        || FileStamp::of(ytdlp_copy) != before_stamp;
     if let Some(bin) = ytdlp_copy.parent() {
-        let from = CopyRecord::read(bin).and_then(|r| r.from);
-        let _ = CopyRecord {
-            from,
-            updated: true,
+        let record = CopyRecord::read(bin);
+        let was_updated = record.as_ref().is_some_and(|r| r.updated);
+        if changed && !was_updated {
+            let _ = CopyRecord {
+                from: record.and_then(|r| r.from),
+                updated: true,
+            }
+            .write(bin);
         }
-        .write(bin);
     }
     feed.app(format!("yt-dlp is now version {v}"));
     Ok(v)

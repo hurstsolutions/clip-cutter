@@ -46,6 +46,11 @@ if [ "$want_update" = 1 ]; then
     echo "ERROR: Unable to obtain version info (HTTP Error 404); Please try again later" >&2
     exit 1
   fi
+  if [ "$FAKE_MODE" = update_none ]; then
+    echo "Latest version: stable@$FAKE_VERSION from yt-dlp/yt-dlp"
+    echo "yt-dlp is up to date (stable@$FAKE_VERSION from yt-dlp/yt-dlp)"
+    exit 0
+  fi
   echo "Current version: stable@$FAKE_VERSION from yt-dlp/yt-dlp"
   echo "Updating to stable@$FAKE_NEW_VERSION from yt-dlp/yt-dlp ..."
   echo "$FAKE_NEW_VERSION" > "$0.version"
