@@ -14,7 +14,8 @@
 # app too, so instead each sidecar gets only what it needs:
 #
 #   deno            allow-jit, allow-unsigned-executable-memory  (entitlements/deno.plist)
-#   yt-dlp          disable-library-validation                   (entitlements/yt-dlp.plist)
+#   yt-dlp          disable-library-validation,                  (entitlements/yt-dlp.plist)
+#                   allow-unsigned-executable-memory (libffi/ctypes on Intel)
 #   ffmpeg/ffprobe  none (static builds)
 #   main app        none
 #
@@ -65,7 +66,7 @@ expect() {
   fi
 }
 expect deno "com.apple.security.cs.allow-jit com.apple.security.cs.allow-unsigned-executable-memory"
-expect yt-dlp "com.apple.security.cs.disable-library-validation"
+expect yt-dlp "com.apple.security.cs.allow-unsigned-executable-memory com.apple.security.cs.disable-library-validation"
 expect ffmpeg ""
 expect ffprobe ""
 expect "$main" ""
