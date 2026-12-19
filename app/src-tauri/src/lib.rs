@@ -4,7 +4,11 @@ pub use cc_job::{job, paths};
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use cc_core::activity::{elapsed_text, ActivityLine, Level, Source};
+use cc_job::activity::{failure_lines, ActivityEvent, ACTIVITY_EVENT};
+use cc_job::log::{LogFile, READ_TAIL_BYTES};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,6 +19,7 @@ use paths::OutputRegistry;
 use pipeline::{Sidecars, ToolPipeline};
 use state::{ExitControl, ExitDecision, OutputDirs, ToolCache};
 
+mod diag;
 mod state;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
@@ -34,6 +39,28 @@ struct AppState {
     /// Held while yt-dlp is updated, while the sidecars are located (which can
     /// rewrite the updatable yt-dlp copy) and while start_job reserves the slot.
     updating: Mutex<()>,
+    /// `<app log dir>/clipcutter.log`, set at startup.
+    log: OnceLock<Arc<LogFile>>,
+}
+
+/// Send one activity line to the UI (`activity` event) and append it to the log file.
+fn activity(app: &AppHandle, job_id: Option<u64>, line: ActivityLine) {
+    let ev = ActivityEvent::new(job_id, line);
+    if let Some(log) = app.state::<AppState>().log.get() {
+        log.append(&ev.log_line());
+    }
+    let _ = app.emit(ACTIVITY_EVENT, ev);
+}
+
+fn app_line(app: &AppHandle, level: Level, text: impl Into<String>) {
+    activity(app, None, ActivityLine::new(level, Source::App, text));
+}
+
+/// Log a failure outside a job: the message, then the tool's last lines (if any).
+fn log_failure(app: &AppHandle, message: &str, output: Option<&str>) {
+    for l in failure_lines(message, output, Source::YtDlp) {
+        activity(app, None, l);
+    }
 }
 
 #[derive(Serialize)]
@@ -48,7 +75,32 @@ fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
         .path()
         .app_data_dir()
         .map_err(|e| format!("cannot find the app data folder: {e}"))?;
-    Sidecars::locate(&paths::exe_dir()?, &data_dir)
+    app_line(app, Level::Info, "Preparing the bundled tools");
+    let started = std::time::Instant::now();
+    let r = Sidecars::locate(&paths::exe_dir()?, &data_dir);
+    match &r {
+        Ok(t) => app_line(
+            app,
+            Level::Info,
+            format!(
+                "Bundled tools ready in {} (yt-dlp: {}{}; deno: {})",
+                elapsed_text(started.elapsed()),
+                t.ytdlp.display(),
+                if t.ytdlp_updatable {
+                    ""
+                } else {
+                    ", the bundled copy: the app data folder is not writable"
+                },
+                if t.deno.is_some() {
+                    "yes"
+                } else {
+                    "not bundled"
+                }
+            ),
+        ),
+        Err(e) => log_failure(app, e, None),
+    }
+    r
 }
 
 /// The sidecars, located on first use (normally already at startup). Blocks
@@ -74,9 +126,14 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
     blocking(move || {
         let tools = sidecars(&app)?;
         let never = Arc::new(AtomicBool::new(false));
-        cc_download::fetch_info(&tools.ytdlp, tools.deno.as_deref(), &url, &never)
+        let mut sink = |l: ActivityLine| activity(&app, None, l);
+        cc_download::fetch_info(&tools.ytdlp, tools.deno.as_deref(), &url, &never, &mut sink)
             .map(|v| job::video_info_dto(&v))
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                let msg = e.to_string();
+                log_failure(&app, &msg, e.output());
+                msg
+            })
     })
     .await?
 }
@@ -141,12 +198,14 @@ fn start_job(
                         let _ = emitter.emit(PROGRESS_EVENT, e);
                     };
                     let mut on_output = |p: &std::path::Path| outputs.add(p);
+                    let mut on_activity = |l: ActivityLine| activity(&emitter, Some(id), l);
                     let mut env = job::JobEnv {
                         id,
                         cancel,
                         temp_parent: std::env::temp_dir(),
                         emit: &mut emit,
                         on_output: &mut on_output,
+                        activity: &mut on_activity,
                     };
                     job::run_job(&pipeline, &checked, &mut env)
                 },
@@ -244,18 +303,25 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
         let st = app.state::<AppState>();
         // start_job holds this lock while it reserves the job slot, so the two cannot race;
         // locating the sidecars (which may rewrite the yt-dlp copy) holds it too.
-        let guard = st
-            .updating
-            .try_lock()
-            .map_err(|_| "An update is already running.".to_string())?;
+        let refuse = |msg: &str| {
+            log_failure(&app, msg, None);
+            Err(msg.to_string())
+        };
+        let Ok(guard) = st.updating.try_lock() else {
+            return refuse("An update is already running.");
+        };
         if st.slot.is_busy() {
-            return Err("Wait for the current job to finish before updating yt-dlp.".to_string());
+            return refuse("Wait for the current job to finish before updating yt-dlp.");
         }
-        let tools = st.tools.get_or_locate(&guard, || locate_sidecars(&app))?;
+        let tools = match st.tools.get_or_locate(&guard, || locate_sidecars(&app)) {
+            Ok(t) => t,
+            Err(e) => return refuse(&e),
+        };
         if !tools.ytdlp_updatable {
-            return Err("yt-dlp cannot be updated: the app data folder is not writable.".into());
+            return refuse("yt-dlp cannot be updated: the app data folder is not writable.");
         }
-        match cc_download::update_ytdlp(&tools.ytdlp) {
+        let mut sink = |l: ActivityLine| activity(&app, None, l);
+        match cc_download::update_ytdlp(&tools.ytdlp, &mut sink) {
             Ok(v) => {
                 st.tools.set_ytdlp_version(Some(v.clone()));
                 Ok(v)
@@ -263,11 +329,79 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
             Err(e) => {
                 // The copy may be broken now: locate (and re-copy) again next time.
                 st.tools.invalidate();
-                Err(e.to_string())
+                // yt-dlp's whole output is already in the log (update_ytdlp logs every line).
+                let msg = e.to_string();
+                log_failure(&app, &msg, None);
+                Err(msg)
             }
         }
     })
     .await?
+}
+
+fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_log_dir()
+        .map_err(|e| format!("cannot find the log folder: {e}"))
+}
+
+#[tauri::command]
+async fn read_log(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let st = app.state::<AppState>();
+        let log = st.log.get().ok_or("The log file is not open.")?;
+        Ok(log.read_tail(READ_TAIL_BYTES))
+    })
+    .await?
+}
+
+#[tauri::command]
+fn open_log_folder(app: AppHandle) -> Result<(), String> {
+    let dir = log_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the log folder: {e}"))?;
+    tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn diagnostics(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let st = app.state::<AppState>();
+        app_line(&app, Level::Info, "Making a diagnostics report");
+        // Never run the yt-dlp copy while it is being updated or replaced.
+        let guard = st.updating.try_lock().ok();
+        let places = diag::Places {
+            exe_dir: paths::exe_dir()?,
+            data_dir: app.path().app_data_dir().ok(),
+            log_dir: log_dir(&app).ok(),
+            may_run_copy: guard.is_some(),
+        };
+        let lines = st
+            .log
+            .get()
+            .map(|l| l.last_lines(diag::REPORT_LOG_LINES))
+            .unwrap_or_default();
+        let version = app.package_info().version.to_string();
+        let report = diag::report(&places, &version, &lines);
+        drop(guard);
+        Ok(report)
+    })
+    .await?
+}
+
+/// The first log line of a run: app version, OS and processor.
+fn log_startup(app: &AppHandle) {
+    let version = app.package_info().version.to_string();
+    let cpu = diag::cpu();
+    app_line(
+        app,
+        Level::Info,
+        format!(
+            "ClipCutter {version} starting on {}, {} ({})",
+            diag::os_description(),
+            std::env::consts::ARCH,
+            cpu.describe()
+        ),
+    );
 }
 
 /// A close or quit request: if a job runs, hold it, cancel the job (which kills
@@ -302,11 +436,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .setup(|app| {
-            // Locate the sidecars and prepare the updatable yt-dlp copy once, off the main thread.
+            if let Ok(dir) = log_dir(app.handle()) {
+                let _ = app.state::<AppState>().log.set(Arc::new(LogFile::new(dir)));
+            }
+            // Log the startup line, then locate the sidecars and prepare the updatable yt-dlp
+            // copy once, off the main thread.
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("clipcutter-sidecars".into())
                 .spawn(move || {
+                    log_startup(&handle);
                     let _ = sidecars(&handle);
                 })?;
             let handle = app.handle().clone();
@@ -324,7 +463,10 @@ pub fn run() {
             pick_output_dir,
             reveal_output,
             tool_versions,
-            update_ytdlp
+            update_ytdlp,
+            read_log,
+            open_log_folder,
+            diagnostics
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
