@@ -55,7 +55,7 @@ jobs:
           mac+='"sidecars":"universal-apple-darwin,aarch64-apple-darwin,x86_64-apple-darwin",'
           mac+='"rust-targets":"aarch64-apple-darwin x86_64-apple-darwin"}'
           win='{"id":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc","sidecars":"x86_64-pc-windows-msvc","rust-targets":"x86_64-pc-windows-msvc","bundles":"msi,nsis"}'
-          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"appimage"}'
+          linux='{"id":"linux","os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","sidecars":"x86_64-unknown-linux-gnu","rust-targets":"x86_64-unknown-linux-gnu","bundles":"deb"}'
           case "$PLATFORMS" in
             all) list="$mac,$win,$linux" ;;
             mac) list="$mac" ;;
@@ -195,7 +195,7 @@ jobs:
         run: |
           mkdir -p dist-release
           find "target/$TARGET/release/bundle" -type f \
-            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.AppImage' \) \
+            \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' \) \
             -exec cp {} dist-release/ \;
           ls -la dist-release
           test -n "$(ls -A dist-release)"

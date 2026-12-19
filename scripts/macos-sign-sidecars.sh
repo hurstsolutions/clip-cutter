@@ -54,7 +54,6 @@ is_macho() {
 }
 # Every Mach-O file in the yt-dlp folder except the launcher, deepest paths first.
 ytdlp_libs="$(mktemp)"
-trap 'rm -f "$ytdlp_libs"' EXIT
 find "$ytdlp_dir/_internal" -type f -print | awk -F/ '{ print NF "\t" $0 }' | sort -rn | cut -f2- |
   while IFS= read -r f; do if is_macho "$f"; then printf '%s\n' "$f"; fi; done > "$ytdlp_libs"
 test -s "$ytdlp_libs" || { echo "no Mach-O files found in $ytdlp_dir/_internal" >&2; exit 1; }
@@ -62,7 +61,18 @@ if find "$ytdlp_dir" -type l | grep -q .; then
   echo "error: $ytdlp_dir contains symlinks; this script only handles plain files" >&2; exit 1
 fi
 echo "yt-dlp: signing $(wc -l < "$ytdlp_libs" | tr -d ' ') libraries in _internal"
-while IFS= read -r f; do sign "$f" > /dev/null; done < "$ytdlp_libs"
+# codesign refuses a file inside a folder named *.framework that is not a real
+# framework bundle ("bundle format is ambiguous"; the zip has
+# _internal/Python.framework/Python). The signature lives inside the Mach-O
+# file, so sign and check a copy in a scratch folder and put the bytes back.
+scratch="$(mktemp -d)"
+trap 'rm -f "$ytdlp_libs"; rm -rf "$scratch"' EXIT
+sign_lib() {
+  cp "$1" "$scratch/lib"
+  sign "$scratch/lib" > /dev/null
+  cat "$scratch/lib" > "$1"
+}
+while IFS= read -r f; do sign_lib "$f"; done < "$ytdlp_libs"
 
 sign --entitlements "$ents/deno.plist" "$macos/deno"
 sign --entitlements "$ents/yt-dlp.plist" "$ytdlp"
@@ -100,9 +110,10 @@ expect_path "$ytdlp" "com.apple.security.cs.allow-unsigned-executable-memory com
 # Every yt-dlp library: a valid signature with the hardened runtime, no entitlements.
 n=0
 while IFS= read -r f; do
-  codesign --verify --strict "$f" || { echo "error: $f does not verify" >&2; exit 1; }
-  case ",$(runtime_flags "$f")," in *,runtime,*) ;; *) echo "error: $f is not signed with the hardened runtime" >&2; exit 1 ;; esac
-  test -z "$(entitlement_keys "$f")" || { echo "error: $f has entitlements" >&2; exit 1; }
+  cp "$f" "$scratch/check"
+  codesign --verify --strict "$scratch/check" || { echo "error: $f does not verify" >&2; exit 1; }
+  case ",$(runtime_flags "$scratch/check")," in *,runtime,*) ;; *) echo "error: $f is not signed with the hardened runtime" >&2; exit 1 ;; esac
+  test -z "$(entitlement_keys "$scratch/check")" || { echo "error: $f has entitlements" >&2; exit 1; }
   n=$((n + 1))
 done < "$ytdlp_libs"
 echo "yt-dlp: $n libraries signed with the hardened runtime"
