@@ -9,35 +9,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-14, macos-latest]
+        os: [macos-15-intel, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
       - name: Run checks
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -x
-          t() { local s=$(date +%s); perl -e 'alarm shift; exec @ARGV' 90 "$@" >/tmp/out 2>&1; local rc=$?; echo "rc=$rc took=$(( $(date +%s)-s ))s"; tail -5 /tmp/out; }
-          uname -m; sw_vers
+          t() { local s=$(date +%s); perl -e 'alarm shift; exec @ARGV' 40 "$@" >/tmp/out 2>&1; local rc=$?; echo "RESULT rc=$rc took=$(( $(date +%s)-s ))s $(tail -1 /tmp/out)"; pkill -9 -f "$PWD/" 2>/dev/null || true; }
+          q() { xattr -w com.apple.quarantine "03c1;6b26af9d;Zen;5AF79789-E1D4-41D5-8DBE-D9BBD1A2E6F8" "$1"; }
+          uname -m
           D=$RUNNER_TEMP/d; mkdir -p $D; cd $D
-          curl -fsSL -o raw https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos
-          chmod +x raw; lipo -info raw; codesign -dv raw 2>&1 | head -5
-          echo "== raw yt-dlp_macos"; t ./raw --version; t ./raw --version
-          cp raw signed; codesign --force --sign - --options runtime --timestamp=none --entitlements "$GITHUB_WORKSPACE/scripts/entitlements/yt-dlp.plist" signed
-          echo "== re-signed like the app (hardened runtime)"; t ./signed --version
-          cp raw signed-noruntime; codesign --force --sign - --timestamp=none signed-noruntime
-          echo "== re-signed, no hardened runtime"; t ./signed-noruntime --version
-          echo "== x86_64 slice forced"; arch -x86_64 ./signed --version >/dev/null 2>&1 && echo x86 ok || echo x86 fail
-          echo "== build 4 dmg"
-          gh release download build-4 -R "$GITHUB_REPOSITORY" -p '*universal.dmg' -D .
-          hdiutil attach -nobrowse -readonly -mountpoint /tmp/cc ClipCutter_*_universal.dmg
-          ls -l /tmp/cc/ClipCutter.app/Contents/MacOS
-          codesign -dv --entitlements - /tmp/cc/ClipCutter.app/Contents/MacOS/yt-dlp 2>&1 | head -20
-          t /tmp/cc/ClipCutter.app/Contents/MacOS/yt-dlp --version
-          cp /tmp/cc/ClipCutter.app/Contents/MacOS/yt-dlp copy; t ./copy --version
-          echo "== verbose bootloader"; PYINSTALLER_DEBUG=1 perl -e 'alarm 60; exec @ARGV' ./copy --version 2>&1 | tail -30 || true
-          echo "== sample a hung run"
-          ./copy --version >/dev/null 2>&1 & p=$!; sleep 25
-          if kill -0 $p 2>/dev/null; then ps -o pid,ppid,stat,etime,command -g $p || ps -ax -o pid,ppid,stat,etime,command | grep -i copy; sample $p 5 -file /tmp/s.txt >/dev/null 2>&1; head -60 /tmp/s.txt; for c in $(pgrep -P $p); do sample $c 5 -file /tmp/c.txt >/dev/null 2>&1; head -60 /tmp/c.txt; done; kill -9 $p; fi
-          log show --last 3m --predicate 'process == "kernel" OR process == "amfid" OR process == "syspolicyd"' 2>/dev/null | grep -i -E "copy|yt-dlp|signature|library" | tail -30 || true
+          curl -fsSL -o raw https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos; chmod +x raw
+          cp raw old; codesign --force --sign - --options runtime --timestamp=none --entitlements "$GITHUB_WORKSPACE/scripts/entitlements/yt-dlp.plist" old
+          cp raw new; codesign --force --sign - --options runtime --timestamp=none --entitlements "$GITHUB_WORKSPACE/diag/ent2.plist" new
+          echo "== old entitlements, no quarantine"; t ./old --version
+          cp old oldq; q oldq; echo "== old entitlements, quarantined"; t ./oldq --version
+          cp new newq; q newq; echo "== new entitlements, quarantined"; t ./newq --version
+          cp raw rawq; q rawq; echo "== raw, quarantined"; t ./rawq --version
