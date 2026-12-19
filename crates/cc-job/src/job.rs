@@ -518,6 +518,14 @@ fn mentions_disk_full(raw: &str) -> bool {
 /// is full (`temp`: the temporary folder, else the output folder). Others pass through.
 fn locate_disk_full(e: JobError, temp: bool, dir: &Path) -> JobError {
     match e {
+        // A tool's error with its output (yt-dlp's `[Errno 28] No space left on device`): the
+        // same message, the output kept for the details.
+        JobError::Tool { message, output } => {
+            match locate_disk_full(JobError::Failed(message), temp, dir) {
+                JobError::Failed(message) => JobError::Tool { message, output },
+                e => e,
+            }
+        }
         JobError::Failed(m) if !m.starts_with(DISK_FULL_PREFIX) && mentions_disk_full(&m) => {
             JobError::Failed(if temp {
                 format!(
@@ -558,6 +566,17 @@ const FFPROBE_FAILED: &str = "ffprobe failed:";
 pub fn user_error(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim();
     let details = || Some(cap_chars(raw, MAX_DETAILS_CHARS));
+    // A bundled tool that could not be started at all ("Permission denied", "Access is
+    // denied" from an antivirus, a missing file) is not about the output folder.
+    if let Some(tool) = could_not_start(raw) {
+        return (
+            format!(
+                "ClipCutter could not start {tool} (see the details). Try again; if it keeps \
+                 happening, restart ClipCutter or reinstall it."
+            ),
+            details(),
+        );
+    }
     // Our own disk-space messages already say which drive; show them as they are.
     let ours = raw.starts_with(DISK_FULL_PREFIX);
     if let Some(short) = known_failure(raw).filter(|_| !ours) {
@@ -588,6 +607,14 @@ pub fn user_error(raw: &str) -> (String, Option<String>) {
     let msg = cap_chars(&one_line, MAX_MESSAGE_CHARS);
     let cut = msg != raw;
     (msg, if cut { details() } else { None })
+}
+
+/// The tool named in a "could not start <tool>: <reason>" error (cc-download, cc-core).
+fn could_not_start(raw: &str) -> Option<&str> {
+    let first = raw.lines().next()?;
+    let rest = first.split_once("could not start ")?.1;
+    let tool = rest.split(':').next()?.trim();
+    (!tool.is_empty() && tool.len() <= 40).then_some(tool)
 }
 
 /// The end of `s`, at most `max` characters, starting with "…" when cut.
@@ -1740,6 +1767,54 @@ mod tests {
             locate_disk_full(JobError::Failed("other".into()), false, Path::new("/o")),
             JobError::Failed("other".into())
         );
+        // QA build 5: yt-dlp's errors now carry its output (JobError::Tool); they still say
+        // which drive is full, and keep the output.
+        let tool = JobError::Tool {
+            message: "yt-dlp failed: [Errno 28] No space left on device".into(),
+            output: "line a\nERROR: [Errno 28] No space left on device".into(),
+        };
+        let JobError::Tool { message, output } = locate_disk_full(tool, true, Path::new("/tmp"))
+        else {
+            panic!()
+        };
+        assert!(message.starts_with("Not enough free disk space for the temporary files"));
+        assert!(output.starts_with("line a"));
+        let (msg, details) = tool_error(&message, &output);
+        assert_eq!(msg, message);
+        assert!(details.unwrap().contains("line a"));
+    }
+
+    /// QA build 5: a tool that cannot be started was reported as "ClipCutter isn't allowed to
+    /// write there. Choose another output folder" (from "Permission denied").
+    #[test]
+    fn a_tool_that_cannot_start_is_not_an_output_folder_problem() {
+        for (raw, tool) in [
+            (
+                "io: could not start yt-dlp: Permission denied (os error 13)",
+                "yt-dlp",
+            ),
+            (
+                "io: could not start yt-dlp: Access is denied. (os error 5)",
+                "yt-dlp",
+            ),
+            (
+                "ffmpeg failed: could not start ffmpeg: No such file or directory (os error 2)",
+                "ffmpeg",
+            ),
+            (
+                "ffprobe failed: could not start ffprobe: Permission denied (os error 13)",
+                "ffprobe",
+            ),
+        ] {
+            let (msg, details) = user_error(raw);
+            assert!(
+                msg.starts_with(&format!("ClipCutter could not start {tool} ")),
+                "{msg}"
+            );
+            assert!(!msg.contains("output folder"), "{msg}");
+            assert_eq!(details.as_deref(), Some(raw));
+        }
+        assert_eq!(could_not_start("Clip 2 is too short."), None);
     }
 
     /// Security N4: the output folder is used exactly as given, never trimmed into another.
@@ -1804,7 +1879,7 @@ mod tests {
                     .into(),
             ),
             CoreError::Ffmpeg("short".into()),
-            CoreError::Ffmpeg("could not start ffmpeg: No such file or directory".into()),
+            // "could not start ffmpeg": see a_tool_that_cannot_start_is_not_an_output_folder_problem.
         ];
         for e in ffmpeg_errors {
             let JobError::Failed(raw) = JobError::from(e) else {
