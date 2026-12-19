@@ -56,7 +56,8 @@ describe("app", () => {
     expect($("folder").textContent).toBe("/home/u/Videos/ClipCutter");
     expect($("versions").textContent).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
     expect($<HTMLButtonElement>("start").disabled).toBe(true);
-    expect($<HTMLInputElement>("between").disabled).toBe(true);
+    // One joined video is the default, so "Cross dissolve between clips" is available.
+    expect($<HTMLInputElement>("between").disabled).toBe(false);
   });
 
   it("inserts video titles as text, not HTML", async () => {
@@ -112,6 +113,12 @@ describe("app", () => {
     expect($<HTMLButtonElement>("start").disabled).toBe(false);
   });
 
+  it("starts with One joined video selected", async () => {
+    await mountApp(document, fakeApi(), { debounceMs: 0 });
+    const picked = document.querySelector<HTMLInputElement>('input[name="mode"]:checked');
+    expect(picked?.value).toBe("joined");
+  });
+
   it("runs a job, shows progress and outputs as text", async () => {
     let handler: (e: ProgressEvent) => void = () => {};
     const api = fakeApi({
@@ -126,7 +133,7 @@ describe("app", () => {
     $("start").click();
     await flush();
     expect(api.startJob).toHaveBeenCalledWith(
-      expect.objectContaining({ url: "https://youtu.be/dQw4w9WgXcQ", mode: "separate", fadeIn: true, between: false }),
+      expect.objectContaining({ url: "https://youtu.be/dQw4w9WgXcQ", mode: "joined", fadeIn: true, between: false }),
     );
     expect($("cancel").hidden).toBe(false);
     expect($<HTMLButtonElement>("start").disabled).toBe(true);

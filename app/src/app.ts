@@ -247,7 +247,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     video: null,
     rangesText: "",
     ranges: null,
-    mode: "separate",
+    mode: "joined",
     outputDir: "",
     running: false,
     cancelling: false,
