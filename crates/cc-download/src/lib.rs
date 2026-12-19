@@ -886,6 +886,8 @@ pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
 
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
 /// `deno`: see [`fetch_info`]. yt-dlp's lines go to `activity` (progress at most every 2 s).
+// Each argument is a different input of the one yt-dlp run; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn download(
     ytdlp: &Path,
     ffmpeg: &Path,
@@ -1047,7 +1049,7 @@ fn run_simple(
         }
     })?;
     if !done.status.success() {
-        if let Some(f) = feed.as_deref_mut() {
+        if let Some(f) = feed {
             f.push(ActivityLine::new(
                 Level::Warn,
                 Source::App,
@@ -1072,14 +1074,25 @@ pub struct VersionCheck {
 /// handling as yt-dlp (no shell, own temp folder, whole process tree killed on timeout), and
 /// time it. For the diagnostics report.
 pub fn version_check(program: &Path, arg: &str, timeout: Duration) -> VersionCheck {
+    run_check(program, &os(&[arg]), timeout, "printing its version")
+}
+
+/// Run `program args` once (no shell, own temp folder, process tree killed on timeout) and
+/// return the first line it printed on stdout, or why it failed, with the time it took.
+pub fn run_check(
+    program: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    step: &'static str,
+) -> VersionCheck {
     let started = std::time::Instant::now();
     let tmp = TempRedirect::new();
-    let cmd = ytdlp_command(program, &os(&[arg]), tmp.path());
+    let cmd = ytdlp_command(program, args, tmp.path());
     let limits = Limits {
         timeout: Some(timeout),
         idle_timeout: None,
         max_stdout: MAX_SMALL_OUTPUT,
-        step: "printing its version",
+        step,
     };
     let mut first: Option<String> = None;
     let r = process::run(cmd, limits, &no_cancel(), &mut |s, line| {
