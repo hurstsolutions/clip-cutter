@@ -15,6 +15,13 @@ tempfile = "3"
 # with the ring provider (no cmake/nasm on Windows), Mozilla's root certificates.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# yt-dlp updates: SHA-256 and the RSA check of the release signature (openpgp.rs); ring is
+# already in the build for rustls.
+ring = "0.17"
+base64 = "0.23"
+# Unpacking the onedir zip (unzip.rs): pure-Rust inflate and CRC-32.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -48,7 +48,7 @@ fn packet(buf: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
     if b0 & 0x80 == 0 {
         return Err(bad("not an OpenPGP packet"));
     }
-    let (tag, len, hdr) = if b0 & 0x40 != 0 {
+    let (tag, len, hdr): (u8, usize, usize) = if b0 & 0x40 != 0 {
         let tag = b0 & 0x3f;
         let l1 = usize::from(*buf.get(1).ok_or_else(|| bad("short packet"))?);
         match l1 {
