@@ -68,6 +68,26 @@ Tauri event `job-progress`, payload:
   "percent": 0.0, "clip": 1, "clipCount": 3, "message": "text", "outputs": ["/path/file.mp4"] }
 ```
 
+### Activity log (what is happening right now)
+
+Tauri event `activity`, sent for every step and for the tools' own output lines, payload:
+
+```json
+{ "jobId": 1, "at": 1734600000000, "level": "info|warn|error|debug",
+  "source": "app|yt-dlp|ffmpeg|ffprobe|deno", "text": "one line" }
+```
+
+- `jobId` is `null` for work outside a job (`video_info`, `update_ytdlp`, startup checks).
+- `at` is milliseconds since 1970 (UTC).
+- Text is cleaned before it is sent: ANSI codes stripped, at most 500 characters, the home folder shown as `~`, no URLs other than the canonical `https://www.youtube.com/watch?v=ID`, no cookie or authorization values.
+- At most 20 events per second per run. Progress lines that repeat (yt-dlp `[download]` percentages, ffmpeg `frame=`/`time=` lines) are collapsed so at most one goes out every 2 s.
+- yt-dlp's info lookup runs with `-v` so its steps (`[youtube] ...: Downloading webpage`, `[jsc:deno] Solving JS challenges`) reach the log; `[debug]` lines go out as level `debug`.
+- Every event is also appended to the log file `<app log dir>/clipcutter.log` (macOS `~/Library/Logs/com.hurstsolutions.clipcutter/`, Windows `%LOCALAPPDATA%\com.hurstsolutions.clipcutter\logs\`). The file is capped at 2 MB and rotated once to `clipcutter.log.1`. Each line: `<ISO time> <level> <source> [job N] text`.
+
+`job-progress` also carries, during the download stage, optional `downloadedBytes`, `totalBytes`, `speedBps` and `etaSecs` (any may be missing), and `message` names the current step in plain words ("Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s, about 25 s left", "Cutting clip 2 of 3", "Making the dissolve between clips 1 and 2", "Joining the clips").
+
+Errors and timeouts never drop the tool output: a timeout's error text says which step timed out and after how long, and the last 40 lines of the tool's stderr go into `details` (job errors) and into the activity log (all errors). The info lookup times out after 180 s, not 60 s, because the first run on a Mac can be slow (macOS checks the newly unpacked yt-dlp files).
+
 ## Tauri commands
 
 | Command | Args | Returns |
@@ -81,6 +101,11 @@ Tauri event `job-progress`, payload:
 | `reveal_output` | `path: String` | `()` (only paths this app wrote) |
 | `tool_versions` | | `{ ytDlp, ffmpeg }` |
 | `update_ytdlp` | | `String` new version |
+| `read_log` | | `String`: the last 200 KB of the log file (both files if rotated) |
+| `open_log_folder` | | `()` opens the log folder in Finder / Explorer |
+| `diagnostics` | | `String`: plain-text report to paste into a bug report (below) |
+
+`diagnostics` report: app version, OS name and version, CPU architecture (and whether the app runs translated under Rosetta), the path (home as `~`) and version of each bundled tool, the time each tool took to answer `--version`, whether the yt-dlp copy in the app data folder exists and is writable, whether it matches the bundled one, the quarantine attribute on macOS (`xattr -p com.apple.quarantine`), and the last 100 log lines. No URLs except canonical video URLs, no personal file names except under `~`.
 
 `JobRequest`: `{ url, rangesText, mode: "separate"|"joined", fadeIn, fadeOut, between, dissolveSecs, outputDir }`.
 
