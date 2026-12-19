@@ -5,6 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cc_core::activity::{self, ActivityLine, Feed, Level, Sink, Source};
+
 mod process;
 
 use process::{Limits, Stream};
@@ -17,10 +19,47 @@ pub enum DlError {
     Ytdlp(String),
     #[error("video unavailable: {0}")]
     Unavailable(String),
+    /// A run took too long; the text says which step and after how long.
+    #[error("{0}")]
+    Timeout(String),
     #[error("cancelled")]
     Cancelled,
     #[error("io: {0}")]
     Io(String),
+    /// `error`, with the last lines the tool printed to stderr (cleaned, at most
+    /// [`activity::TAIL_LINES`]) for the details and the log.
+    #[error("{error}")]
+    WithOutput { error: Box<DlError>, output: String },
+}
+
+impl DlError {
+    /// Attach the last lines of a tool's stderr (`raw`). Nothing is attached when it is empty.
+    pub fn with_output(self, raw: &str) -> DlError {
+        let output = activity::tail_lines(raw, activity::TAIL_LINES);
+        if output.is_empty() || matches!(self, DlError::Cancelled) {
+            return self;
+        }
+        DlError::WithOutput {
+            error: Box::new(self.base().clone()),
+            output,
+        }
+    }
+
+    /// The error without the attached tool output.
+    pub fn base(&self) -> &DlError {
+        match self {
+            DlError::WithOutput { error, .. } => error.base(),
+            e => e,
+        }
+    }
+
+    /// The tool's last stderr lines, if attached.
+    pub fn output(&self) -> Option<&str> {
+        match self {
+            DlError::WithOutput { output, .. } => Some(output),
+            _ => None,
+        }
+    }
 }
 
 /// A validated single-video URL.
@@ -44,10 +83,85 @@ pub struct VideoInfo {
     pub thumbnail: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DlProgress {
     /// 0.0..=1.0 across all streams yt-dlp downloads (video + audio), best effort.
     pub fraction: f32,
+    /// The stream being downloaded (1-based) and how many there are (video, then audio).
+    pub stream: usize,
+    pub streams: usize,
+    /// Bytes of the current stream so far and in all (or yt-dlp's estimate), if known.
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    /// Current speed in bytes per second and yt-dlp's estimate of the time left for this
+    /// stream, if known.
+    pub speed_bps: Option<f64>,
+    pub eta_secs: Option<f64>,
+    /// All streams are in; yt-dlp is merging them into one file.
+    pub merging: bool,
+}
+
+impl DlProgress {
+    /// The step in plain words: "Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s,
+    /// about 25 s left", "Merging video and audio into one file".
+    pub fn describe(&self) -> String {
+        if self.merging {
+            return "Merging video and audio into one file".into();
+        }
+        let what = match (self.stream.max(1), self.streams.max(1)) {
+            (_, 1) => "Downloading video".to_string(),
+            (1, 2) => "Downloading video (1 of 2)".to_string(),
+            (_, 2) => "Downloading audio (2 of 2)".to_string(),
+            (i, n) => format!("Downloading stream {i} of {n}"),
+        };
+        let mut parts = Vec::new();
+        match (self.downloaded_bytes, self.total_bytes) {
+            (Some(d), Some(t)) => parts.push(format!("{} of {}", format_bytes(d), format_bytes(t))),
+            (Some(d), None) => parts.push(format_bytes(d)),
+            _ => {}
+        }
+        if let Some(s) = self.speed_bps.filter(|s| *s >= 1.0) {
+            parts.push(format!("{}/s", format_bytes(s as u64)));
+        }
+        if let Some(e) = self.eta_secs {
+            parts.push(format!("about {} left", format_eta(e)));
+        }
+        if parts.is_empty() {
+            what
+        } else {
+            format!("{what}: {}", parts.join(", "))
+        }
+    }
+}
+
+/// "850 B", "120 KB", "3.1 MB", "45 MB", "1.2 GB" (decimal units, as Finder and Explorer's
+/// download dialogs use).
+pub fn format_bytes(b: u64) -> String {
+    let f = b as f64;
+    if b < 1000 {
+        format!("{b} B")
+    } else if f < 1e6 {
+        format!("{:.0} KB", f / 1e3)
+    } else if f < 9.95e6 {
+        format!("{:.1} MB", f / 1e6)
+    } else if f < 1e9 {
+        format!("{:.0} MB", f / 1e6)
+    } else {
+        format!("{:.1} GB", f / 1e9)
+    }
+}
+
+/// "25 s", "4 min", "1 h 5 min".
+pub fn format_eta(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{} min", (s + 30) / 60)
+    } else {
+        let m = (s + 30) / 60;
+        format!("{} h {} min", m / 60, m % 60)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,11 +300,12 @@ pub(crate) const FORMAT: &str = "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]\
 const PROGRESS_TEMPLATE: &str =
     "download:CCPROG %(progress.status)s %(progress.downloaded_bytes)s \
 %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.fragment_index)s \
-%(progress.fragment_count)s %(info.format_id)s";
+%(progress.fragment_count)s %(info.format_id)s %(progress.speed)s %(progress.eta)s";
 const PRINT_FORMATS: &str = "before_dl:CCFMT %(format_id)s";
 const PRINT_FILE: &str = "after_move:CCFILE %(filepath)s";
 
-const INFO_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first run on a Mac can be slow: macOS checks the files yt-dlp unpacks (DESIGN.md).
+pub const INFO_TIMEOUT: Duration = Duration::from_secs(180);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Downloads have no total limit, but give up if yt-dlp prints nothing for this long.
@@ -236,7 +351,8 @@ pub(crate) fn js_runtime_args(deno: Option<&Path>) -> Vec<OsString> {
 pub(crate) fn info_args(url: &VideoUrl, deno: Option<&Path>) -> Vec<OsString> {
     let mut a = common_args();
     a.extend(js_runtime_args(deno));
-    a.extend(os(&["--dump-single-json", "--skip-download", "--"]));
+    // -v: yt-dlp's steps ("Downloading webpage", "Solving JS challenges") reach the log.
+    a.extend(os(&["-v", "--dump-single-json", "--skip-download", "--"]));
     a.push(url.canonical().into());
     a
 }
@@ -266,6 +382,8 @@ pub(crate) fn download_args(
     a.extend(os(&[
         "--output",
         "%(id)s.%(ext)s",
+        // Verbose: yt-dlp's steps (also those --print would otherwise silence) reach the log.
+        "-v",
         "--no-mtime",
         "--no-simulate",
         "--newline",
@@ -345,7 +463,8 @@ fn last_error_line(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        // With -v, yt-dlp's own debug lines are never the reason it failed.
+        .filter(|l| !l.is_empty() && !l.starts_with("[debug]"))
         .collect();
     let line = lines
         .iter()
@@ -369,16 +488,64 @@ fn last_error_line(stderr: &str) -> String {
     }
 }
 
+/// A run that exited with an error: the mapped error, with yt-dlp's last stderr lines.
+fn exit_error(done: &process::Finished) -> DlError {
+    map_error(&done.stderr_tail).with_output(&done.stderr_tail)
+}
+
+/// One line yt-dlp printed, as an activity line: `[debug]` lines at level debug, `ERROR:` and
+/// `WARNING:` lines at error and warn, `[jsc:deno]` lines from deno, `[download]` percentages
+/// as progress lines.
+pub(crate) fn ytdlp_line(line: &str) -> ActivityLine {
+    let clean = activity::clean_text(line);
+    let t = clean.as_str();
+    let level = if t.starts_with("[debug]") {
+        Level::Debug
+    } else if t.starts_with("ERROR:") {
+        Level::Error
+    } else if t.starts_with("WARNING:") {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    let source = if t.starts_with("[jsc:deno]") {
+        Source::Deno
+    } else {
+        Source::YtDlp
+    };
+    ActivityLine {
+        progress: t.starts_with("[download]") && t.contains('%'),
+        ..ActivityLine::new(level, source, t)
+    }
+}
+
+/// "exited with code 1 after 2.3 s" for the log.
+fn exit_text(done: &process::Finished) -> String {
+    let code = done
+        .status
+        .code()
+        .map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
+    format!(
+        "yt-dlp exited with {code} after {}",
+        activity::elapsed_text(done.elapsed)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Progress
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ProgressLine {
     pub finished: bool,
     /// Fraction of this stream, if known.
     pub fraction: Option<f64>,
     pub format_id: String,
+    pub downloaded: Option<u64>,
+    /// Total size, or yt-dlp's estimate.
+    pub total: Option<u64>,
+    pub speed: Option<f64>,
+    pub eta: Option<f64>,
 }
 
 fn num(s: &str) -> Option<f64> {
@@ -398,6 +565,8 @@ pub(crate) fn parse_progress(line: &str) -> Option<ProgressLine> {
     let frag_idx = num(it.next()?);
     let frag_count = num(it.next()?).filter(|v| *v > 0.0);
     let format_id = it.next().unwrap_or("NA").to_string();
+    let speed = it.next().and_then(num);
+    let eta = it.next().and_then(num);
     let finished = status == "finished";
     let fraction = if finished {
         Some(1.0)
@@ -413,6 +582,10 @@ pub(crate) fn parse_progress(line: &str) -> Option<ProgressLine> {
         finished,
         fraction,
         format_id,
+        downloaded: downloaded.map(|d| d as u64),
+        total: total.or(estimate).map(|t| t as u64),
+        speed,
+        eta,
     })
 }
 
@@ -448,6 +621,12 @@ impl ProgressTracker {
 
     pub fn set_streams(&mut self, n: usize) {
         self.streams = n.max(1);
+    }
+
+    /// The stream being downloaded (1-based) and the number of streams.
+    pub fn position(&self) -> (usize, usize) {
+        let n = self.streams.max(self.done + 1);
+        ((self.done + 1).min(n), n)
     }
 
     /// Feed a parsed line; returns the new overall fraction when it moved forward.
@@ -601,29 +780,49 @@ fn no_cancel() -> Arc<AtomicBool> {
 
 /// Read id, title, duration and thumbnail. `deno` is the bundled JavaScript
 /// runtime yt-dlp needs for full YouTube support (pass `None` if not bundled).
+/// yt-dlp runs with `-v`; what it prints on stderr goes to `activity` as it runs.
 pub fn fetch_info(
     ytdlp: &Path,
     deno: Option<&Path>,
     url: &VideoUrl,
     cancel: &Arc<AtomicBool>,
+    activity: Sink,
 ) -> Result<VideoInfo, DlError> {
+    let mut feed = Feed::new(activity);
+    feed.app(format!(
+        "Getting the video info for {} with yt-dlp (gives up after {} s)",
+        url.canonical(),
+        INFO_TIMEOUT.as_secs()
+    ));
     let tmp = TempRedirect::new();
     let cmd = ytdlp_command(ytdlp, &info_args(url, deno), tmp.path());
     let limits = Limits {
         timeout: Some(INFO_TIMEOUT),
         idle_timeout: None,
         max_stdout: MAX_INFO_JSON,
+        step: "getting the video info",
     };
     let mut json = String::new();
     let done = process::run(cmd, limits, cancel, &mut |s, line| {
         if s == Stream::Stdout {
             json.push_str(line);
             json.push('\n');
+        } else {
+            feed.push(ytdlp_line(line));
         }
     })?;
     if !done.status.success() {
-        return Err(map_error(&done.stderr_tail));
+        feed.push(ActivityLine::new(
+            Level::Warn,
+            Source::App,
+            exit_text(&done),
+        ));
+        return Err(exit_error(&done));
     }
+    feed.app(format!(
+        "yt-dlp answered in {}",
+        activity::elapsed_text(done.elapsed)
+    ));
     parse_info(&json, url)
 }
 
@@ -686,7 +885,7 @@ pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
 }
 
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
-/// `deno`: see [`fetch_info`].
+/// `deno`: see [`fetch_info`]. yt-dlp's lines go to `activity` (progress at most every 2 s).
 pub fn download(
     ytdlp: &Path,
     ffmpeg: &Path,
@@ -695,6 +894,7 @@ pub fn download(
     work_dir: &Path,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(DlProgress),
+    activity: Sink,
 ) -> Result<PathBuf, DlError> {
     let work = work_dir
         .canonicalize()
@@ -705,27 +905,59 @@ pub fn download(
             work.display()
         )));
     }
+    let mut feed = Feed::new(activity);
+    feed.app(format!("Downloading {} with yt-dlp", url.canonical()));
     let tmp = TempRedirect::in_work(&work);
     let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work), tmp.path());
     let limits = Limits {
         timeout: None,
         idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT),
         max_stdout: MAX_SMALL_OUTPUT,
+        step: "downloading the video",
     };
     let mut tracker = ProgressTracker::default();
     // Our format selector normally picks video + audio. The real count comes
     // from the CCFMT line on stdout, which can race the progress on stderr.
     tracker.set_streams(2);
     let mut reported: Option<PathBuf> = None;
+    let mut last = DlProgress::default();
     let result = process::run(cmd, limits, cancel, &mut |_, line| {
         if let Some(p) = parse_progress(line) {
-            if let Some(fraction) = tracker.update(&p) {
-                on_progress(DlProgress { fraction });
+            let moved = tracker.update(&p);
+            let (stream, streams) = tracker.position();
+            last = DlProgress {
+                fraction: moved.unwrap_or(last.fraction),
+                stream,
+                streams,
+                downloaded_bytes: p.downloaded,
+                total_bytes: p.total,
+                speed_bps: p.speed,
+                eta_secs: p.eta,
+                merging: false,
+            };
+            feed.push(ActivityLine::progress(Source::YtDlp, last.describe()));
+            if moved.is_some() {
+                on_progress(last);
             }
         } else if let Some(n) = parse_format_count(line) {
             tracker.set_streams(n);
+            let f = line.trim().trim_start_matches("CCFMT ").trim();
+            feed.push(ActivityLine::new(
+                Level::Info,
+                Source::YtDlp,
+                format!("[info] Downloading format {f}"),
+            ));
         } else if let Some(path) = line.strip_prefix("CCFILE ") {
             reported = Some(PathBuf::from(path.trim()));
+        } else {
+            if line.trim_start().starts_with("[Merger]") {
+                last = DlProgress {
+                    merging: true,
+                    ..last
+                };
+                on_progress(last);
+            }
+            feed.push(ytdlp_line(line));
         }
     });
     drop(tmp);
@@ -738,13 +970,26 @@ pub fn download(
     };
     if !done.status.success() {
         remove_partials(&work, &url.id);
-        return Err(map_error(&done.stderr_tail));
+        feed.push(ActivityLine::new(
+            Level::Warn,
+            Source::App,
+            exit_text(&done),
+        ));
+        return Err(exit_error(&done));
     }
+    feed.app(format!(
+        "Download finished in {}",
+        activity::elapsed_text(done.elapsed)
+    ));
     let expected = work.join(format!("{}.mp4", url.id));
     let candidates = reported.into_iter().chain(std::iter::once(expected));
     for c in candidates {
         if let Some(p) = checked_output(&work, &c) {
-            on_progress(DlProgress { fraction: 1.0 });
+            on_progress(DlProgress {
+                fraction: 1.0,
+                merging: false,
+                ..last
+            });
             return Ok(p);
         }
     }
@@ -776,24 +1021,90 @@ fn remove_partials(work: &Path, id: &str) {
     }
 }
 
-/// Run a short yt-dlp command (no URL); returns all output lines if it succeeded.
-fn run_simple(ytdlp: &Path, args: &[&str], timeout: Duration) -> Result<String, DlError> {
+/// Run a short yt-dlp command (no URL); returns all output lines if it succeeded. Every
+/// line also goes to `feed`, if given.
+fn run_simple(
+    ytdlp: &Path,
+    args: &[&str],
+    timeout: Duration,
+    step: &'static str,
+    mut feed: Option<&mut Feed>,
+) -> Result<String, DlError> {
     let tmp = TempRedirect::new();
     let cmd = ytdlp_command(ytdlp, &os(args), tmp.path());
     let limits = Limits {
         timeout: Some(timeout),
         idle_timeout: None,
         max_stdout: MAX_SMALL_OUTPUT,
+        step,
     };
     let mut out = String::new();
     let done = process::run(cmd, limits, &no_cancel(), &mut |_, line| {
         out.push_str(line);
         out.push('\n');
+        if let Some(f) = feed.as_deref_mut() {
+            f.push(ytdlp_line(line));
+        }
     })?;
     if !done.status.success() {
-        return Err(map_error(&done.stderr_tail));
+        if let Some(f) = feed.as_deref_mut() {
+            f.push(ActivityLine::new(
+                Level::Warn,
+                Source::App,
+                exit_text(&done),
+            ));
+        }
+        return Err(exit_error(&done));
     }
     Ok(out)
+}
+
+/// What a `--version` check of a bundled tool found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionCheck {
+    /// The first line the tool printed, or why it failed.
+    pub result: Result<String, String>,
+    /// How long the tool took to answer.
+    pub elapsed: Duration,
+}
+
+/// Run `program arg` (e.g. `ffmpeg -version`, `deno --version`) once, with the same process
+/// handling as yt-dlp (no shell, own temp folder, whole process tree killed on timeout), and
+/// time it. For the diagnostics report.
+pub fn version_check(program: &Path, arg: &str, timeout: Duration) -> VersionCheck {
+    let started = std::time::Instant::now();
+    let tmp = TempRedirect::new();
+    let cmd = ytdlp_command(program, &os(&[arg]), tmp.path());
+    let limits = Limits {
+        timeout: Some(timeout),
+        idle_timeout: None,
+        max_stdout: MAX_SMALL_OUTPUT,
+        step: "printing its version",
+    };
+    let mut first: Option<String> = None;
+    let r = process::run(cmd, limits, &no_cancel(), &mut |s, line| {
+        if s == Stream::Stdout && first.is_none() && !line.trim().is_empty() {
+            first = Some(activity::clean_text(line));
+        }
+    });
+    let result = match r {
+        Ok(done) if done.status.success() => first.ok_or_else(|| "printed nothing".to_string()),
+        Ok(done) => {
+            let tail = activity::tail_lines(&done.stderr_tail, 3).replace('\n', " | ");
+            Err(format!(
+                "{}; {tail}",
+                exit_text(&done).replacen("yt-dlp ", "", 1)
+            ))
+        }
+        Err(e) => Err(match e.output() {
+            Some(o) => format!("{e} {}", o.replace('\n', " | ")),
+            None => e.to_string(),
+        }),
+    };
+    VersionCheck {
+        result,
+        elapsed: started.elapsed(),
+    }
 }
 
 /// `yt-dlp --version`. Remembered for the rest of the process per binary
@@ -808,7 +1119,13 @@ pub fn ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
 
 /// Always runs the binary, and remembers the answer.
 fn read_ytdlp_version(ytdlp: &Path) -> Result<String, DlError> {
-    let out = run_simple(ytdlp, &["--ignore-config", "--version"], VERSION_TIMEOUT)?;
+    let out = run_simple(
+        ytdlp,
+        &["--ignore-config", "--version"],
+        VERSION_TIMEOUT,
+        "printing its version",
+        None,
+    )?;
     let v = out
         .lines()
         .map(str::trim)
@@ -984,8 +1301,14 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
     Ok(copy)
 }
 
-/// Run `yt-dlp -U` on the updatable copy; returns the new version.
-pub fn update_ytdlp(ytdlp_copy: &Path) -> Result<String, DlError> {
+/// Run `yt-dlp -v -U` on the updatable copy; returns the new version. Its whole output goes
+/// to `activity` (not rate-limited), whether the update works or not.
+pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError> {
+    let mut feed = Feed::unlimited(activity);
+    feed.app(format!(
+        "Updating yt-dlp (yt-dlp -U, gives up after {} s)",
+        UPDATE_TIMEOUT.as_secs()
+    ));
     let out = run_simple(
         ytdlp_copy,
         &[
@@ -993,14 +1316,19 @@ pub fn update_ytdlp(ytdlp_copy: &Path) -> Result<String, DlError> {
             "--no-cache-dir",
             "--color",
             "never",
+            "-v",
             "-U",
         ],
         UPDATE_TIMEOUT,
+        "updating itself",
+        Some(&mut feed),
     )?;
     // Trust what the binary now says (read again: the file may have been
     // replaced within the clock's resolution); fall back to the update message.
     forget_version(ytdlp_copy);
-    read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))
+    let v = read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))?;
+    feed.app(format!("yt-dlp is now version {v}"));
+    Ok(v)
 }
 
 /// The version from "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp"

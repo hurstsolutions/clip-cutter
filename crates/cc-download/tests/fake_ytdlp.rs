@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cc_core::activity::{self, ActivityLine, Level, Source};
 use cc_download::*;
 
 const ID: &str = "dQw4w9WgXcQ";
@@ -108,7 +109,7 @@ fn assert_common(args: &[String]) {
 #[test]
 fn fetch_info_ok() {
     let f = Fake::new("info_ok");
-    let info = fetch_info(&f.exe, None, &url(), &never()).unwrap();
+    let info = fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard).unwrap();
     assert!(!f.argv().iter().any(|a| a.contains("js-runtimes")));
     assert_eq!(info.id, ID);
     assert_eq!(info.title, "Café \"live\" / test");
@@ -120,15 +121,68 @@ fn fetch_info_ok() {
 }
 
 #[test]
+fn fetch_info_is_verbose_and_logs_cleaned_lines() {
+    let f = Fake::new("info_verbose");
+    let mut lines: Vec<ActivityLine> = Vec::new();
+    fetch_info(&f.exe, None, &url(), &never(), &mut |l| lines.push(l)).unwrap();
+    assert!(f.argv().iter().any(|a| a == "-v"));
+    let find = |t: &str| {
+        lines
+            .iter()
+            .find(|l| l.text.contains(t))
+            .unwrap_or_else(|| panic!("{t} not in {lines:#?}"))
+            .clone()
+    };
+    assert_eq!(find("[debug] yt-dlp version").level, Level::Debug);
+    let page = find("Downloading webpage");
+    assert_eq!((page.level, page.source), (Level::Info, Source::YtDlp));
+    assert_eq!(page.text, format!("[youtube] {ID}: Downloading webpage"));
+    assert_eq!(find("Solving JS challenges").source, Source::Deno);
+    assert_eq!(find("WARNING:").level, Level::Warn);
+    let url_line = find("Invoking http downloader");
+    assert_eq!(
+        url_line.text,
+        "[debug] Invoking http downloader on \"<url>\""
+    );
+    assert!(
+        !lines.iter().any(|l| l.text.contains("SECRET")),
+        "{lines:#?}"
+    );
+    assert!(lines.iter().any(|l| l.text.contains("Cookie: [hidden]")));
+    assert!(lines.iter().all(|l| !l.text.contains('\u{1b}')));
+    let first = &lines[0];
+    assert_eq!(first.source, Source::App);
+    assert!(
+        first.text.contains("gives up after 180 s")
+            && first
+                .text
+                .contains(&format!("https://www.youtube.com/watch?v={ID}")),
+        "{first:?}"
+    );
+    assert!(lines.last().unwrap().text.starts_with("yt-dlp answered in"));
+}
+
+#[test]
 fn fetch_info_errors_are_mapped() {
     let f = Fake::new("info_private");
-    match fetch_info(&f.exe, None, &url(), &never()) {
-        Err(DlError::Unavailable(m)) => assert!(m.contains("private"), "{m}"),
+    let mut lines = Vec::new();
+    let e = fetch_info(&f.exe, None, &url(), &never(), &mut |l| lines.push(l)).unwrap_err();
+    match e.base() {
+        DlError::Unavailable(m) => assert!(m.contains("private"), "{m}"),
         other => panic!("{other:?}"),
     }
+    // yt-dlp's own stderr is kept with the error and was logged as it ran.
+    assert!(e.output().unwrap().contains("Private video"), "{e:?}");
+    assert!(lines
+        .iter()
+        .any(|l| l.level == Level::Error && l.text.contains("Private video")));
+    assert!(lines
+        .iter()
+        .any(|l| l.source == Source::App && l.text.contains("exited with code 1")));
     let f = Fake::new("info_age");
     assert!(matches!(
-        fetch_info(&f.exe, None, &url(), &never()),
+        fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard)
+            .map_err(|e| e.base().clone()),
         Err(DlError::Unavailable(_))
     ));
 }
@@ -136,7 +190,9 @@ fn fetch_info_errors_are_mapped() {
 #[test]
 fn fetch_info_caps_output() {
     let f = Fake::new("info_huge");
-    match fetch_info(&f.exe, None, &url(), &never()) {
+    match fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard)
+        .map_err(|e| e.base().clone())
+    {
         Err(DlError::Ytdlp(m)) => assert!(m.contains("too much"), "{m}"),
         other => panic!("{other:?}"),
     }
@@ -157,7 +213,7 @@ fn fetch_info_cancel_kills_tree() {
     });
     let start = Instant::now();
     assert_eq!(
-        fetch_info(&f.exe, None, &url(), &cancel),
+        fetch_info(&f.exe, None, &url(), &cancel, &mut activity::discard),
         Err(DlError::Cancelled)
     );
     assert!(start.elapsed() < Duration::from_secs(15));
@@ -174,7 +230,7 @@ fn already_cancelled_does_not_start() {
     let f = Fake::new("info_ok");
     let cancel = Arc::new(AtomicBool::new(true));
     assert_eq!(
-        fetch_info(&f.exe, None, &url(), &cancel),
+        fetch_info(&f.exe, None, &url(), &cancel, &mut activity::discard),
         Err(DlError::Cancelled)
     );
     assert!(!f.dir.path().join("argv.txt").exists());
@@ -182,7 +238,13 @@ fn already_cancelled_does_not_start() {
 
 #[test]
 fn missing_binary_is_io_error() {
-    let r = fetch_info(Path::new("/nonexistent/yt-dlp"), None, &url(), &never());
+    let r = fetch_info(
+        Path::new("/nonexistent/yt-dlp"),
+        None,
+        &url(),
+        &never(),
+        &mut activity::discard,
+    );
     assert!(matches!(r, Err(DlError::Io(_))), "{r:?}");
 }
 
@@ -193,6 +255,8 @@ fn download_ok_with_progress() {
     let ffmpeg = f.dir.path().join("ffmpeg");
     let deno = f.dir.path().join("deno");
     let mut seen = Vec::new();
+    let mut steps = Vec::new();
+    let mut lines = Vec::new();
     let out = download(
         &f.exe,
         &ffmpeg,
@@ -200,9 +264,50 @@ fn download_ok_with_progress() {
         &url(),
         work.path(),
         &never(),
-        &mut |p| seen.push(p.fraction),
+        &mut |p| {
+            seen.push(p.fraction);
+            steps.push(p);
+        },
+        &mut |l| lines.push(l),
     )
     .unwrap();
+    // Plain-words steps with sizes, speed and time left.
+    let msgs: Vec<String> = steps.iter().map(|p| p.describe()).collect();
+    assert!(
+        msgs.contains(&"Downloading video (1 of 2): 500 B of 1 KB, 250 B/s, about 2 s left".into()),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("Downloading audio (2 of 2)")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.contains(&"Merging video and audio into one file".into()),
+        "{msgs:#?}"
+    );
+    let mid = steps
+        .iter()
+        .find(|p| p.downloaded_bytes == Some(500))
+        .unwrap();
+    assert_eq!(
+        (
+            mid.total_bytes,
+            mid.speed_bps,
+            mid.eta_secs,
+            mid.stream,
+            mid.streams
+        ),
+        (Some(1000), Some(250.0), Some(2.0), 1, 2)
+    );
+    assert!(lines
+        .iter()
+        .any(|l| l.progress && l.text.starts_with("Downloading video")));
+    assert!(lines.iter().any(|l| l.text.contains("[Merger]")));
+    assert!(!lines
+        .iter()
+        .any(|l| l.text.contains("CCPROG") || l.text.contains("CCFILE")));
+    seen.dedup();
     assert_eq!(
         out,
         work.path()
@@ -252,6 +357,7 @@ fn download_finds_file_without_print() {
         work.path(),
         &never(),
         &mut |_| {},
+        &mut activity::discard,
     )
     .unwrap();
     assert!(out.ends_with(format!("{ID}.mp4")));
@@ -270,9 +376,30 @@ fn download_rejects_file_outside_work_dir() {
             work.path(),
             &never(),
             &mut |_| {},
+            &mut activity::discard,
         );
         assert!(matches!(r, Err(DlError::Ytdlp(_))), "{mode}: {r:?}");
     }
+}
+
+#[test]
+fn download_error_keeps_ytdlp_output() {
+    let f = Fake::new("dl_fail");
+    let work = tempfile::tempdir().unwrap();
+    let e = download(
+        &f.exe,
+        Path::new("ffmpeg"),
+        None,
+        &url(),
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut activity::discard,
+    )
+    .unwrap_err();
+    assert!(matches!(e.base(), DlError::Unavailable(_)), "{e:?}");
+    assert!(e.output().unwrap().contains("removed by the uploader"));
+    assert_eq!(e.to_string(), e.base().to_string());
 }
 
 #[test]
@@ -288,8 +415,15 @@ fn download_error_cleans_partials() {
         work.path(),
         &never(),
         &mut |_| {},
+        &mut activity::discard,
     );
-    assert!(matches!(r, Err(DlError::Unavailable(_))), "{r:?}");
+    assert!(
+        matches!(
+            r.as_ref().map_err(DlError::base),
+            Err(DlError::Unavailable(_))
+        ),
+        "{r:?}"
+    );
     let left: Vec<_> = std::fs::read_dir(work.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -316,6 +450,7 @@ fn download_cancel_kills_and_cleans() {
             assert!(p.fraction > 0.0 && p.fraction < 0.1);
             c.store(true, Ordering::SeqCst);
         },
+        &mut activity::discard,
     );
     assert_eq!(r, Err(DlError::Cancelled));
     assert!(progressed);
@@ -347,6 +482,7 @@ fn download_needs_existing_work_dir() {
         Path::new("/nonexistent/work"),
         &never(),
         &mut |_| {},
+        &mut activity::discard,
     );
     assert!(matches!(r, Err(DlError::Io(_))));
 }
@@ -355,15 +491,55 @@ fn download_needs_existing_work_dir() {
 fn version_and_update() {
     let f = Fake::new("info_ok");
     assert_eq!(ytdlp_version(&f.exe).unwrap(), "2026.01.01");
-    assert_eq!(update_ytdlp(&f.exe).unwrap(), "2026.12.12");
+    let mut lines = Vec::new();
+    assert_eq!(
+        update_ytdlp(&f.exe, &mut |l| lines.push(l)).unwrap(),
+        "2026.12.12"
+    );
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    for want in [
+        "Current version: stable@2026.01.01 from yt-dlp/yt-dlp",
+        "Updating to stable@2026.12.12 from yt-dlp/yt-dlp ...",
+        "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp",
+        "yt-dlp is now version 2026.12.12",
+    ] {
+        assert!(texts.contains(&want), "{want} not in {texts:#?}");
+    }
     assert_eq!(ytdlp_version(&f.exe).unwrap(), "2026.12.12");
     let all = std::fs::read_to_string(f.dir.path().join("argv.txt.all")).unwrap();
     assert!(all.lines().any(|a| a == "-U"));
 
     let f = Fake::new("update_fail");
-    assert!(matches!(update_ytdlp(&f.exe), Err(DlError::Ytdlp(_))));
+    let mut lines = Vec::new();
+    let e = update_ytdlp(&f.exe, &mut |l| lines.push(l)).unwrap_err();
+    assert!(matches!(e.base(), DlError::Ytdlp(_)), "{e:?}");
+    // The whole `yt-dlp -U` output is logged, also on failure.
+    assert!(lines
+        .iter()
+        .any(|l| l.text.contains("Unable to obtain version info")));
+    assert!(lines
+        .iter()
+        .any(|l| l.text.contains("[debug] Fetching release info: <url>")));
     let f = Fake::new("broken");
     assert!(ytdlp_version(&f.exe).is_err());
+}
+
+#[test]
+fn version_check_times_a_tool() {
+    let f = Fake::new("info_ok");
+    let v = version_check(&f.exe, "--version", Duration::from_secs(30));
+    assert_eq!(v.result, Ok("2026.01.01".to_string()));
+    assert!(v.elapsed < Duration::from_secs(30));
+    let f = Fake::new("broken");
+    let v = version_check(&f.exe, "--version", Duration::from_secs(30));
+    let e = v.result.unwrap_err();
+    assert!(e.contains("code 1") && e.contains("broken install"), "{e}");
+    let v = version_check(
+        Path::new("/nonexistent/deno"),
+        "--version",
+        Duration::from_secs(5),
+    );
+    assert!(v.result.unwrap_err().contains("could not start deno"));
 }
 
 #[test]
@@ -379,7 +555,10 @@ fn updatable_copy_lifecycle() {
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
 
     // Updated copy is newer than bundled: kept.
-    assert_eq!(update_ytdlp(&copy).unwrap(), "2026.12.12");
+    assert_eq!(
+        update_ytdlp(&copy, &mut activity::discard).unwrap(),
+        "2026.12.12"
+    );
     assert_eq!(
         ensure_updatable_copy(&bundled.exe, data.path()).unwrap(),
         copy
@@ -408,7 +587,7 @@ fn updatable_copy_lifecycle() {
 #[test]
 fn info_and_version_use_a_private_temp_folder_that_is_removed() {
     let f = Fake::new("info_ok");
-    fetch_info(&f.exe, None, &url(), &never()).unwrap();
+    fetch_info(&f.exe, None, &url(), &never(), &mut activity::discard).unwrap();
     let tmp = f.temp_env();
     assert!(tmp
         .file_name()
