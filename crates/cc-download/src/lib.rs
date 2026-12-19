@@ -1205,6 +1205,49 @@ fn read_bundled_stamp(file: &Path, bundled: &FileStamp) -> Option<String> {
     .then(|| v.to_string())
 }
 
+/// File next to the updatable copy recording which bundled binary it was copied from (its
+/// size and modification time) and whether `yt-dlp -U` has updated the copy since.
+pub(crate) const COPIED_FROM: &str = ".copied-from";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyRecord {
+    /// The bundled binary the copy came from; `None` if unknown.
+    pub from: Option<FileStamp>,
+    /// The copy was updated with `yt-dlp -U` after it was copied.
+    pub updated: bool,
+}
+
+impl CopyRecord {
+    pub fn read(bin: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(bin.join(COPIED_FROM)).ok()?;
+        let mut l = text.lines().map(str::trim);
+        let len: u64 = l.next()?.parse().ok()?;
+        let modified_nanos: u128 = l.next()?.parse().ok()?;
+        let updated = match l.next()? {
+            "updated" => true,
+            "copied" => false,
+            _ => return None,
+        };
+        let from = (len, modified_nanos) != (0, 0);
+        Some(Self {
+            from: from.then_some(FileStamp {
+                len,
+                modified_nanos,
+            }),
+            updated,
+        })
+    }
+
+    pub fn write(&self, bin: &Path) -> std::io::Result<()> {
+        let (len, nanos) = self
+            .from
+            .as_ref()
+            .map_or((0, 0), |s| (s.len, s.modified_nanos));
+        let state = if self.updated { "updated" } else { "copied" };
+        std::fs::write(bin.join(COPIED_FROM), format!("{len}\n{nanos}\n{state}\n"))
+    }
+}
+
 /// Version of the bundled yt-dlp, from the stamp file when it still matches.
 fn bundled_version(bundled: &Path, stamp_file: &Path) -> Result<String, DlError> {
     let stamp = FileStamp::of(bundled);
@@ -1254,10 +1297,20 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
     std::fs::create_dir_all(&bin).map_err(|e| DlError::Io(format!("{}: {e}", bin.display())))?;
     let copy = bin.join(exe_name());
     let stamp_file = bin.join(BUNDLED_STAMP);
+    let bundled_stamp = FileStamp::of(bundled);
+    // The app was updated and the copy is still the old bundled binary (never `yt-dlp -U`'d):
+    // replace it without running it. A copy from an older build can be broken in a way that
+    // makes it hang (build 4 on Intel Macs), and it is no newer than what it was copied from.
+    // No record (copies made before records existed) counts as "the app changed".
+    let record = CopyRecord::read(&bin);
+    let stale = match &record {
+        None => true,
+        Some(r) => !r.updated && (r.from.is_none() || r.from != bundled_stamp),
+    };
     // Every version read here is remembered (see `ytdlp_version`), so the app's
     // version display does not run yt-dlp again; the bundled binary's version is
     // also kept in a stamp file, so a normal start runs yt-dlp once (the copy).
-    if copy.is_file() {
+    if copy.is_file() && !stale {
         if let Ok(have) = ytdlp_version(&copy) {
             match bundled_version(bundled, &stamp_file) {
                 Ok(b) if version_key(&b) > version_key(&have) => {}
@@ -1293,6 +1346,11 @@ pub fn ensure_updatable_copy(bundled: &Path, data_dir: &Path) -> Result<PathBuf,
         tmp.persist(&copy)
             .map_err(|e| DlError::Io(format!("install yt-dlp: {}", e.error)))?,
     );
+    let _ = CopyRecord {
+        from: bundled_stamp,
+        updated: false,
+    }
+    .write(&bin);
     // The copy is the bundled binary: its version is the bundled one, if known.
     forget_version(&copy);
     if let Some(v) = FileStamp::of(bundled).and_then(|s| read_bundled_stamp(&stamp_file, &s)) {
@@ -1327,6 +1385,15 @@ pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError
     // replaced within the clock's resolution); fall back to the update message.
     forget_version(ytdlp_copy);
     let v = read_ytdlp_version(ytdlp_copy).or_else(|e| parse_update_output(&out).ok_or(e))?;
+    // From now on the copy is kept across app updates while it is newer than the bundled one.
+    if let Some(bin) = ytdlp_copy.parent() {
+        let from = CopyRecord::read(bin).and_then(|r| r.from);
+        let _ = CopyRecord {
+            from,
+            updated: true,
+        }
+        .write(bin);
+    }
     feed.app(format!("yt-dlp is now version {v}"));
     Ok(v)
 }

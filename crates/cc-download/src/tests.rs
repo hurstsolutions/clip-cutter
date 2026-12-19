@@ -671,20 +671,21 @@ fn ytdlp_version_runs_once_per_start() {
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
     assert_eq!(runs(), 4);
 
-    // App update with a newer bundled yt-dlp: the stamp no longer matches, so
-    // the bundled binary runs, the copy is replaced and its version is known.
+    // App update with a newer bundled yt-dlp and a copy never updated with -U:
+    // the copy is replaced without running either binary; the version display
+    // then runs the new copy once.
     restart();
     fake_ytdlp(&bundled, &log, "2026.12.12.1");
     ensure_updatable_copy(&bundled, &data).unwrap();
-    assert_eq!(runs(), 6);
+    assert_eq!(runs(), 4);
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12.1");
-    assert_eq!(runs(), 6);
+    assert_eq!(runs(), 5);
     let logged = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         logged
             .lines()
             .filter(|l| l.ends_with("bundled-yt-dlp"))
             .count(),
-        2
+        1
     );
 }

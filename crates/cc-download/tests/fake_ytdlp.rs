@@ -542,6 +542,96 @@ fn version_check_times_a_tool() {
     assert!(v.result.unwrap_err().contains("could not start deno"));
 }
 
+/// A copy that hangs when run and records that it was run in `marker`.
+fn hanging_copy(copy: &Path, marker: &Path) {
+    std::fs::write(
+        copy,
+        format!("#!/bin/sh\n: > '{}'\nsleep 60\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Build 4's copies (no record, same version as the bundled binary, hanging on Intel Macs)
+/// are replaced on the first start of a newer build without being run.
+#[test]
+fn copy_without_record_is_replaced_without_running_it() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("info_ok", "2026.12.12");
+    let bin = data.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let copy = bin.join("yt-dlp");
+    let marker = data.path().join("ran");
+    hanging_copy(&copy, &marker);
+    let t = Instant::now();
+    assert_eq!(
+        ensure_updatable_copy(&bundled.exe, data.path()).unwrap(),
+        copy
+    );
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(!marker.exists(), "the old copy was run");
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(&bundled.exe).unwrap()
+    );
+    let rec = std::fs::read_to_string(bin.join(".copied-from")).unwrap();
+    assert!(rec.ends_with("copied\n"), "{rec}");
+}
+
+#[test]
+fn copy_is_kept_while_the_bundled_binary_is_unchanged() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("info_ok", "2026.12.12");
+    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    let mut body = std::fs::read(&copy).unwrap();
+    body.extend_from_slice(b"\n# still the copy\n");
+    std::fs::write(&copy, &body).unwrap();
+    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), body, "copy was replaced");
+}
+
+#[test]
+fn app_update_replaces_a_copy_that_was_never_updated() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("info_ok", "2026.12.12");
+    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    let marker = data.path().join("ran");
+    hanging_copy(&copy, &marker);
+    // A new app build: same version, different file.
+    let mut body = std::fs::read(&bundled.exe).unwrap();
+    body.extend_from_slice(b"\n# build 5\n");
+    std::fs::write(&bundled.exe, &body).unwrap();
+    let t = Instant::now();
+    ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(!marker.exists(), "the old copy was run");
+    assert_eq!(std::fs::read(&copy).unwrap(), body);
+}
+
+#[test]
+fn app_update_keeps_a_copy_updated_with_dash_u_if_newer() {
+    let data = tempfile::tempdir().unwrap();
+    let bundled = Fake::with_version("info_ok", "2026.01.01");
+    let copy = ensure_updatable_copy(&bundled.exe, data.path()).unwrap();
+    assert_eq!(
+        update_ytdlp(&copy, &mut activity::discard).unwrap(),
+        "2026.12.12"
+    );
+    let rec = std::fs::read_to_string(data.path().join("bin/.copied-from")).unwrap();
+    assert!(rec.ends_with("updated\n"), "{rec}");
+    let copied = std::fs::read(&copy).unwrap();
+    // New app build with an older yt-dlp than the updated copy: the copy stays.
+    let older = Fake::with_version("info_ok", "2026.06.01");
+    ensure_updatable_copy(&older.exe, data.path()).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), copied);
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12");
+    // ... and a newer one replaces it (today's version comparison).
+    let newer = Fake::with_version("info_ok", "2027.01.01");
+    ensure_updatable_copy(&newer.exe, data.path()).unwrap();
+    std::fs::remove_file(format!("{}.version", copy.display())).ok();
+    assert_eq!(ytdlp_version(&copy).unwrap(), "2027.01.01");
+}
+
 #[test]
 fn updatable_copy_lifecycle() {
     let data = tempfile::tempdir().unwrap();
@@ -618,8 +708,8 @@ fn updatable_copy_concurrent_and_no_temp_leftovers() {
     let names: Vec<String> = std::fs::read_dir(data.path().join("bin"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        // The bundled binary's version stamp is not a leftover.
-        .filter(|n| n != ".bundled-yt-dlp-version")
+        // The bundled binary's version stamp and the copy record are not leftovers.
+        .filter(|n| n != ".bundled-yt-dlp-version" && n != ".copied-from")
         .collect();
     assert_eq!(names, ["yt-dlp"], "temp files left: {names:?}");
 }
