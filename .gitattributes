@@ -1,0 +1,2 @@
+# Signed release files must keep their exact bytes (no CRLF conversion on Windows).
+crates/cc-download/tests/fixtures/release-*/** -text
