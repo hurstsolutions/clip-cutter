@@ -858,6 +858,25 @@ describe("app", () => {
       expect($<HTMLButtonElement>("start").disabled).toBe(false);
     });
 
+    it("Try again adds https:// to a link edited without it", async () => {
+      const videoInfo = vi.fn(async (): Promise<VideoInfo> => Promise.reject("Getting video info timed out after 180 s."));
+      const api = fakeApi({ videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      await tick();
+      // The same video without the scheme, and Try again before typing settles.
+      typeUrl(`youtu.be/${ID}`);
+      expect($("video-error").hidden).toBe(false);
+      videoInfo.mockImplementation(async () => info(ID, "Back"));
+      $("video-retry").click();
+      await tick();
+      expect(videoInfo).toHaveBeenLastCalledWith(`https://youtu.be/${ID}`);
+      expect($<HTMLInputElement>("url").value).toBe(`https://youtu.be/${ID}`);
+      expect($("video-title").textContent).toBe("Back");
+      await tick(1000);
+      expect(videoInfo).toHaveBeenCalledTimes(2);
+    });
+
     it("waits for a yt-dlp update before looking up", async () => {
       let finish: (v: string) => void = () => {};
       const api = fakeApi({ updateYtdlp: vi.fn(() => new Promise<string>((r) => (finish = r))) });

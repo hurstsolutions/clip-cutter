@@ -501,6 +501,7 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
             log_dir: log_dir(&app).ok(),
             may_run_copy: guard.is_some(),
             update_check: st.update_check.last(),
+            running_ytdlp: st.tools.cached().map(|t| (t.ytdlp, t.ytdlp_problem)),
         };
         let lines = st
             .log

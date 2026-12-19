@@ -446,6 +446,13 @@ pub fn ensure_updatable_copy(bundle_dir: &Path, data_dir: &Path) -> Result<PathB
                 }
                 // ... else a fresh copy of the bundle, once.
                 if fresh {
+                    // Nothing runs from the app data folder (e.g. a policy that blocks
+                    // programs there): keep only the newest copy, so a failed start does
+                    // not leave another full copy behind every time.
+                    if rec.previous.take().is_some() {
+                        let _ = rec.write(&root);
+                    }
+                    cleanup(&root, &rec);
                     return Err(e);
                 }
                 rec = install_bundle(&root, bundle_dir, &bundle)?;
