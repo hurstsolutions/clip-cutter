@@ -15,21 +15,32 @@ programs are pinned in
 
 ## yt-dlp
 
-- Version: 2026.12.12 (standalone builds `yt-dlp_macos`, `yt-dlp.exe`, `yt-dlp_linux`)
+- Version: 2026.12.12, the unpacked ("onedir") builds `yt-dlp_macos.zip`
+  (universal2), `yt-dlp_win.zip` and `yt-dlp_linux.zip`, shipped unzipped as the
+  folder `yt-dlp-onedir/` (the launcher plus `_internal/`) in the app's resources
 - Project: https://github.com/yt-dlp/yt-dlp
 - Source: https://github.com/yt-dlp/yt-dlp/tree/2026.12.12
-- Licence: **The Unlicense** (public domain dedication), https://unlicense.org/
+- Licence: yt-dlp itself is **The Unlicense** (public domain dedication),
+  https://unlicense.org/. yt-dlp's README notes that its PyInstaller-bundled
+  executables include GPLv3+ licensed code, so each of these builds as a whole is
+  under the **GPL-3.0-or-later** (https://www.gnu.org/licenses/gpl-3.0.html).
 
-The standalone yt-dlp executables are PyInstaller bundles. They include a
-Python runtime and libraries under their own licences, including PSF-2.0,
-MIT, BSD, Apache-2.0, MPL-2.0 (certifi), OpenSSL and public-domain code (SQLite).
-They also include the **yt-dlp-ejs** challenge-solver scripts
-(https://github.com/yt-dlp/ejs, Unlicense, with bundled MIT/BSD JavaScript
-libraries). yt-dlp lists all of them in its
+The builds are PyInstaller bundles. Their `_internal/` folder holds a Python
+runtime (`Python` / `python3*.dll`, PSF-2.0) and libraries under their own
+licences, including MIT, BSD, Apache-2.0, MPL-2.0 (certifi), OpenSSL,
+curl/curl_cffi and public-domain code (SQLite), and the **yt-dlp-ejs**
+challenge-solver scripts (https://github.com/yt-dlp/ejs, Unlicense, with bundled
+MIT/BSD JavaScript libraries). The full list with every licence text ships with the
+app as `yt-dlp-onedir/_internal/THIRD_PARTY_LICENSES.txt` (in `ClipCutter.app/
+Contents/Resources/` on macOS, next to `ClipCutter.exe` on Windows); it is also at
 [THIRD_PARTY_LICENSES.txt](https://github.com/yt-dlp/yt-dlp/blob/2026.12.12/THIRD_PARTY_LICENSES.txt).
+The corresponding source is the yt-dlp source above plus the projects that file
+lists; the build recipe is yt-dlp's public release workflow.
 
-ClipCutter can update its own copy of yt-dlp with `yt-dlp -U`. Updated
-versions come from the same project under the same licence.
+"Update yt-dlp" downloads a newer onedir build from the same project's GitHub
+releases (checked against the release's signed `SHA2-256SUMS`) into the app data
+folder; it carries its own `_internal/THIRD_PARTY_LICENSES.txt` under the same
+terms.
 
 ## FFmpeg (ffmpeg and ffprobe)
 

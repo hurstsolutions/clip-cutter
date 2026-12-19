@@ -451,9 +451,9 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
                 Ok(v)
             }
             Err(e) => {
-                // The copy may be broken now: locate (and re-copy) again next time.
+                // Nothing was switched (the old folder stays active); locate again anyway.
                 st.tools.invalidate();
-                // yt-dlp's whole output is already in the log (update_ytdlp logs every line).
+                // Every step is already in the log (update_ytdlp logs them).
                 let msg = e.to_string();
                 log_failure(&app, &msg, None);
                 Err(msg)
