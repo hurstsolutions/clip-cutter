@@ -379,4 +379,90 @@ mod tests {
         assert!(e.contains("another key"), "{e}");
         assert!(parse_public_key("not a key").is_err());
     }
+
+    /// A signature made by another key that claims to be yt-dlp's (issuer fingerprint
+    /// and key ID rewritten) is refused by the RSA check, not only by the issuer check.
+    #[test]
+    fn a_signature_by_another_key_naming_the_pinned_key_fails() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/update-2027.01.05");
+        let sums = std::fs::read(dir.join("good/SHA2-256SUMS")).unwrap();
+        let mut sig = std::fs::read(dir.join("good/SHA2-256SUMS.sig")).unwrap();
+        let test_key =
+            parse_public_key(&std::fs::read_to_string(dir.join("test-signing-key.asc")).unwrap())
+                .unwrap();
+        verify_detached(&test_key, &sums, &sig).unwrap();
+        let real = ytdlp_signing_key().unwrap();
+        let fpr = test_key.fingerprint;
+        let at = sig.windows(20).position(|w| w == fpr).unwrap();
+        sig[at..at + 20].copy_from_slice(&real.fingerprint);
+        let kid = sig.windows(8).position(|w| w == &fpr[12..]).unwrap();
+        sig[kid..kid + 8].copy_from_slice(&real.fingerprint[12..]);
+        let e = verify_detached(&real, &sums, &sig).unwrap_err();
+        assert!(e.contains("not valid"), "{e}");
+    }
+
+    /// Random byte changes, truncations and length fields never panic, and a changed
+    /// signature only passes when the change is outside what is signed (the unhashed
+    /// subpackets or the two-byte hash prefix, which OpenPGP leaves unsigned).
+    #[test]
+    fn mutated_signatures_never_panic_or_pass_with_signed_bytes_changed() {
+        let k = ytdlp_signing_key().unwrap();
+        let sums = fixture("SHA2-256SUMS");
+        let sig = fixture("SHA2-256SUMS.sig");
+        // Where the unsigned parts are, in the file.
+        let (_, body, _) = packet(&sig).unwrap();
+        let hdr = sig.len() - body.len();
+        let hashed_end = 6 + usize::from(u16::from_be_bytes([body[4], body[5]]));
+        let ul = usize::from(u16::from_be_bytes([body[hashed_end], body[hashed_end + 1]]));
+        let unsigned = (hdr + hashed_end + 2)..(hdr + hashed_end + 2 + ul + 2);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let mut s = sig.clone();
+            let mut touched = Vec::new();
+            match round % 4 {
+                0 | 1 => {
+                    for _ in 0..=(rnd() % 3) {
+                        let i = (rnd() as usize) % s.len();
+                        s[i] = rnd() as u8;
+                    }
+                    touched.extend((0..s.len()).filter(|&i| s[i] != sig[i]));
+                }
+                2 => {
+                    s.truncate((rnd() as usize) % s.len());
+                    touched.push(s.len());
+                }
+                _ => {
+                    // Length fields: packet header and the two subpacket areas.
+                    let i = [1, 2, hdr + 4, hdr + 5, hdr + hashed_end, hdr + hashed_end + 1]
+                        [(rnd() as usize) % 6];
+                    s[i] = rnd() as u8;
+                    touched.extend((s[i] != sig[i]).then_some(i));
+                }
+            }
+            if verify_detached(&k, &sums, &s).is_ok() {
+                assert!(
+                    touched.iter().all(|i| unsigned.contains(i)),
+                    "round {round}: changed bytes {touched:?} passed"
+                );
+            }
+        }
+        // Hostile lengths in every header form.
+        for s in [
+            &[0xc2, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+            &[0xc2, 0xdf, 0xff],
+            &[0x8a, 0xff, 0xff, 0xff, 0xff],
+            &[0x89, 0xff, 0xff],
+            &[0xc2, 0x06, 4, 0, 1, 8, 0xff, 0xff],
+            &[0xc2, 0x0b, 4, 0, 1, 8, 0, 5, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            assert!(verify_detached(&k, &sums, s).is_err());
+        }
+    }
 }
