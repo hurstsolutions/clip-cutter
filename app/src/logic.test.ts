@@ -301,6 +301,8 @@ describe("download line", () => {
     const msg = "Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s, about 25 s left";
     expect(stepFromMessage(ev({ message: msg, downloadedBytes: 45e6 }))).toBe("Downloading video (1 of 2)");
     expect(stepFromMessage(ev({ message: msg }))).toBe(msg);
+    // QA build 5: only the time left is known (DlProgress::describe in cc-download).
+    expect(stepFromMessage(ev({ message: "Downloading video: about 25 s left", etaSecs: 25 }))).toBe("Downloading video");
     expect(stepFromMessage(ev({ message: "Joining the clips", speedBps: 1 }))).toBe("Joining the clips");
     expect(formatProgress(ev({ stage: "process", message: "Making the dissolve between clips 1 and 2" })).stageText).toBe(
       "Making the dissolve between clips 1 and 2",

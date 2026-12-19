@@ -953,8 +953,13 @@ pub fn download(
             reported = Some(PathBuf::from(path.trim()));
         } else {
             if line.trim_start().starts_with("[Merger]") {
+                // The stream's bytes, speed and time left no longer apply while merging.
                 last = DlProgress {
                     merging: true,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    speed_bps: None,
+                    eta_secs: None,
                     ..last
                 };
                 on_progress(last);
@@ -987,9 +992,10 @@ pub fn download(
     let candidates = reported.into_iter().chain(std::iter::once(expected));
     for c in candidates {
         if let Some(p) = checked_output(&work, &c) {
+            // Keeps the last step: after a merge it stays "Merging ..." rather than going
+            // back to "Downloading audio (2 of 2)".
             on_progress(DlProgress {
                 fraction: 1.0,
-                merging: false,
                 ..last
             });
             return Ok(p);

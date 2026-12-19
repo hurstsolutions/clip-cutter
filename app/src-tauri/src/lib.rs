@@ -103,6 +103,15 @@ fn locate_sidecars(app: &AppHandle) -> Result<Sidecars, String> {
     r
 }
 
+/// yt-dlp could not even be started (the copy was deleted, or an antivirus blocks it): forget
+/// the located tools, so the next try locates them again (and copies yt-dlp again if needed)
+/// instead of failing the same way until the app is restarted.
+fn forget_tools_if_unstartable(app: &AppHandle, error_text: &str) {
+    if error_text.contains("could not start yt-dlp") {
+        app.state::<AppState>().tools.invalidate();
+    }
+}
+
 /// The sidecars, located on first use (normally already at startup). Blocks
 /// while a yt-dlp update runs if they are not cached yet: call it off the main thread.
 fn sidecars(app: &AppHandle) -> Result<Sidecars, String> {
@@ -132,6 +141,7 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
             .map_err(|e| {
                 let msg = e.to_string();
                 log_failure(&app, &msg, e.output());
+                forget_tools_if_unstartable(&app, &msg);
                 msg
             })
     })
@@ -210,6 +220,9 @@ fn start_job(
                     job::run_job(&pipeline, &checked, &mut env)
                 },
                 |last| {
+                    if last.stage == job::Stage::Error {
+                        forget_tools_if_unstartable(&app, last.details.as_deref().unwrap_or(""));
+                    }
                     let _ = app.emit(PROGRESS_EVENT, last);
                 },
             );
