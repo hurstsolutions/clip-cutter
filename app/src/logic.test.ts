@@ -27,6 +27,8 @@ import {
   type FormValues,
   type ProgressEvent,
   type UiState,
+  startHint,
+  youtubeVideoId,
   UPDATE_CHECK_EVERY_MS,
   UPDATE_RETRY_MS,
   isUpToDate,
@@ -215,7 +217,7 @@ describe("controlStates", () => {
 
   it("while running: only cancel", () => {
     const c = controlStates({ ...base, running: true }, f);
-    expect(c).toMatchObject({ start: false, cancel: true, load: false, inputs: false, changeFolder: false, update: false });
+    expect(c).toMatchObject({ start: false, cancel: true, inputs: false, changeFolder: false, update: false });
     expect(controlStates({ ...base, running: true, cancelling: true }, f).cancel).toBe(false);
     expect(controlStates(base, f).cancel).toBe(false);
   });
@@ -392,6 +394,67 @@ describe("activity buffer", () => {
     expect(isAtBottom(0, 100, 100)).toBe(true);
     expect(isAtBottom(895, 1000, 100)).toBe(true);
     expect(isAtBottom(500, 1000, 100)).toBe(false);
+  });
+});
+
+describe("youtubeVideoId", () => {
+  const ID = "dQw4w9WgXcQ";
+  it("accepts the link forms Rust accepts", () => {
+    for (const u of [
+      `https://www.youtube.com/watch?v=${ID}`,
+      `https://youtube.com/watch?v=${ID}&t=42s`,
+      `http://www.youtube.com/watch?feature=share&v=${ID}`,
+      `https://m.youtube.com/watch?v=${ID}`,
+      `https://music.youtube.com/watch?v=${ID}&list=RDAMVM${ID}`,
+      `https://youtu.be/${ID}`,
+      `https://youtu.be/${ID}?si=abc`,
+      `https://www.youtube.com/shorts/${ID}`,
+      `https://www.youtube.com/shorts/${ID}/`,
+      `https://www.youtube.com/embed/${ID}`,
+      `https://www.youtube.com/live/${ID}?feature=share`,
+      `  HTTPS://WWW.YouTube.com/watch?v=${ID}#x  `,
+    ]) {
+      expect(youtubeVideoId(u), u).toBe(ID);
+    }
+  });
+
+  it("rejects everything else", () => {
+    for (const u of [
+      "",
+      ID,
+      `www.youtube.com/watch?v=${ID}`,
+      `ftp://youtube.com/watch?v=${ID}`,
+      `https://vimeo.com/123456`,
+      `https://www.youtube.com.evil.com/watch?v=${ID}`,
+      `https://user@www.youtube.com/watch?v=${ID}`,
+      `https://www.youtube.com:443/watch?v=${ID}`,
+      `https://www.youtube.com/watch?v=${ID.slice(0, 10)}`,
+      `https://www.youtube.com/watch?v=${ID}x`,
+      `https://www.youtube.com/watch?v=${ID}&v=aaaaaaaaaaa`,
+      `https://www.youtube.com/playlist?list=PL123`,
+      `https://www.youtube.com/watch?list=PL123`,
+      `https://www.youtube.com/shorts/${ID}/extra`,
+      `https://youtu.be/${ID}/x`,
+      `https://www.youtube.com/watch?v=${ID} x`,
+      `https://www.youtube.com/watch?v=${ID}\\`,
+      `https://www.youtube.com/channel/UC123`,
+    ]) {
+      expect(youtubeVideoId(u), u).toBeNull();
+    }
+  });
+});
+
+describe("startHint", () => {
+  const video = { id: "dQw4w9WgXcQ", title: "t", durationSecs: 100, thumbnail: null };
+  const base = { lookingUp: false, video, running: false, rangesText: "", ranges: null };
+  it("says why Download is not ready", () => {
+    expect(startHint({ ...base, lookingUp: true, video: null })).toBe("Loading the video info…");
+    expect(startHint({ ...base, video: null })).toBe("Paste a YouTube video link above.");
+    expect(startHint({ ...base, rangesText: "x", ranges: { ok: false, ranges: [], error: "bad" } })).toBe(
+      "Fix the time ranges above.",
+    );
+    expect(startHint(base)).toBe("");
+    expect(startHint({ ...base, running: true, video: null })).toBe("");
   });
 });
 

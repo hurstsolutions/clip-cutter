@@ -17,9 +17,9 @@
         <form id="url-form" class="row" novalidate>
           <label for="url" class="visually-hidden">YouTube link</label>
           <input id="url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
-                 placeholder="https://www.youtube.com/watch?v=…" aria-describedby="video-status" required />
-          <button id="load" type="submit">Load</button>
+                 placeholder="https://www.youtube.com/watch?v=…" aria-describedby="url-hint video-status" required />
         </form>
+        <p id="url-hint" class="small error" aria-live="polite"></p>
         <p id="video-status" class="status" role="status" aria-live="polite"></p>
         <p id="video-meta" class="small muted busy-meta" hidden></p>
         <p id="video-last" class="small muted last-line" hidden></p>
@@ -67,8 +67,9 @@
       <section aria-labelledby="h-run">
         <h2 id="h-run" class="visually-hidden">Run</h2>
         <div class="row">
-          <button id="start" type="button" class="primary">Download &amp; cut</button>
+          <button id="start" type="button" class="primary" aria-describedby="start-hint">Download &amp; cut</button>
           <button id="cancel" type="button" hidden>Cancel</button>
+          <span id="start-hint" class="small muted"></span>
         </div>
         <div id="progress-box" hidden>
           <progress id="progress" max="100" value="0" aria-labelledby="stage"></progress>

@@ -6,7 +6,7 @@ A desktop app for macOS and Windows that downloads a video from a YouTube link, 
 
 ## What it does
 
-- Paste a YouTube link and click **Load** to see the title and length.
+- Paste a YouTube link: the title and length load by themselves (this can take a few seconds the first time).
 - Type time ranges, one per line:
 
   ```
@@ -18,6 +18,7 @@ A desktop app for macOS and Windows that downloads a video from a YouTube link, 
   Leave the box empty to save the whole video.
 - Choose **Separate clips** (one file per range) or **One joined video** (ranges in the order typed).
 - Optional: fade in from black, fade out to black, and cross dissolves between clips, with an adjustable length (0.1–5 s).
+- Click **Download & cut**. Nothing downloads until you do.
 - **Update yt-dlp** keeps downloads working when YouTube changes, without a new app release.
 
 Cuts are frame-accurate (re-encoded to H.264/AAC MP4). Files are never overwritten: a name that's taken gets ` (2)`, ` (3)` and so on.

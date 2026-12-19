@@ -114,6 +114,9 @@ progress { width: 100%; height: 14px; margin-top: 10px; accent-color: var(--acce
 .outputs li { display: flex; gap: 8px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--border); }
 
 .status { min-height: 1.4em; }
+#url-hint { margin: 0.25rem 0 0; }
+#url-hint:empty { margin: 0; }
+.retry-row { margin: 0.25rem 0; }
 .muted { color: var(--muted); }
 .small { font-size: 0.87rem; }
 .error { color: var(--error); }
