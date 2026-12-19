@@ -196,7 +196,14 @@ fn run_all(jobs: &[FfmpegJob]) -> Vec<MediaInfo> {
     jobs.iter()
         .map(|j| {
             let mut seen = Vec::new();
-            let got = run_ffmpeg(ffmpeg(), j, &cancel, &mut |p| seen.push(p)).unwrap();
+            let got = run_ffmpeg(
+                ffmpeg(),
+                j,
+                &cancel,
+                &mut |p, _| seen.push(p),
+                &mut activity::discard,
+            )
+            .unwrap();
             assert_eq!(got, j.output);
             assert_eq!(seen.last(), Some(&1.0));
             assert!(
@@ -213,7 +220,7 @@ fn run_all(jobs: &[FfmpegJob]) -> Vec<MediaInfo> {
             if let Some(w) = &j.work {
                 assert!(!w.exists(), "intermediate folder left behind");
             }
-            probe(ffprobe(), &j.output).unwrap()
+            probe(ffprobe(), &j.output, &mut activity::discard).unwrap()
         })
         .collect()
 }
@@ -264,13 +271,13 @@ fn probe_reads_input() {
         return;
     }
     let t = TempDir::new("probe");
-    let info = probe(ffprobe(), &make_input(&t.0, true)).unwrap();
+    let info = probe(ffprobe(), &make_input(&t.0, true), &mut activity::discard).unwrap();
     assert_secs(info.duration, 12.0);
     assert!(info.has_audio);
     assert_eq!((info.width, info.height, info.fps), (320, 240, (30, 1)));
-    let silent = probe(ffprobe(), &make_input(&t.0, false)).unwrap();
+    let silent = probe(ffprobe(), &make_input(&t.0, false), &mut activity::discard).unwrap();
     assert!(!silent.has_audio);
-    let e = probe(ffprobe(), &t.0.join("missing.mp4")).unwrap_err();
+    let e = probe(ffprobe(), &t.0.join("missing.mp4"), &mut activity::discard).unwrap_err();
     assert!(matches!(e, CoreError::Probe(_)), "{e}");
 }
 
@@ -281,7 +288,7 @@ fn separate_clips_with_fades() {
     }
     let t = TempDir::new("separate");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let out = t.0.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let p = plan(
@@ -324,7 +331,7 @@ fn joined_with_dissolves() {
     }
     let t = TempDir::new("joined");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     // Out of order on purpose.
     let p = plan(
         "6-9\n0-3\n3-6",
@@ -358,7 +365,7 @@ fn joined_many_ranges_progress_across_passes() {
     }
     let t = TempDir::new("many");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let text: String = (0..12)
         .map(|k| format!("{}-{}\n", k % 10, k % 10 + 2))
         .collect();
@@ -381,7 +388,7 @@ fn joined_concat_without_dissolves() {
     }
     let t = TempDir::new("concat");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let p = plan(
         "1-3.5; 8 - 10",
         OutputMode::Joined,
@@ -441,7 +448,7 @@ fn streams_of_different_length_are_padded() {
         (&short_video, "1-4\n14-17\n5-8"),
         (&short_video, "13-16\n18-end"),
     ] {
-        let info = probe(ffprobe(), input).unwrap();
+        let info = probe(ffprobe(), input, &mut activity::discard).unwrap();
         let out = t.0.join(format!("out-{}", listing(&t.0).len()));
         std::fs::create_dir_all(&out).unwrap();
         let lens: Vec<f64> = parse_ranges(ranges, Some(info.duration))
@@ -499,7 +506,7 @@ fn vfr_input_keeps_base_rate() {
             "vfr",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     assert_eq!(info.fps, (30, 1), "{info:?}");
     let p = plan(
         "1-3\n6-9",
@@ -522,7 +529,7 @@ fn whole_video_remux_and_fades() {
     }
     let t = TempDir::new("whole");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let out = t.0.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let p = plan("", OutputMode::Separate, false, false, false, 1.0, &info);
@@ -544,7 +551,7 @@ fn video_only_input() {
     }
     let t = TempDir::new("silent");
     let input = make_input(&t.0, false);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     assert!(!info.has_audio);
     let p = plan(
         "0-3\n4-7\n8-11",
@@ -605,13 +612,19 @@ fn cancel_kills_and_removes_partial_output() {
     });
     let mut calls = 0;
     let started = Instant::now();
-    let res = run_ffmpeg(ffmpeg(), &job, &cancel, &mut |p| {
-        calls += 1;
-        assert!((0.0..=1.0).contains(&p));
-        if started.elapsed() > Duration::from_millis(1500) {
-            c2.store(true, Ordering::SeqCst);
-        }
-    });
+    let res = run_ffmpeg(
+        ffmpeg(),
+        &job,
+        &cancel,
+        &mut |p, _| {
+            calls += 1;
+            assert!((0.0..=1.0).contains(&p));
+            if started.elapsed() > Duration::from_millis(1500) {
+                c2.store(true, Ordering::SeqCst);
+            }
+        },
+        &mut activity::discard,
+    );
     assert_eq!(res, Err(CoreError::Cancelled));
     assert!(calls > 0, "no progress reported");
     assert!(
@@ -656,7 +669,13 @@ fn cancel_from_other_thread() {
         c2.store(true, Ordering::SeqCst);
     });
     let started = Instant::now();
-    let res = run_ffmpeg(ffmpeg(), &job, &cancel, &mut |_| {});
+    let res = run_ffmpeg(
+        ffmpeg(),
+        &job,
+        &cancel,
+        &mut |_, _| {},
+        &mut activity::discard,
+    );
     h.join().unwrap();
     assert_eq!(res, Err(CoreError::Cancelled));
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -671,14 +690,21 @@ fn failure_reports_stderr_and_removes_output() {
     }
     let t = TempDir::new("fail");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let p = plan("0-3", OutputMode::Separate, false, false, false, 1.0, &info);
     let out = t.0.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let mut jobs = build(&t.0.join("missing.mp4"), &out, "x", &p, &info);
     let job = jobs.remove(0);
     let cancel = Arc::new(AtomicBool::new(false));
-    let e = run_ffmpeg(ffmpeg(), &job, &cancel, &mut |_| {}).unwrap_err();
+    let e = run_ffmpeg(
+        ffmpeg(),
+        &job,
+        &cancel,
+        &mut |_, _| {},
+        &mut activity::discard,
+    )
+    .unwrap_err();
     match e {
         CoreError::Ffmpeg(m) => assert!(m.contains("missing.mp4"), "{m}"),
         other => panic!("unexpected {other:?}"),
@@ -694,13 +720,20 @@ fn never_overwrites_existing_output() {
     }
     let t = TempDir::new("exists");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let p = plan("0-1", OutputMode::Separate, false, false, false, 1.0, &info);
     let job = build(&input, &t.0, "x", &p, &info).remove(0);
     // Someone takes the name after the job was built.
     std::fs::write(&job.output, b"precious").unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let got = run_ffmpeg(ffmpeg(), &job, &cancel, &mut |_| {}).unwrap();
+    let got = run_ffmpeg(
+        ffmpeg(),
+        &job,
+        &cancel,
+        &mut |_, _| {},
+        &mut activity::discard,
+    )
+    .unwrap();
     assert_eq!(got, t.0.join("x - clip 01 (2).mp4"));
     assert!(got.is_file());
     assert_eq!(std::fs::read(&job.output).unwrap(), b"precious");
@@ -711,9 +744,21 @@ fn missing_ffmpeg_binary_is_an_error() {
     let t = TempDir::new("nobin");
     let job = endless_job(vec![], t.0.join("o.mp4"));
     let cancel = Arc::new(AtomicBool::new(false));
-    let e = run_ffmpeg(&t.0.join("no-such-ffmpeg"), &job, &cancel, &mut |_| {}).unwrap_err();
+    let e = run_ffmpeg(
+        &t.0.join("no-such-ffmpeg"),
+        &job,
+        &cancel,
+        &mut |_, _| {},
+        &mut activity::discard,
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("could not start ffmpeg"), "{e}");
-    let e = probe(&t.0.join("no-such-ffprobe"), &t.0.join("x.mp4")).unwrap_err();
+    let e = probe(
+        &t.0.join("no-such-ffprobe"),
+        &t.0.join("x.mp4"),
+        &mut activity::discard,
+    )
+    .unwrap_err();
     assert!(matches!(e, CoreError::Probe(_)));
 }
 
@@ -725,6 +770,7 @@ fn endless_job(args: Vec<std::ffi::OsString>, output: PathBuf) -> FfmpegJob {
         args,
         output,
         expected_duration: secs(60.0),
+        label: "Test".into(),
     }
 }
 
@@ -750,7 +796,7 @@ fn never_deletes_a_file_created_by_someone_else() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let job = endless_job(vec!["-n".into()], output.clone());
     let cancel = Arc::new(AtomicBool::new(false));
-    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap_err();
+    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_, _| {}, &mut activity::discard).unwrap_err();
     assert!(matches!(e, CoreError::Ffmpeg(_)), "{e}");
     assert_eq!(std::fs::read(&output).unwrap(), b"VICTIM DATA");
     // Our own temp file is gone; nothing else was touched.
@@ -761,7 +807,7 @@ fn never_deletes_a_file_created_by_someone_else() {
 
     // Same when ffmpeg succeeds: the result goes next to the other file.
     std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-    let got = run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap();
+    let got = run_ffmpeg(&fake, &job, &cancel, &mut |_, _| {}, &mut activity::discard).unwrap();
     assert_eq!(got, output.with_file_name("My Title - clip 01 (2).mp4"));
     assert_eq!(std::fs::read(&output).unwrap(), b"VICTIM DATA");
 }
@@ -792,7 +838,7 @@ fn final_pass_writes_hidden_temp_file() {
     std::fs::create_dir_all(&out).unwrap();
     let job = endless_job(vec!["-i".into(), "in.mp4".into()], out.join("x.mp4"));
     let cancel = Arc::new(AtomicBool::new(false));
-    run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap();
+    run_ffmpeg(&fake, &job, &cancel, &mut |_, _| {}, &mut activity::discard).unwrap();
     let args = std::fs::read_to_string(&log).unwrap();
     let args: Vec<&str> = args.lines().collect();
     let n = args.len();
@@ -824,7 +870,7 @@ fn final_pass_writes_hidden_temp_file() {
     )
     .unwrap();
     let job = endless_job(vec![], out.join("y.mp4"));
-    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_| {}).unwrap_err();
+    let e = run_ffmpeg(&fake, &job, &cancel, &mut |_, _| {}, &mut activity::discard).unwrap_err();
     assert!(e.to_string().contains("replaced"), "{e}");
     assert_eq!(listing(&out), ["x.mp4"]);
     assert_eq!(std::fs::read(&victim).unwrap(), b"ORIG");
@@ -838,7 +884,7 @@ fn cancel_joined_cleans_intermediates() {
     }
     let t = TempDir::new("canceljoin");
     let input = make_input(&t.0, true);
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let out = t.0.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let text: String = (0..8).map(|k| format!("{k}-{}\n", k + 3)).collect();
@@ -846,11 +892,17 @@ fn cancel_joined_cleans_intermediates() {
     let job = build(&input, &out, "c", &p, &info).remove(0);
     let cancel = Arc::new(AtomicBool::new(false));
     let c2 = cancel.clone();
-    let res = run_ffmpeg(ffmpeg(), &job, &cancel, &mut |p| {
-        if p > 0.2 {
-            c2.store(true, Ordering::SeqCst);
-        }
-    });
+    let res = run_ffmpeg(
+        ffmpeg(),
+        &job,
+        &cancel,
+        &mut |p, _| {
+            if p > 0.2 {
+                c2.store(true, Ordering::SeqCst);
+            }
+        },
+        &mut activity::discard,
+    );
     assert_eq!(res, Err(CoreError::Cancelled));
     assert_eq!(listing(&out), ["work"]);
     assert!(listing(&out.join("work")).is_empty());
@@ -942,7 +994,7 @@ fn odd_frame_sizes_in_every_mode() {
             "aac",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     assert_eq!((info.width, info.height), (213, 121));
     for (text, mode, fades, between) in [
         ("1-3", OutputMode::Separate, true, false),
@@ -993,7 +1045,7 @@ fn anamorphic_keeps_display_aspect() {
             "yuv420p",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     assert_eq!(info.sar, (4, 3));
     for (text, mode) in [
         ("1-3", OutputMode::Separate),
@@ -1033,7 +1085,7 @@ fn full_range_fades_to_black() {
             "yuvj420p",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     assert!(info.full_range);
     for (text, mode) in [
         ("1-3", OutputMode::Separate),
@@ -1085,7 +1137,7 @@ fn joined_length_exact_at_25_fps() {
             "aac",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     // 20 clips of 1.2 s with 0.5 s dissolves (12.5 frames each): 24 - 19 x 0.5 = 14.5 s.
     let text: String = (0..20)
         .map(|k| format!("{}-{}.2\n", k % 10, k % 10 + 1))
@@ -1097,18 +1149,24 @@ fn joined_length_exact_at_25_fps() {
     let final_share = 0.97;
     let mut checked = false;
     let cancel = Arc::new(AtomicBool::new(false));
-    run_ffmpeg(ffmpeg(), &jobs[0], &cancel, &mut |p| {
-        if p > final_share && !checked && work.exists() {
-            let names = listing(&work);
-            assert!(
-                !names
-                    .iter()
-                    .any(|n| n.contains("-head") || n.contains("-tail")),
-                "{names:?}"
-            );
-            checked = true;
-        }
-    })
+    run_ffmpeg(
+        ffmpeg(),
+        &jobs[0],
+        &cancel,
+        &mut |p, _| {
+            if p > final_share && !checked && work.exists() {
+                let names = listing(&work);
+                assert!(
+                    !names
+                        .iter()
+                        .any(|n| n.contains("-head") || n.contains("-tail")),
+                    "{names:?}"
+                );
+                checked = true;
+            }
+        },
+        &mut activity::discard,
+    )
     .unwrap();
     let (vd, frames, ad) = streams(&jobs[0].output);
     // round(14.5 * 25) = 363 (old: 20 x 30 - 19 x 13 = 353 frames, 0.4 s short).
@@ -1151,7 +1209,7 @@ fn dissolves_on_detailed_1080p() {
             "aac",
         ],
     );
-    let info = probe(ffprobe(), &input).unwrap();
+    let info = probe(ffprobe(), &input, &mut activity::discard).unwrap();
     let p = plan(
         "0-1.1\n1.1-2.2\n2.2-3.3",
         OutputMode::Joined,

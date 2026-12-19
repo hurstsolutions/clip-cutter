@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod activity;
 pub mod child;
 mod names;
 mod plan;
@@ -106,6 +107,9 @@ pub struct FfmpegStep {
     /// Intermediate files no later step needs: [`run_ffmpeg`] deletes them as soon as this
     /// step has succeeded, so less temporary disk space is used at a time.
     pub remove_after: Vec<PathBuf>,
+    /// What this step does, in plain words ("Cutting clip 2 of 3", "Making the dissolve
+    /// between clips 1 and 2"), for progress messages and the activity log.
+    pub label: String,
 }
 
 /// Everything needed to produce one output file.
@@ -128,4 +132,6 @@ pub struct FfmpegJob {
     pub output: PathBuf,
     /// Length of the output, used for progress.
     pub expected_duration: Duration,
+    /// What the final run does, in plain words ("Cutting clip 1 of 3", "Joining the clips").
+    pub label: String,
 }
