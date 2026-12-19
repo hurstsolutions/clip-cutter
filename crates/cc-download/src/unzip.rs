@@ -293,13 +293,25 @@ fn copy_entry(
 /// Unpack the whole zip at `zip` into `dest` (which must not exist yet), checking every
 /// entry first (see [`plan`]). `launcher` must be a file at the top and is made
 /// executable; `_internal/` must exist. Symlinks are created last, on unix only.
+#[cfg(test)]
 pub(crate) fn unpack(
     zip: &Path,
     dest: &Path,
     launcher: &str,
     limits: &ZipLimits,
 ) -> Result<(), String> {
-    let mut f = File::open(zip).map_err(|e| format!("cannot open the zip: {e}"))?;
+    let f = File::open(zip).map_err(|e| format!("cannot open the zip: {e}"))?;
+    unpack_file(f, dest, launcher, limits)
+}
+
+/// Unpack the zip in the open file `f` (the handle whose bytes were hashed, so the file checked
+/// is the file unpacked even if its path is replaced meanwhile).
+pub(crate) fn unpack_file(
+    mut f: File,
+    dest: &Path,
+    launcher: &str,
+    limits: &ZipLimits,
+) -> Result<(), String> {
     let plan = plan(&entries(&mut f)?, limits)?;
     if !plan
         .iter()

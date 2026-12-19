@@ -308,10 +308,23 @@ pub(crate) fn update_with(
         .tempdir_in(&root)
         .map_err(io)?;
     let build = tmp.path().join("build");
-    unzip::unpack(zip.path(), &build, store::launcher_name(), limits)
+    // Through the handle the hash was computed on, not the path: a file swapped in at
+    // that path after the check is never unpacked.
+    let verified = zip.as_file().try_clone().map_err(io)?;
+    unzip::unpack_file(verified, &build, store::launcher_name(), limits)
         .map_err(|e| net(format!("{asset}: {e}")))?;
     drop(zip);
     let _lock = store::lock_store(&root)?;
+    // The record was read without the lock (the download takes minutes). If another
+    // ClipCutter window switched it meanwhile, writing ours would drop its folder from
+    // the record and let cleanup delete the folder that window runs from.
+    if Record::read(&root).as_ref() != Some(&rec) {
+        return Err(DlError::Io(
+            "yt-dlp was changed by another ClipCutter window while this update downloaded; \
+             restart ClipCutter and try again"
+                .into(),
+        ));
+    }
     let name = store::free_name(&root, &latest);
     let dir = root.join(&name);
     std::fs::rename(&build, &dir).map_err(io)?;
@@ -561,6 +574,89 @@ mod tests {
         let e = r.unwrap_err().to_string();
         assert!(e.contains("says it is version 2026.06.06"), "{e}");
         assert_unchanged(&d, &before);
+    }
+
+    /// Swaps the zip on disk after its bytes went through the hash, as a local process
+    /// racing the update could.
+    struct SwapAfterFetch(Fixture, PathBuf);
+
+    impl ReleaseSource for SwapAfterFetch {
+        fn latest_version(&self) -> Result<String, DlError> {
+            self.0.latest_version()
+        }
+        fn fetch(&self, t: &str, n: &str, m: u64, o: &mut dyn Write) -> Result<u64, DlError> {
+            let r = self.0.fetch(t, n, m, o)?;
+            if n == release_asset() {
+                o.flush().unwrap();
+                for e in std::fs::read_dir(&self.1).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(DOWNLOAD_PREFIX)
+                    {
+                        // A new file at the same path; the open handle keeps the old one.
+                        std::fs::remove_file(&p).unwrap();
+                        std::fs::write(&p, b"not the verified zip").unwrap();
+                    }
+                }
+            }
+            Ok(r)
+        }
+    }
+
+    #[test]
+    fn the_verified_zip_is_unpacked_even_if_its_path_is_replaced() {
+        let (d, copy) = store("2026.12.12");
+        let root = d.path().join("yt-dlp");
+        let src = SwapAfterFetch(Fixture::new("good"), root.clone());
+        let mut lines = Vec::new();
+        let r = {
+            let mut sink = |l: ActivityLine| lines.push(l.text);
+            let mut feed = Feed::unlimited(&mut sink);
+            update_with(&copy, &src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+        };
+        assert_eq!(r.unwrap(), "2027.01.05", "{lines:#?}");
+    }
+
+    /// Another window switched the record while this update downloaded.
+    struct OtherWindowSwitches(Fixture, PathBuf);
+
+    impl ReleaseSource for OtherWindowSwitches {
+        fn latest_version(&self) -> Result<String, DlError> {
+            self.0.latest_version()
+        }
+        fn fetch(&self, t: &str, n: &str, m: u64, o: &mut dyn Write) -> Result<u64, DlError> {
+            if n == release_asset() {
+                let mut r = Record::read(&self.1).unwrap();
+                r.active.folder = "2026.12.20".into();
+                r.previous = None;
+                std::fs::create_dir_all(self.1.join("2026.12.20")).unwrap();
+                r.write(&self.1).unwrap();
+            }
+            self.0.fetch(t, n, m, o)
+        }
+    }
+
+    #[test]
+    fn a_record_switched_meanwhile_is_not_overwritten() {
+        let (d, copy) = store("2026.12.12");
+        let root = d.path().join("yt-dlp");
+        let src = OtherWindowSwitches(Fixture::new("good"), root.clone());
+        let mut lines = Vec::new();
+        let r = {
+            let mut sink = |l: ActivityLine| lines.push(l.text);
+            let mut feed = Feed::unlimited(&mut sink);
+            update_with(&copy, &src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+        };
+        assert!(r
+            .unwrap_err()
+            .to_string()
+            .contains("another ClipCutter window"));
+        let rec = Record::read(&root).unwrap();
+        assert_eq!(rec.active.folder, "2026.12.20");
+        assert!(root.join("2026.12.20").exists() && root.join("2026.12.12").exists());
+        assert!(!root.join("2027.01.05").exists());
     }
 
     #[test]
