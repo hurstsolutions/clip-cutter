@@ -1340,7 +1340,7 @@ pub fn ytdlp_version_within(ytdlp: &Path, timeout: Duration) -> Result<String, D
 fn read_ytdlp_version(ytdlp: &Path, timeout: Duration) -> Result<String, DlError> {
     let out = run_simple(
         ytdlp,
-        &["--ignore-config", "--version"],
+        &["--ignore-config", "--no-plugin-dirs", "--version"],
         timeout,
         "printing its version",
         None,
