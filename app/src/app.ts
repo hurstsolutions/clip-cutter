@@ -21,6 +21,7 @@ import {
   isShown,
   toolForStage,
   youtubeVideoId,
+  withScheme,
   startHint,
   BAD_LINK_HINT,
   nextUpdateCheckMs,
@@ -566,10 +567,13 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       el.urlHint.textContent = BAD_LINK_HINT;
       return;
     }
+    // A link typed without "https://" gets it, so the field shows what is used.
+    const full = withScheme(raw);
+    if (full !== el.url.value) el.url.value = full;
     if (inflight?.id === id || pending?.id === id || state.video) return;
     // Enter asks again for a link whose lookup failed; typing does not.
     if (id === lastRequestedId && !force) return;
-    requestLookup({ id, url: raw });
+    requestLookup({ id, url: full });
   }
 
   function requestLookup(l: Lookup) {

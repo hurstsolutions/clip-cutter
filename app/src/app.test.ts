@@ -132,6 +132,15 @@ describe("app", () => {
     expect($<HTMLButtonElement>("start").disabled).toBe(false);
   });
 
+  it("adds https:// to a pasted link without it and loads it", async () => {
+    const api = fakeApi();
+    await mountApp(document, api, { debounceMs: 0 });
+    typeUrl("youtu.be/dQw4w9WgXcQ", "paste");
+    await flush();
+    expect($<HTMLInputElement>("url").value).toBe("https://youtu.be/dQw4w9WgXcQ");
+    expect(api.videoInfo).toHaveBeenCalledWith("https://youtu.be/dQw4w9WgXcQ");
+  });
+
   it("starts with One joined video selected", async () => {
     await mountApp(document, fakeApi(), { debounceMs: 0 });
     const picked = document.querySelector<HTMLInputElement>('input[name="mode"]:checked');

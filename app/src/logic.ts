@@ -213,8 +213,21 @@ const MAX_URL_LEN = 2048;
  * lookup; Rust still does the real check. Different forms of the same video
  * (youtu.be, shorts, `&t=`) give the same id.
  */
-export function youtubeVideoId(input: string): string | null {
+/**
+ * Adds "https://" to a YouTube link typed or pasted without it, e.g.
+ * "youtube.com/watch?v=…" or "youtu.be/…". Anything else is returned trimmed, unchanged.
+ */
+export function withScheme(input: string): string {
   const s = input.trim();
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  if (/^((www|m|music)\.)?youtube\.com([/?#]|$)/i.test(s) || /^youtu\.be\//i.test(s)) {
+    return `https://${s}`;
+  }
+  return s;
+}
+
+export function youtubeVideoId(input: string): string | null {
+  const s = withScheme(input);
   if (s === "" || s.length > MAX_URL_LEN) return null;
   // ASCII without spaces or control characters, like Rust; no backslashes.
   if (!/^[\x21-\x7e]+$/.test(s) || s.includes("\\")) return null;

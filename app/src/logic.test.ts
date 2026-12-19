@@ -422,7 +422,6 @@ describe("youtubeVideoId", () => {
     for (const u of [
       "",
       ID,
-      `www.youtube.com/watch?v=${ID}`,
       `ftp://youtube.com/watch?v=${ID}`,
       `https://vimeo.com/123456`,
       `https://www.youtube.com.evil.com/watch?v=${ID}`,
