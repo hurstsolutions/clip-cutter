@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cc_core::activity::{ActivityLine, Level, Source};
 use cc_core::{CoreError, EditPlan, FfmpegJob, MediaInfo, OutputMode, TimeRange, Transitions};
-use cc_download::{DlError, VideoInfo, VideoUrl};
+use cc_download::{DlError, DlProgress, VideoInfo, VideoUrl};
 
 use crate::disk::DISK_FULL_PREFIX;
 use serde::{Deserialize, Serialize};
@@ -220,6 +221,16 @@ pub struct ProgressEvent {
     /// "details" disclosure. Not sent when empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// Download stage only, each when known: bytes of the stream being downloaded so far and
+    /// in all, current speed (bytes per second) and the time left for that stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<f64>,
 }
 
 /// Download covers 0..50 %.
@@ -237,11 +248,16 @@ pub fn process_percent(index: usize, count: usize, fraction: f32) -> f64 {
     50.0 + 50.0 * (i + f) / count as f64
 }
 
-/// Cuts down the number of events: emit when the stage or clip changes, the
-/// percent moves by at least `step`, or the event is final.
+/// Cuts down the number of events: emit when the stage, clip or step changes, the
+/// percent moves by at least `step`, or the event is final. The step is the message up to
+/// its first `:` ("Downloading audio (2 of 2)", "Making the dissolve between clips 1 and 2").
 pub struct Throttle {
     step: f64,
-    last: Option<(Stage, Option<u32>, f64)>,
+    last: Option<(Stage, Option<u32>, f64, String)>,
+}
+
+fn step_of(message: &str) -> &str {
+    message.split(':').next().unwrap_or(message)
 }
 
 impl Throttle {
@@ -250,17 +266,18 @@ impl Throttle {
     }
 
     pub fn should_emit(&mut self, ev: &ProgressEvent) -> bool {
-        let emit = match self.last {
+        let emit = match &self.last {
             None => true,
-            Some((stage, clip, pct)) => {
+            Some((stage, clip, pct, msg)) => {
                 ev.stage.is_final()
-                    || stage != ev.stage
-                    || clip != ev.clip
+                    || *stage != ev.stage
+                    || *clip != ev.clip
                     || (ev.percent - pct).abs() >= self.step
+                    || step_of(msg) != step_of(&ev.message)
             }
         };
         if emit {
-            self.last = Some((ev.stage, ev.clip, ev.percent));
+            self.last = Some((ev.stage, ev.clip, ev.percent, ev.message.clone()));
         }
         emit
     }
@@ -331,6 +348,12 @@ impl JobSlot {
 pub enum JobError {
     Cancelled,
     Failed(String),
+    /// A tool failed: `message` is the error, `output` the last lines the tool printed
+    /// (for the details and the log).
+    Tool {
+        message: String,
+        output: String,
+    },
 }
 
 impl From<CoreError> for JobError {
@@ -344,25 +367,41 @@ impl From<CoreError> for JobError {
 
 impl From<DlError> for JobError {
     fn from(e: DlError) -> Self {
-        match e {
-            DlError::Cancelled => JobError::Cancelled,
-            e => JobError::Failed(e.to_string()),
+        match (e.base(), e.output()) {
+            (DlError::Cancelled, _) => JobError::Cancelled,
+            (base, Some(out)) => JobError::Tool {
+                message: base.to_string(),
+                output: out.to_string(),
+            },
+            (base, None) => JobError::Failed(base.to_string()),
         }
     }
 }
 
 /// The external steps of a job. The real implementation calls cc-download and cc-core.
+///
+/// Every step that runs a tool gets an activity sink for the tool's own lines and its steps.
 pub trait Pipeline {
     fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError>;
-    fn fetch_info(&self, url: &VideoUrl, cancel: &Arc<AtomicBool>) -> Result<VideoInfo, JobError>;
+    fn fetch_info(
+        &self,
+        url: &VideoUrl,
+        cancel: &Arc<AtomicBool>,
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<VideoInfo, JobError>;
     fn download(
         &self,
         url: &VideoUrl,
         work_dir: &Path,
         cancel: &Arc<AtomicBool>,
-        on_progress: &mut dyn FnMut(f32),
+        on_progress: &mut dyn FnMut(DlProgress),
+        activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError>;
-    fn probe(&self, input: &Path) -> Result<MediaInfo, JobError>;
+    fn probe(
+        &self,
+        input: &Path,
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<MediaInfo, JobError>;
     fn parse_ranges(&self, text: &str, duration: Duration) -> Result<Vec<TimeRange>, JobError>;
     fn validate_plan(&self, plan: &EditPlan, info: &MediaInfo) -> Result<(), JobError>;
     fn file_stem(&self, title: &str, id: &str) -> String;
@@ -377,12 +416,13 @@ pub trait Pipeline {
         work_dir: &Path,
     ) -> Result<Vec<FfmpegJob>, JobError>;
     /// Returns the path actually written (it can differ from `job.output` if that name was
-    /// taken meanwhile).
+    /// taken meanwhile). `on_progress` gets the fraction and the label of the step running.
     fn run(
         &self,
         job: &FfmpegJob,
         cancel: &Arc<AtomicBool>,
-        on_progress: &mut dyn FnMut(f32),
+        on_progress: &mut dyn FnMut(f32, &str),
+        activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError>;
 }
 
@@ -395,6 +435,8 @@ pub struct JobEnv<'a> {
     pub emit: &'a mut dyn FnMut(ProgressEvent),
     /// Called for every output file as soon as it is complete.
     pub on_output: &'a mut dyn FnMut(&Path),
+    /// The job's activity lines (its steps and the tools' output), job id not yet attached.
+    pub activity: &'a mut dyn FnMut(ActivityLine),
 }
 
 fn ev(id: u64, stage: Stage, percent: f64, message: impl Into<String>) -> ProgressEvent {
@@ -407,6 +449,10 @@ fn ev(id: u64, stage: Stage, percent: f64, message: impl Into<String>) -> Progre
         message: message.into(),
         outputs: vec![],
         details: None,
+        downloaded_bytes: None,
+        total_bytes: None,
+        speed_bps: None,
+        eta_secs: None,
     }
 }
 
@@ -420,8 +466,8 @@ fn check_cancel(c: &AtomicBool) -> Result<(), JobError> {
 
 /// Longest error message shown in the UI.
 pub const MAX_MESSAGE_CHARS: usize = 300;
-/// Longest raw detail kept in [`ProgressEvent::details`].
-const MAX_DETAILS_CHARS: usize = 4000;
+/// Longest raw detail kept in [`ProgressEvent::details`] (room for a tool's last 40 lines).
+const MAX_DETAILS_CHARS: usize = 8000;
 
 /// Short plain-English text for common tool/OS failures found in `raw`.
 fn known_failure(raw: &str) -> Option<&'static str> {
@@ -525,7 +571,11 @@ pub fn user_error(raw: &str) -> (String, Option<String>) {
             details(),
         );
     }
-    if raw.starts_with(FFPROBE_FAILED) {
+    if let Some(rest) = raw.strip_prefix(FFPROBE_FAILED) {
+        let first = rest.lines().next().unwrap_or("").trim();
+        if first.starts_with("timed out") {
+            return (format!("ffprobe {first} (see the details)."), details());
+        }
         return (
             "The downloaded video could not be read: ffprobe stopped with an error (see the \
              details)."
@@ -540,6 +590,33 @@ pub fn user_error(raw: &str) -> (String, Option<String>) {
     (msg, if cut { details() } else { None })
 }
 
+/// The end of `s`, at most `max` characters, starting with "…" when cut.
+fn cap_chars_tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(n - max.saturating_sub(1)));
+    out
+}
+
+/// (message, details) for a tool failure: [`user_error`] of the message, with the tool's last
+/// lines added to the details.
+pub fn tool_error(message: &str, output: &str) -> (String, Option<String>) {
+    let (msg, details) = user_error(message);
+    let output = output.trim();
+    if output.is_empty() {
+        return (msg, details);
+    }
+    let head = details.unwrap_or_else(|| message.trim().to_string());
+    let room = MAX_DETAILS_CHARS.saturating_sub(head.chars().count() + 2);
+    (
+        msg,
+        Some(format!("{head}\n\n{}", cap_chars_tail(output, room))),
+    )
+}
+
 /// Run one job to the end and return the final event (done / error / cancelled),
 /// which the caller emits after releasing the job slot. Non-final events go
 /// through `env.emit`. The work folder is always removed before returning, and a
@@ -548,6 +625,14 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
     let id = env.id;
     let mut outputs: Vec<PathBuf> = Vec::new();
     let mut work: Option<tempfile::TempDir> = None;
+    (env.activity)(ActivityLine::app(format!(
+        "Job {id} started: {}, {}",
+        match req.mode {
+            OutputMode::Separate => "separate clips",
+            OutputMode::Joined => "one joined video",
+        },
+        describe_transitions(&req.transitions)
+    )));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_steps(p, req, env, &mut work, &mut outputs)
     }))
@@ -579,14 +664,36 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
             ev(id, Stage::Done, 100.0, msg)
         }
         Err(JobError::Cancelled) => ev(id, Stage::Cancelled, 0.0, "Cancelled."),
-        Err(JobError::Failed(m)) => {
-            let (msg, details) = user_error(&m);
+        Err(e) => {
+            let (raw, (msg, details)) = match &e {
+                JobError::Tool { message, output } => (message, tool_error(message, output)),
+                JobError::Failed(m) => (m, user_error(m)),
+                JobError::Cancelled => unreachable!(),
+            };
+            // The tool's own output goes to the log too, not only to the details.
+            let (source, log_details) = match &e {
+                JobError::Tool { output, .. } => (Source::YtDlp, Some(output.as_str())),
+                _ => (
+                    crate::activity::error_source(raw),
+                    details.as_deref().filter(|d| d.trim() != msg.trim()),
+                ),
+            };
+            for l in crate::activity::failure_lines(&msg, log_details, source) {
+                (env.activity)(l);
+            }
             ProgressEvent {
                 details,
                 ..ev(id, Stage::Error, 0.0, msg)
             }
         }
     };
+    match last.stage {
+        Stage::Done => (env.activity)(ActivityLine::app(last.message.clone())),
+        Stage::Cancelled => {
+            (env.activity)(ActivityLine::new(Level::Warn, Source::App, "Cancelled."))
+        }
+        _ => {}
+    }
     if let Some(Err(e)) = cleanup {
         if last.stage == Stage::Done {
             last.message
@@ -595,6 +702,40 @@ pub fn run_job(p: &dyn Pipeline, req: &CheckedRequest, env: &mut JobEnv) -> Prog
     }
     last.outputs = outs;
     last
+}
+
+fn describe_transitions(t: &Transitions) -> String {
+    let mut v = Vec::new();
+    if t.fade_in {
+        v.push("fade in");
+    }
+    if t.fade_out {
+        v.push("fade out");
+    }
+    if t.between {
+        v.push("dissolves between clips");
+    }
+    if v.is_empty() {
+        "no transitions".into()
+    } else {
+        format!("{} ({:.1} s)", v.join(", "), t.duration.as_secs_f64())
+    }
+}
+
+/// "3:32" / "1:02:03.5" for the log.
+fn clock(d: Duration) -> String {
+    let ms = d.as_millis() as u64;
+    let (h, m, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    let frac = if f == 0 {
+        String::new()
+    } else {
+        format!(".{}", format!("{f:03}").trim_end_matches('0'))
+    };
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}{frac}")
+    } else {
+        format!("{m}:{s:02}{frac}")
+    }
 }
 
 /// Create and delete a small hidden file, so an unwritable folder fails before the download.
@@ -625,10 +766,14 @@ fn run_steps(
         }
     };
 
-    send(ev(id, Stage::Info, 0.0, "Getting video info…"), env.emit);
+    send(ev(id, Stage::Info, 0.0, "Getting the video info"), env.emit);
     let url = p.validate_url(&req.url)?;
-    let info = p.fetch_info(&url, &cancel)?;
+    let info = p.fetch_info(&url, &cancel, env.activity)?;
     check_cancel(&cancel)?;
+    (env.activity)(ActivityLine::app(match info.duration {
+        Some(d) => format!("Video {} is {} long", url.canonical(), clock(d)),
+        None => format!("Video {}: length unknown", url.canonical()),
+    }));
 
     let out_full = |e: JobError| locate_disk_full(e, false, &req.output_dir);
     let temp_full = |e: JobError| locate_disk_full(e, true, &env.temp_parent);
@@ -650,29 +795,52 @@ fn run_steps(
     let work_path = dir.path().to_path_buf();
     *work = Some(dir);
 
-    send(ev(id, Stage::Download, 0.0, "Downloading…"), env.emit);
+    send(
+        ev(id, Stage::Download, 0.0, "Starting the download"),
+        env.emit,
+    );
     let input = {
         let emit = &mut *env.emit;
-        let mut on = |f: f32| {
-            let pct = download_percent(f);
+        let mut on = |d: DlProgress| {
+            let pct = download_percent(d.fraction);
             send(
-                ev(
-                    id,
-                    Stage::Download,
-                    pct,
-                    format!("Downloading… {:.0}%", pct * 2.0),
-                ),
+                ProgressEvent {
+                    downloaded_bytes: d.downloaded_bytes,
+                    total_bytes: d.total_bytes,
+                    speed_bps: d.speed_bps,
+                    eta_secs: d.eta_secs,
+                    ..ev(id, Stage::Download, pct, d.describe())
+                },
                 emit,
             );
         };
-        p.download(&url, &work_path, &cancel, &mut on)
+        p.download(&url, &work_path, &cancel, &mut on, env.activity)
             .map_err(temp_full)?
     };
     check_cancel(&cancel)?;
 
-    send(ev(id, Stage::Probe, 50.0, "Reading the video…"), env.emit);
-    let media = p.probe(&input)?;
+    send(
+        ev(id, Stage::Probe, 50.0, "Reading the downloaded video"),
+        env.emit,
+    );
+    let media = p.probe(&input, env.activity)?;
     check_cancel(&cancel)?;
+    (env.activity)(ActivityLine::app(format!(
+        "Downloaded video: {}x{}, {}, {}, {}",
+        media.width,
+        media.height,
+        match media.fps {
+            (n, d) if n > 0 && d > 0 =>
+                format!("{:.3} fps", f64::from(n) / f64::from(d)).replace(".000 ", " "),
+            _ => "unknown frame rate".into(),
+        },
+        clock(media.duration),
+        if media.has_audio {
+            "with audio"
+        } else {
+            "no audio"
+        }
+    )));
 
     let ranges = p.parse_ranges(&req.ranges_text, media.duration)?;
     let plan = make_plan(req, ranges);
@@ -689,21 +857,18 @@ fn run_steps(
         check_cancel(&cancel)?;
         let clip = Some(i as u32 + 1);
         let count = Some(n as u32);
-        let label = if n == 1 {
-            "Processing…".to_string()
-        } else {
-            format!("Processing clip {} of {n}…", i + 1)
-        };
-        let mk = |pct: f64| ProgressEvent {
+        let mk = |pct: f64, label: &str| ProgressEvent {
             clip,
             clip_count: count,
-            ..ev(id, Stage::Process, pct, label.clone())
+            ..ev(id, Stage::Process, pct, label)
         };
-        send(mk(process_percent(i, n, 0.0)), env.emit);
+        let first = job.prepare.first().map_or(&job.label, |s| &s.label);
+        send(mk(process_percent(i, n, 0.0), first), env.emit);
         {
             let emit = &mut *env.emit;
-            let mut on = |f: f32| send(mk(process_percent(i, n, f)), emit);
-            let written = p.run(job, &cancel, &mut on)?;
+            let mut on = |f: f32, label: &str| send(mk(process_percent(i, n, f), label), emit);
+            let written = p.run(job, &cancel, &mut on, env.activity)?;
+            (env.activity)(ActivityLine::app(format!("Saved {}", written.display())));
             (env.on_output)(&written);
             outputs.push(written);
         }
@@ -968,7 +1133,17 @@ mod tests {
                 id: "dQw4w9WgXcQ".into(),
             })
         }
-        fn fetch_info(&self, url: &VideoUrl, c: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
+        fn fetch_info(
+            &self,
+            url: &VideoUrl,
+            c: &Arc<AtomicBool>,
+            activity: &mut dyn FnMut(ActivityLine),
+        ) -> Result<VideoInfo, JobError> {
+            activity(ActivityLine::new(
+                Level::Debug,
+                Source::YtDlp,
+                "[debug] fake",
+            ));
             self.step("info", c)?;
             Ok(VideoInfo {
                 id: url.id.clone(),
@@ -982,19 +1157,33 @@ mod tests {
             url: &VideoUrl,
             work: &Path,
             c: &Arc<AtomicBool>,
-            on: &mut dyn FnMut(f32),
+            on: &mut dyn FnMut(DlProgress),
+            _: &mut dyn FnMut(ActivityLine),
         ) -> Result<PathBuf, JobError> {
             assert!(work.is_dir());
             self.work_dirs.borrow_mut().push(work.to_path_buf());
             let f = work.join(format!("{}.mp4", url.id));
             std::fs::write(&f, b"video").unwrap();
             for i in 0..=100 {
-                on(i as f32 / 100.0);
+                on(DlProgress {
+                    fraction: i as f32 / 100.0,
+                    stream: 1,
+                    streams: 1,
+                    downloaded_bytes: Some(i * 1_000_000),
+                    total_bytes: Some(100_000_000),
+                    speed_bps: Some(2_000_000.0),
+                    eta_secs: Some((100 - i) as f64 / 2.0),
+                    merging: false,
+                });
             }
             self.step("download", c)?;
             Ok(f)
         }
-        fn probe(&self, input: &Path) -> Result<MediaInfo, JobError> {
+        fn probe(
+            &self,
+            input: &Path,
+            _: &mut dyn FnMut(ActivityLine),
+        ) -> Result<MediaInfo, JobError> {
             assert!(input.exists());
             self.step("probe", &Arc::new(AtomicBool::new(false)))?;
             Ok(MediaInfo {
@@ -1046,6 +1235,7 @@ mod tests {
                     args: vec![],
                     output: out.join(format!("{stem} - clip {i:02}.mp4")),
                     expected_duration: Duration::from_secs(10),
+                    label: format!("Cutting clip {i} of {}", self.clips),
                 })
                 .collect())
         }
@@ -1053,10 +1243,11 @@ mod tests {
             &self,
             job: &FfmpegJob,
             c: &Arc<AtomicBool>,
-            on: &mut dyn FnMut(f32),
+            on: &mut dyn FnMut(f32, &str),
+            _: &mut dyn FnMut(ActivityLine),
         ) -> Result<PathBuf, JobError> {
-            on(0.5);
-            on(1.0);
+            on(0.5, &job.label);
+            on(1.0, &job.label);
             if job.output.to_string_lossy().contains("clip 02") {
                 self.step("run2", c)?;
             }
@@ -1070,6 +1261,7 @@ mod tests {
 
     struct Outcome {
         events: Vec<ProgressEvent>,
+        activity: Vec<ActivityLine>,
         last: ProgressEvent,
         registered: Vec<PathBuf>,
         temp_parent: tempfile::TempDir,
@@ -1085,16 +1277,20 @@ mod tests {
         let mut registered = vec![];
         let mut emit = |e: ProgressEvent| events.push(e);
         let mut on_output = |p: &Path| registered.push(p.to_path_buf());
+        let mut activity = vec![];
+        let mut on_activity = |l: ActivityLine| activity.push(l);
         let mut env = JobEnv {
             id: 3,
             cancel: Arc::new(AtomicBool::new(false)),
             temp_parent: temp_parent.path().to_path_buf(),
             emit: &mut emit,
             on_output: &mut on_output,
+            activity: &mut on_activity,
         };
         let last = run_job(&*fake, &checked, &mut env);
         Outcome {
             events,
+            activity,
             last,
             registered,
             temp_parent,
@@ -1153,7 +1349,7 @@ mod tests {
         assert_eq!(proc.first().unwrap().clip, Some(1));
         assert_eq!(proc.last().unwrap().clip, Some(3));
         assert!(proc.iter().all(|e| e.clip_count == Some(3)));
-        assert!(proc.iter().any(|e| e.message == "Processing clip 2 of 3…"));
+        assert!(proc.iter().any(|e| e.message == "Cutting clip 2 of 3"));
         // work dir removed, output dir created
         let wd = f.work_dirs.borrow()[0].clone();
         assert!(!wd.exists());
@@ -1267,6 +1463,7 @@ mod tests {
             temp_parent: temp_parent.path().to_path_buf(),
             emit: &mut emit,
             on_output: &mut on_output,
+            activity: &mut cc_core::activity::discard,
         };
         let last = run_job(&f, &checked, &mut env);
         assert_eq!(last.stage, Stage::Error);
@@ -1281,6 +1478,218 @@ mod tests {
             "{last:?}"
         );
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_events_carry_bytes_speed_and_plain_words() {
+        let mut f = Fake {
+            clips: 3,
+            ..Default::default()
+        };
+        let o = run_fake(&mut f);
+        let dl: Vec<&ProgressEvent> = o
+            .events
+            .iter()
+            .filter(|e| e.stage == Stage::Download && e.downloaded_bytes.is_some())
+            .collect();
+        let mid = dl
+            .iter()
+            .find(|e| e.downloaded_bytes == Some(50_000_000))
+            .unwrap();
+        assert_eq!(mid.total_bytes, Some(100_000_000));
+        assert_eq!(mid.speed_bps, Some(2_000_000.0));
+        assert_eq!(mid.eta_secs, Some(25.0));
+        assert_eq!(
+            mid.message,
+            "Downloading video: 50 MB of 100 MB, 2.0 MB/s, about 25 s left"
+        );
+        let j = serde_json::to_value(mid).unwrap();
+        assert_eq!(j["downloadedBytes"], 50_000_000);
+        assert_eq!(j["totalBytes"], 100_000_000);
+        assert_eq!(j["speedBps"], 2_000_000.0);
+        assert_eq!(j["etaSecs"], 25.0);
+        // Not sent when unknown.
+        let probe = o.events.iter().find(|e| e.stage == Stage::Probe).unwrap();
+        let j = serde_json::to_value(probe).unwrap();
+        assert!(j.get("downloadedBytes").is_none() && j.get("etaSecs").is_none());
+        assert_eq!(probe.message, "Reading the downloaded video");
+    }
+
+    #[test]
+    fn job_activity_names_the_steps() {
+        let mut f = Fake {
+            clips: 3,
+            ..Default::default()
+        };
+        let o = run_fake(&mut f);
+        let texts: Vec<&str> = o.activity.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            texts[0].starts_with(
+                "Job 3 started: one joined video, fade in, dissolves between clips (0.5 s)"
+            ),
+            "{texts:#?}"
+        );
+        assert!(
+            texts.contains(&"[debug] fake"),
+            "the pipeline's lines pass through"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Downloaded video: 640x360, 30 fps, 1:00, with audio")),
+            "{texts:#?}"
+        );
+        assert_eq!(texts.iter().filter(|t| t.starts_with("Saved ")).count(), 3);
+        assert_eq!(*texts.last().unwrap(), "Done: 3 files saved.");
+    }
+
+    #[test]
+    fn tool_errors_keep_the_output_in_details_and_log() {
+        struct Slow(Fake);
+        impl Pipeline for Slow {
+            fn validate_url(&self, u: &str) -> Result<VideoUrl, JobError> {
+                self.0.validate_url(u)
+            }
+            fn fetch_info(
+                &self,
+                _: &VideoUrl,
+                _: &Arc<AtomicBool>,
+                _: &mut dyn FnMut(ActivityLine),
+            ) -> Result<VideoInfo, JobError> {
+                let tail: String = (1..=40).map(|i| format!("[debug] step {i}\n")).collect();
+                Err(DlError::Timeout(
+                    "yt-dlp timed out while getting the video info: no answer after 180 s.".into(),
+                )
+                .with_output(&tail)
+                .into())
+            }
+            fn download(
+                &self,
+                u: &VideoUrl,
+                w: &Path,
+                c: &Arc<AtomicBool>,
+                on: &mut dyn FnMut(DlProgress),
+                a: &mut dyn FnMut(ActivityLine),
+            ) -> Result<PathBuf, JobError> {
+                self.0.download(u, w, c, on, a)
+            }
+            fn probe(
+                &self,
+                i: &Path,
+                a: &mut dyn FnMut(ActivityLine),
+            ) -> Result<MediaInfo, JobError> {
+                self.0.probe(i, a)
+            }
+            fn parse_ranges(&self, t: &str, d: Duration) -> Result<Vec<TimeRange>, JobError> {
+                self.0.parse_ranges(t, d)
+            }
+            fn validate_plan(&self, p: &EditPlan, i: &MediaInfo) -> Result<(), JobError> {
+                self.0.validate_plan(p, i)
+            }
+            fn file_stem(&self, t: &str, i: &str) -> String {
+                self.0.file_stem(t, i)
+            }
+            fn build_jobs(
+                &self,
+                a: &Path,
+                b: &Path,
+                c: &str,
+                d: &EditPlan,
+                e: &MediaInfo,
+                f: &Path,
+            ) -> Result<Vec<FfmpegJob>, JobError> {
+                self.0.build_jobs(a, b, c, d, e, f)
+            }
+            fn run(
+                &self,
+                j: &FfmpegJob,
+                c: &Arc<AtomicBool>,
+                on: &mut dyn FnMut(f32, &str),
+                a: &mut dyn FnMut(ActivityLine),
+            ) -> Result<PathBuf, JobError> {
+                self.0.run(j, c, on, a)
+            }
+        }
+        let p = Slow(Fake::default());
+        let temp = tempfile::tempdir().unwrap();
+        let mut r = req();
+        r.output_dir = temp.path().to_string_lossy().into_owned();
+        let checked = check_request(&r).unwrap();
+        let mut activity = vec![];
+        let mut on_activity = |l: ActivityLine| activity.push(l);
+        let mut env = JobEnv {
+            id: 9,
+            cancel: Arc::new(AtomicBool::new(false)),
+            temp_parent: temp.path().to_path_buf(),
+            emit: &mut |_| {},
+            on_output: &mut |_| {},
+            activity: &mut on_activity,
+        };
+        let last = run_job(&p, &checked, &mut env);
+        assert_eq!(last.stage, Stage::Error);
+        assert_eq!(
+            last.message,
+            "yt-dlp timed out while getting the video info: no answer after 180 s."
+        );
+        let d = last.details.unwrap();
+        assert!(
+            d.contains("[debug] step 1\n") && d.ends_with("[debug] step 40"),
+            "{d}"
+        );
+        let errs: Vec<&ActivityLine> = activity
+            .iter()
+            .filter(|l| l.level == Level::Error)
+            .collect();
+        assert!(
+            errs[0].text.starts_with("Failed: yt-dlp timed out"),
+            "{activity:#?}"
+        );
+        let tool: Vec<&ActivityLine> = activity
+            .iter()
+            .filter(|l| l.source == Source::YtDlp)
+            .collect();
+        assert_eq!(tool.len(), 40);
+        assert_eq!(tool[39].text, "[debug] step 40");
+    }
+
+    #[test]
+    fn ffprobe_timeout_says_so() {
+        let (m, d) = user_error(
+            "ffprobe failed: timed out after 30 s while reading the downloaded video\nlast line",
+        );
+        assert_eq!(
+            m,
+            "ffprobe timed out after 30 s while reading the downloaded video (see the details)."
+        );
+        assert!(d.unwrap().ends_with("last line"));
+        let (m, d) = tool_error("yt-dlp failed: x", &"y".repeat(20_000));
+        assert_eq!(m, "yt-dlp failed: x");
+        let d = d.unwrap();
+        assert!(
+            d.starts_with("yt-dlp failed: x\n\n…yyy") && d.chars().count() <= 8000,
+            "{}",
+            d.len()
+        );
+    }
+
+    #[test]
+    fn throttle_emits_on_a_new_step() {
+        let mut t = Throttle::new(5.0);
+        let e = |m: &str| ev(1, Stage::Process, 60.0, m);
+        assert!(t.should_emit(&e("Cutting clip 1 of 2")));
+        assert!(!t.should_emit(&e("Cutting clip 1 of 2")));
+        assert!(t.should_emit(&e("Making the dissolve between clips 1 and 2")));
+        let d = |m: &str| ev(1, Stage::Download, 10.0, m);
+        assert!(t.should_emit(&d("Downloading video (1 of 2): 1 MB of 9 MB")));
+        assert!(!t.should_emit(&d("Downloading video (1 of 2): 2 MB of 9 MB")));
+        assert!(t.should_emit(&d("Downloading audio (2 of 2): 1 MB")));
+        assert!(t.should_emit(&d("Merging video and audio into one file")));
+    }
+
+    #[test]
+    fn clock_text() {
+        assert_eq!(clock(Duration::from_millis(212_500)), "3:32.5");
+        assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
     }
 
     #[test]

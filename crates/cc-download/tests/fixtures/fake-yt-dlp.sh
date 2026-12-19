@@ -41,6 +41,7 @@ if [ "$want_version" = 1 ]; then
 fi
 
 if [ "$want_update" = 1 ]; then
+  echo "[debug] Fetching release info: https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest" >&2
   if [ "$FAKE_MODE" = update_fail ]; then
     echo "ERROR: Unable to obtain version info (HTTP Error 404); Please try again later" >&2
     exit 1
@@ -63,6 +64,16 @@ case "$FAKE_MODE" in
     echo "WARNING: [youtube] some harmless warning" >&2
     printf '{"id": "%s", "title": "Caf\\u00e9 \\"live\\" / test", "duration": 212.5, "thumbnail": "https://i.ytimg.com/vi/%s/maxresdefault.jpg", "_type": "video", "live_status": "not_live", "formats": []}\n' "$id" "$id"
     ;;
+  info_verbose)
+    echo "[debug] yt-dlp version stable@2026.01.01 from yt-dlp/yt-dlp" >&2
+    printf '\033[0;33mWARNING:\033[0m [youtube] colour warning\n' >&2
+    echo "[youtube] Extracting URL: https://www.youtube.com/watch?v=$id" >&2
+    echo "[youtube] $id: Downloading webpage" >&2
+    echo "[jsc:deno] Solving JS challenges using deno" >&2
+    echo "[debug] Invoking http downloader on \"https://rr1---sn-x.googlevideo.com/videoplayback?sig=SECRET\"" >&2
+    echo "[debug] Cookie: SID=SECRET" >&2
+    printf '{"id": "%s", "title": "T", "duration": 5, "_type": "video"}\n' "$id"
+    ;;
   info_private)
     echo "ERROR: [youtube] $id: Private video. Sign in if you've been granted access to this video" >&2
     exit 1
@@ -81,7 +92,7 @@ case "$FAKE_MODE" in
     echo "CCFMT 137+140"
     : > "$work/$id.f137.mp4.part"
     echo "CCPROG downloading 0 1000 NA NA NA 137" >&2
-    echo "CCPROG downloading 500 1000 NA NA NA 137" >&2
+    echo "CCPROG downloading 500 1000 NA NA NA 137 250.0 2" >&2
     echo "CCPROG downloading 1000 1000 NA NA NA 137" >&2
     echo "CCPROG finished 1000 1000 NA NA NA 137" >&2
     mv "$work/$id.f137.mp4.part" "$work/$id.f137.mp4"

@@ -194,8 +194,17 @@ fn progress_lines() {
         ProgressLine {
             finished: false,
             fraction: Some(0.5),
-            format_id: "137".into()
+            format_id: "137".into(),
+            downloaded: Some(500),
+            total: Some(1000),
+            speed: None,
+            eta: None,
         }
+    );
+    let p = parse_progress("CCPROG downloading 500 NA 2000.7 NA NA 137 3145728.5 25").unwrap();
+    assert_eq!(
+        (p.downloaded, p.total, p.speed, p.eta),
+        (Some(500), Some(2000), Some(3145728.5), Some(25.0))
     );
     let p = parse_progress("CCPROG downloading 250 NA 1000.5 NA NA 140").unwrap();
     assert!((p.fraction.unwrap() - 250.0 / 1000.5).abs() < 1e-9);
@@ -441,13 +450,128 @@ fn runner_times_out_and_idles_out() {
                 timeout,
                 idle_timeout: idle,
                 max_stdout: 1024,
+                step: "testing",
             },
             &cancel,
             &mut |_, _| {},
         );
-        assert!(matches!(r, Err(DlError::Ytdlp(_))), "{r:?}");
+        assert!(matches!(r, Err(DlError::Timeout(_))), "{r:?}");
         assert!(start.elapsed() < Duration::from_secs(3));
     }
+}
+
+/// A timeout says which step and after how long, and keeps the tool's last 40 stderr lines.
+#[cfg(unix)]
+#[test]
+fn timeout_keeps_the_stderr_tail() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cmd = process::command(Path::new("/bin/sh"));
+    cmd.args([
+        "-c",
+        "i=0; while [ $i -lt 50 ]; do echo \"line $i\" >&2; i=$((i+1)); done; sleep 5",
+    ]);
+    let mut seen = 0;
+    let r = process::run(
+        cmd,
+        Limits {
+            timeout: Some(Duration::from_millis(1000)),
+            idle_timeout: None,
+            max_stdout: 1024,
+            step: "getting the video info",
+        },
+        &cancel,
+        &mut |_, _| seen += 1,
+    );
+    let e = r.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "sh timed out while getting the video info: no answer after 1 s."
+    );
+    assert!(matches!(e.base(), DlError::Timeout(_)));
+    let out = e.output().expect("stderr kept");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 40);
+    assert_eq!((lines[0], lines[39]), ("line 10", "line 49"));
+    assert_eq!(seen, 50);
+}
+
+#[test]
+fn progress_descriptions() {
+    let p = DlProgress {
+        fraction: 0.4,
+        stream: 1,
+        streams: 2,
+        downloaded_bytes: Some(45_000_000),
+        total_bytes: Some(120_000_000),
+        speed_bps: Some(3_100_000.0),
+        eta_secs: Some(25.0),
+        merging: false,
+    };
+    assert_eq!(
+        p.describe(),
+        "Downloading video (1 of 2): 45 MB of 120 MB, 3.1 MB/s, about 25 s left"
+    );
+    let a = DlProgress {
+        stream: 2,
+        downloaded_bytes: None,
+        total_bytes: None,
+        speed_bps: None,
+        eta_secs: None,
+        ..p
+    };
+    assert_eq!(a.describe(), "Downloading audio (2 of 2)");
+    let one = DlProgress {
+        streams: 1,
+        eta_secs: Some(200.0),
+        ..p
+    };
+    assert_eq!(
+        one.describe(),
+        "Downloading video: 45 MB of 120 MB, 3.1 MB/s, about 3 min left"
+    );
+    assert_eq!(
+        DlProgress { merging: true, ..p }.describe(),
+        "Merging video and audio into one file"
+    );
+    assert_eq!(format_bytes(999), "999 B");
+    assert_eq!(format_bytes(120_400), "120 KB");
+    assert_eq!(format_bytes(1_234_567_890), "1.2 GB");
+    assert_eq!(format_eta(3725.0), "1 h 2 min");
+}
+
+#[test]
+fn ytdlp_lines_are_classified() {
+    use cc_core::activity::{Level, Source};
+    let l = ytdlp_line("[debug] Python 3.13");
+    assert_eq!(
+        (l.level, l.source, l.progress),
+        (Level::Debug, Source::YtDlp, false)
+    );
+    assert_eq!(ytdlp_line("ERROR: [youtube] x: y").level, Level::Error);
+    assert_eq!(ytdlp_line("WARNING: z").level, Level::Warn);
+    assert_eq!(
+        ytdlp_line("[jsc:deno] Solving JS challenges").source,
+        Source::Deno
+    );
+    assert!(ytdlp_line("[download]  45.0% of 10MiB").progress);
+    assert!(!ytdlp_line("[download] Destination: x").progress);
+}
+
+#[test]
+fn errors_carry_the_tool_output() {
+    let e = DlError::Ytdlp("boom".into()).with_output("a\n\nb\n");
+    assert_eq!(e.to_string(), "yt-dlp failed: boom");
+    assert_eq!(e.output(), Some("a\nb"));
+    assert_eq!(e.base(), &DlError::Ytdlp("boom".into()));
+    assert_eq!(
+        DlError::Ytdlp("x".into()).with_output(" \n"),
+        DlError::Ytdlp("x".into())
+    );
+    assert_eq!(DlError::Cancelled.with_output("x"), DlError::Cancelled);
+    // Attaching twice keeps one layer.
+    let twice = e.clone().with_output("c");
+    assert_eq!(twice.output(), Some("c"));
+    assert_eq!(twice.base(), e.base());
 }
 
 #[test]
@@ -547,20 +671,21 @@ fn ytdlp_version_runs_once_per_start() {
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
     assert_eq!(runs(), 4);
 
-    // App update with a newer bundled yt-dlp: the stamp no longer matches, so
-    // the bundled binary runs, the copy is replaced and its version is known.
+    // App update with a newer bundled yt-dlp and a copy never updated with -U:
+    // the copy is replaced without running either binary; the version display
+    // then runs the new copy once.
     restart();
     fake_ytdlp(&bundled, &log, "2026.12.12.1");
     ensure_updatable_copy(&bundled, &data).unwrap();
-    assert_eq!(runs(), 6);
+    assert_eq!(runs(), 4);
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.12.12.1");
-    assert_eq!(runs(), 6);
+    assert_eq!(runs(), 5);
     let logged = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         logged
             .lines()
             .filter(|l| l.ends_with("bundled-yt-dlp"))
             .count(),
-        2
+        1
     );
 }

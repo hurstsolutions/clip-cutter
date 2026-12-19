@@ -152,6 +152,10 @@ fn internal_error(id: u64, what: &str) -> ProgressEvent {
         message: format!("ClipCutter hit an internal error ({what}). Please try again."),
         outputs: vec![],
         details: None,
+        downloaded_bytes: None,
+        total_bytes: None,
+        speed_bps: None,
+        eta_secs: None,
     }
 }
 
@@ -355,6 +359,10 @@ mod tests {
             message: "Done".into(),
             outputs: vec!["/o/a.mp4".into()],
             details: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
+            eta_secs: None,
         };
         let mut got = None;
         run_guarded(&slot, id, || done.clone(), |e| got = Some(e));
@@ -377,6 +385,7 @@ mod tests {
 
     mod exit {
         use super::super::*;
+        use cc_core::activity::ActivityLine;
         use cc_core::{EditPlan, FfmpegJob, MediaInfo, TimeRange};
         use cc_download::{VideoInfo, VideoUrl};
         use cc_job::job::{run_job, CheckedRequest, JobEnv, JobError, Pipeline};
@@ -400,6 +409,7 @@ mod tests {
                 &self,
                 url: &VideoUrl,
                 _: &Arc<AtomicBool>,
+                _: &mut dyn FnMut(ActivityLine),
             ) -> Result<VideoInfo, JobError> {
                 Ok(VideoInfo {
                     id: url.id.clone(),
@@ -413,7 +423,8 @@ mod tests {
                 url: &VideoUrl,
                 work_dir: &Path,
                 cancel: &Arc<AtomicBool>,
-                _: &mut dyn FnMut(f32),
+                _: &mut dyn FnMut(cc_download::DlProgress),
+                _: &mut dyn FnMut(ActivityLine),
             ) -> Result<PathBuf, JobError> {
                 std::fs::write(work_dir.join(format!("{}.f137.mp4.part", url.id)), b"x").unwrap();
                 self.work.send(work_dir.to_path_buf()).unwrap();
@@ -429,7 +440,11 @@ mod tests {
                 std::thread::sleep(self.cleanup);
                 Err(JobError::Cancelled)
             }
-            fn probe(&self, _: &Path) -> Result<MediaInfo, JobError> {
+            fn probe(
+                &self,
+                _: &Path,
+                _: &mut dyn FnMut(ActivityLine),
+            ) -> Result<MediaInfo, JobError> {
                 unreachable!()
             }
             fn parse_ranges(&self, _: &str, _: Duration) -> Result<Vec<TimeRange>, JobError> {
@@ -456,7 +471,8 @@ mod tests {
                 &self,
                 _: &FfmpegJob,
                 _: &Arc<AtomicBool>,
-                _: &mut dyn FnMut(f32),
+                _: &mut dyn FnMut(f32, &str),
+                _: &mut dyn FnMut(ActivityLine),
             ) -> Result<PathBuf, JobError> {
                 unreachable!()
             }
@@ -522,6 +538,7 @@ mod tests {
                             temp_parent,
                             emit: &mut emit,
                             on_output: &mut on_output,
+                            activity: &mut cc_core::activity::discard,
                         };
                         run_job(&p, &req, &mut env)
                     },

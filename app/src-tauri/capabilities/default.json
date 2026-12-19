@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call ClipCutter's own commands and listen for job events. No shell, no fs, no opener or dialog access from the webview.",
+  "description": "The main window may call ClipCutter's own commands and listen for job and activity events. No shell, no fs, no opener or dialog access from the webview.",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
@@ -14,6 +14,9 @@
     "allow-pick-output-dir",
     "allow-reveal-output",
     "allow-tool-versions",
-    "allow-update-ytdlp"
+    "allow-update-ytdlp",
+    "allow-read-log",
+    "allow-open-log-folder",
+    "allow-diagnostics"
   ]
 }

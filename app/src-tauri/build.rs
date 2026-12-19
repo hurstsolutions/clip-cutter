@@ -8,6 +8,9 @@ const COMMANDS: &[&str] = &[
     "reveal_output",
     "tool_versions",
     "update_ytdlp",
+    "read_log",
+    "open_log_folder",
+    "diagnostics",
 ];
 
 fn main() {

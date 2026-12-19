@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::activity::{self, ActivityLine, Feed, Level, Sink, Source};
 use crate::{CoreError, FfmpegJob, MediaInfo};
 
 const PROBE_STDOUT_CAP: u64 = 1024 * 1024;
@@ -18,6 +19,8 @@ const STDERR_CAP: usize = 64 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 /// Max characters of ffmpeg's stderr put in an error message.
 const ERROR_MSG_CHARS: usize = 1500;
+/// Longest stderr line passed on to the activity log (it is cut to 500 characters there).
+const ACTIVITY_LINE_BYTES: usize = 4096;
 
 fn command(program: &Path) -> Command {
     let mut c = Command::new(program);
@@ -44,15 +47,30 @@ fn read_capped(mut r: impl Read, cap: u64) -> (Vec<u8>, bool) {
     (buf, over)
 }
 
-/// Keep the last `cap` bytes of a stream; true if anything before them was dropped.
-fn read_tail(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
+/// Keep the last `cap` bytes of a stream (true if anything before them was dropped), and send every non-empty line (at most
+/// [`ACTIVITY_LINE_BYTES`] of it) to `tx` as it arrives, for the activity log.
+fn read_tail_lines(mut r: impl Read, cap: usize, tx: mpsc::Sender<Event>) -> (Vec<u8>, bool) {
     let mut ring: VecDeque<u8> = VecDeque::with_capacity(cap.min(8192));
     let mut chunk = [0u8; 8192];
     let mut dropped = false;
+    let mut line: Vec<u8> = Vec::new();
+    let send = |line: &mut Vec<u8>| {
+        if !line.is_empty() {
+            let _ = tx.send(Event::Stderr(String::from_utf8_lossy(line).into_owned()));
+            line.clear();
+        }
+    };
     loop {
         match r.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        send(&mut line);
+                    } else if line.len() < ACTIVITY_LINE_BYTES {
+                        line.push(b);
+                    }
+                }
                 ring.extend(&chunk[..n]);
                 let excess = ring.len().saturating_sub(cap);
                 dropped |= excess > 0;
@@ -60,6 +78,7 @@ fn read_tail(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
             }
         }
     }
+    send(&mut line);
     (ring.into(), dropped)
 }
 
@@ -145,8 +164,13 @@ fn wait_with(
     }
 }
 
-pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
+/// Read duration, audio, size and frame rate of `input`. ffprobe's own lines (and how long it
+/// took) go to `activity`.
+pub fn probe(ffprobe: &Path, input: &Path, activity: Sink) -> Result<MediaInfo, CoreError> {
     let input = std::path::absolute(input).map_err(|e| CoreError::Probe(e.to_string()))?;
+    let mut feed = Feed::new(activity);
+    feed.app("Reading the downloaded video with ffprobe");
+    let started = Instant::now();
     let mut child = crate::child::spawn(
         command(ffprobe)
             .args([
@@ -166,19 +190,47 @@ pub fn probe(ffprobe: &Path, input: &Path) -> Result<MediaInfo, CoreError> {
     .map_err(|e| CoreError::Probe(format!("could not start ffprobe: {e}")))?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
+    let (tx, rx) = mpsc::channel();
     let out_t = std::thread::spawn(move || read_capped(stdout, PROBE_STDOUT_CAP));
-    let err_t = std::thread::spawn(move || read_tail(stderr, STDERR_CAP));
+    let err_t = std::thread::spawn(move || read_tail_lines(stderr, STDERR_CAP, tx));
     let deadline = Instant::now() + PROBE_TIMEOUT;
+    let forward = |feed: &mut Feed, e: Event| {
+        if let Event::Stderr(l) = e {
+            feed.push(ActivityLine::new(Level::Warn, Source::Ffprobe, l));
+        }
+    };
     let status = wait_with(&mut child, || {
-        std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        let wait = POLL.min(deadline.saturating_duration_since(Instant::now()));
+        match rx.recv_timeout(wait) {
+            Ok(e) => forward(&mut feed, e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+        }
         Instant::now() >= deadline
     });
     let (out, over) = out_t.join().unwrap_or_default();
     let (err, err_cut) = err_t.join().unwrap_or_default();
+    while let Ok(e) = rx.try_recv() {
+        forward(&mut feed, e);
+    }
     let status = status.map_err(|e| CoreError::Probe(e.to_string()))?;
     let Some(status) = status else {
-        return Err(CoreError::Probe("timed out after 30 s".into()));
+        // Keep what ffprobe said: the error text carries its last lines.
+        let tail = activity::tail_lines(&String::from_utf8_lossy(&err), activity::TAIL_LINES);
+        let mut msg = format!(
+            "timed out after {} s while reading the downloaded video",
+            PROBE_TIMEOUT.as_secs()
+        );
+        if !tail.is_empty() {
+            msg.push('\n');
+            msg.push_str(&tail);
+        }
+        return Err(CoreError::Probe(msg));
     };
+    feed.app(format!(
+        "ffprobe answered in {}",
+        activity::elapsed_text(started.elapsed())
+    ));
     if !status.success() {
         let msg = stderr_message(&err, err_cut);
         return Err(CoreError::Probe(if msg.is_empty() {
@@ -290,19 +342,68 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
     })
 }
 
-enum Progress {
+/// What the reader threads of a running ffmpeg / ffprobe send to the waiting thread.
+enum Event {
     /// Output time in microseconds.
     Time(u64),
+    /// One `frame=… time=… speed=…` summary per `-progress` block.
+    Status(String),
+    /// A line of stderr.
+    Stderr(String),
+}
+
+/// `-progress` keys collected into a `frame=… time=… speed=…` line like ffmpeg's own stats.
+#[derive(Default)]
+struct StatusLine {
+    frame: String,
+    time: String,
+    speed: String,
+}
+
+impl StatusLine {
+    /// Feed one `key=value` line; returns the summary at the end of a block (`progress=`).
+    fn feed(&mut self, line: &str) -> Option<String> {
+        let (k, v) = line.split_once('=')?;
+        let v = v.trim();
+        match k.trim() {
+            "frame" => self.frame = v.to_string(),
+            "out_time" => {
+                // 00:00:05.120000 -> 00:00:05.12
+                self.time = match v.split_once('.') {
+                    Some((a, b)) => format!("{a}.{}", &b[..b.len().min(2)]),
+                    None => v.to_string(),
+                };
+            }
+            "speed" => self.speed = v.to_string(),
+            "progress" => {
+                let mut parts = Vec::new();
+                for (k, v) in [
+                    ("frame", &self.frame),
+                    ("time", &self.time),
+                    ("speed", &self.speed),
+                ] {
+                    if !v.is_empty() && v != "N/A" {
+                        parts.push(format!("{k}={v}"));
+                    }
+                }
+                return (!parts.is_empty()).then(|| parts.join(" "));
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 /// Run ffmpeg once with `args`, reporting 0.0..=1.0 of `expected`. Kills ffmpeg on cancel.
-/// Creates and removes no files itself.
+/// Creates and removes no files itself. Its stderr and a `frame=… time=…` line (at most one
+/// every 2 s) go to `activity`.
 fn run_pass(
     ffmpeg: &Path,
     args: &[OsString],
     expected: Duration,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(f32),
+    activity: Sink,
 ) -> Result<(), CoreError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(CoreError::Cancelled);
@@ -318,7 +419,9 @@ fn run_pass(
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let (tx, rx) = mpsc::channel();
+    let err_tx = tx.clone();
     let out_t: JoinHandle<()> = std::thread::spawn(move || {
+        let mut status = StatusLine::default();
         for line in BufReader::new(stdout).split(b'\n') {
             let Ok(line) = line else { break };
             let line = String::from_utf8_lossy(&line);
@@ -327,28 +430,38 @@ fn run_pass(
             let val = line
                 .strip_prefix("out_time_us=")
                 .or_else(|| line.strip_prefix("out_time_ms="));
-            if let Some(us) = val.and_then(|v| v.parse::<u64>().ok()) {
-                if tx.send(Progress::Time(us)).is_err() {
+            let ev = if let Some(us) = val.and_then(|v| v.parse::<u64>().ok()) {
+                Some(Event::Time(us))
+            } else {
+                status.feed(line).map(Event::Status)
+            };
+            if let Some(ev) = ev {
+                if tx.send(ev).is_err() {
                     break;
                 }
             }
         }
     });
-    let err_t = std::thread::spawn(move || read_tail(stderr, STDERR_CAP));
+    let err_t = std::thread::spawn(move || read_tail_lines(stderr, STDERR_CAP, err_tx));
 
+    let mut feed = Feed::new(activity);
     let total_us = expected.as_micros().max(1) as f64;
-    let mut report = |us: u64| on_progress(((us as f64 / total_us) as f32).clamp(0.0, 1.0));
+    let mut handle = |feed: &mut Feed, e: Event| match e {
+        Event::Time(us) => on_progress(((us as f64 / total_us) as f32).clamp(0.0, 1.0)),
+        Event::Status(s) => feed.push(ActivityLine::progress(Source::Ffmpeg, s)),
+        Event::Stderr(l) => feed.push(ActivityLine::new(Level::Warn, Source::Ffmpeg, l)),
+    };
     let mut cancelled = false;
     let status = wait_with(&mut child, || {
         match rx.recv_timeout(POLL) {
-            Ok(Progress::Time(us)) => {
-                report(us);
-                while let Ok(Progress::Time(us)) = rx.try_recv() {
-                    report(us);
+            Ok(e) => {
+                handle(&mut feed, e);
+                while let Ok(e) = rx.try_recv() {
+                    handle(&mut feed, e);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            // Stdout closed (process exiting): avoid a busy loop.
+            // Both pipes closed (process exiting): avoid a busy loop.
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL / 4),
         }
         cancelled = cancel.load(Ordering::SeqCst);
@@ -356,6 +469,10 @@ fn run_pass(
     });
     let _ = out_t.join();
     let (err, err_cut) = err_t.join().unwrap_or_default();
+    while let Ok(e) = rx.try_recv() {
+        handle(&mut feed, e);
+    }
+    drop(feed);
     let status = match status {
         Err(e) => {
             kill_and_wait(&mut child);
@@ -535,11 +652,15 @@ fn private_part_dir(dir: &Path) -> std::io::Result<tempfile::TempDir> {
 /// that name was taken meanwhile). On error or cancel, ffmpeg is killed and only files this
 /// call created (the part folder and the intermediate folder) are removed. A full drive is
 /// reported as [`CoreError::DiskFull`] naming the temporary or the output folder.
+///
+/// `on_progress` also gets the label of the step running ([`crate::FfmpegStep::label`], then
+/// [`FfmpegJob::label`]); each step's start and ffmpeg's own output go to `activity`.
 pub fn run_ffmpeg(
     ffmpeg: &Path,
     job: &FfmpegJob,
     cancel: &Arc<AtomicBool>,
-    on_progress: &mut dyn FnMut(f32),
+    on_progress: &mut dyn FnMut(f32, &str),
+    activity: Sink,
 ) -> Result<PathBuf, CoreError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(CoreError::Cancelled);
@@ -597,21 +718,41 @@ pub fn run_ffmpeg(
         .sum::<f64>()
         + secs(job.expected_duration);
     let mut last = 0.0f32;
-    let mut report = |p: f32| {
-        if p > last {
-            last = p;
-            on_progress(p);
+    // `force`: report even without movement, when a new step starts.
+    let mut report = |p: f32, label: &str, force: bool| {
+        if p > last || force {
+            last = last.max(p);
+            on_progress(last, label);
         }
     };
+    let passes = job.prepare.len() + 1;
+    let start_pass = |k: usize, label: &str, activity: &mut dyn FnMut(ActivityLine)| {
+        let text = if passes > 1 {
+            format!("{label} (ffmpeg run {k} of {passes})")
+        } else {
+            format!("{label} (ffmpeg)")
+        };
+        activity(ActivityLine::app(text));
+    };
     let mut done = 0.0f64;
-    for step in &job.prepare {
+    for (k, step) in job.prepare.iter().enumerate() {
         let w = secs(step.expected_duration);
+        start_pass(k + 1, &step.label, activity);
+        // Say which step runs even before ffmpeg reports its first progress.
+        report(0.0, &step.label, true);
         run_pass(
             ffmpeg,
             &step.args,
             step.expected_duration,
             cancel,
-            &mut |f| report(((done + f64::from(f) * w) / total) as f32),
+            &mut |f| {
+                report(
+                    ((done + f64::from(f) * w) / total) as f32,
+                    &step.label,
+                    false,
+                )
+            },
+            activity,
         )
         .map_err(|e| locate_disk_full(e, temp_place))?;
         for f in &step.remove_after {
@@ -623,9 +764,22 @@ pub fn run_ffmpeg(
     args.extend(["-f", "mp4", "-y"].map(OsString::from));
     args.push(part.as_os_str().to_os_string());
     let w = secs(job.expected_duration);
-    run_pass(ffmpeg, &args, job.expected_duration, cancel, &mut |f| {
-        report(((done + f64::from(f) * w) / total).min(0.999) as f32)
-    })
+    start_pass(passes, &job.label, activity);
+    report(0.0, &job.label, true);
+    run_pass(
+        ffmpeg,
+        &args,
+        job.expected_duration,
+        cancel,
+        &mut |f| {
+            report(
+                ((done + f64::from(f) * w) / total).min(0.999) as f32,
+                &job.label,
+                false,
+            )
+        },
+        activity,
+    )
     .map_err(|e| locate_disk_full(e, out_place))?;
     // Only ever publish a regular file (never a link that replaced ours).
     if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file()) {
@@ -635,7 +789,7 @@ pub fn run_ffmpeg(
     }
     let path = publish(part, &job.output).map_err(|e| locate_disk_full(e, out_place))?;
     drop(part_dir);
-    report(1.0);
+    report(1.0, &job.label, false);
     Ok(path)
 }
 
@@ -718,6 +872,27 @@ mod tests {
     }
 
     #[test]
+    fn progress_blocks_become_status_lines() {
+        let mut s = StatusLine::default();
+        let mut out = Vec::new();
+        for l in [
+            "frame=120",
+            "fps=60.0",
+            "out_time_us=5120000",
+            "out_time=00:00:05.120000",
+            "speed=2.04x",
+            "progress=continue",
+            "frame=240",
+            "out_time=N/A",
+            "speed=N/A",
+            "progress=end",
+        ] {
+            out.extend(s.feed(l));
+        }
+        assert_eq!(out, ["frame=120 time=00:00:05.12 speed=2.04x", "frame=240"]);
+    }
+
+    #[test]
     fn numbered_names() {
         let w = Path::new("/o/T - edit.mp4");
         assert_eq!(numbered(w, 1), PathBuf::from("/o/T - edit.mp4"));
@@ -770,8 +945,21 @@ mod tests {
         assert!(!over);
         assert_eq!(b.len(), 5000);
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let (tail, cut) = read_tail(&data[..], STDERR_CAP);
+        let (tx, rx) = mpsc::channel();
+        let (tail, cut) = read_tail_lines(&data[..], STDERR_CAP, tx);
         assert!(cut);
+        assert!(rx.try_iter().count() > 0);
+        let (tx, rx) = mpsc::channel();
+        let (all, cut) = read_tail_lines(&b"one\r\ntwo\n\nthree"[..], STDERR_CAP, tx);
+        assert!(!cut && all.len() == 15);
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Stderr(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["one", "two", "three"]);
         assert_eq!(tail.len(), STDERR_CAP);
         assert_eq!(&tail[..], &data[data.len() - STDERR_CAP..]);
     }

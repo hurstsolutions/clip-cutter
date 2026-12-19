@@ -34,12 +34,15 @@ pub(crate) struct Limits {
     /// Kill the child if stdout exceeds this many bytes. Lines are capped at
     /// this size too (instead of `MAX_LINE`) so a single-line JSON dump fits.
     pub max_stdout: usize,
+    /// What the run does, for timeout messages ("getting the video info").
+    pub step: &'static str,
 }
 
 #[derive(Debug)]
 pub(crate) struct Finished {
     pub status: ExitStatus,
     pub stderr_tail: String,
+    pub elapsed: Duration,
 }
 
 enum Event {
@@ -204,8 +207,12 @@ pub(crate) fn run(
     if cancel.load(Ordering::SeqCst) {
         return Err(DlError::Cancelled);
     }
+    let name = Path::new(cmd.get_program())
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "yt-dlp".into());
     let mut child =
-        spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start yt-dlp: {e}")))?;
+        spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start {name}: {e}")))?;
     let (tx, rx) = mpsc::channel();
     let out = child.stdout.take().expect("stdout piped");
     let err = child.stderr.take().expect("stderr piped");
@@ -227,6 +234,14 @@ pub(crate) fn run(
         kill_tree(child);
         Err(e)
     };
+    let timed_out = |t: Duration, tail: &str| {
+        DlError::Timeout(format!(
+            "{name} timed out while {}: no answer after {} s.",
+            limits.step,
+            t.as_secs()
+        ))
+        .with_output(tail)
+    };
 
     while open > 0 {
         if cancel.load(Ordering::SeqCst) {
@@ -234,18 +249,18 @@ pub(crate) fn run(
         }
         if let Some(t) = limits.timeout {
             if start.elapsed() > t {
-                return fail(
-                    &mut child,
-                    DlError::Ytdlp(format!("timed out after {} s", t.as_secs())),
-                );
+                return fail(&mut child, timed_out(t, &stderr_tail));
             }
         }
         if let Some(t) = limits.idle_timeout {
             if last_output.elapsed() > t {
-                return fail(
-                    &mut child,
-                    DlError::Ytdlp(format!("no progress for {} s, gave up", t.as_secs())),
-                );
+                let e = DlError::Timeout(format!(
+                    "{name} stopped while {}: no progress for {} s.",
+                    limits.step,
+                    t.as_secs()
+                ))
+                .with_output(&stderr_tail);
+                return fail(&mut child, e);
             }
         }
         match rx.recv_timeout(POLL) {
@@ -257,10 +272,9 @@ pub(crate) fn run(
                 on_line(which, &line);
             }
             Ok(Event::Overflow) => {
-                return fail(
-                    &mut child,
-                    DlError::Ytdlp("yt-dlp printed too much output".into()),
-                );
+                let e = DlError::Ytdlp(format!("{name} printed too much output"))
+                    .with_output(&stderr_tail);
+                return fail(&mut child, e);
             }
             Ok(Event::Closed) => open -= 1,
             Err(RecvTimeoutError::Timeout) => {}
@@ -281,10 +295,7 @@ pub(crate) fn run(
         }
         if let Some(t) = limits.timeout {
             if start.elapsed() > t {
-                return fail(
-                    &mut child,
-                    DlError::Ytdlp(format!("timed out after {} s", t.as_secs())),
-                );
+                return fail(&mut child, timed_out(t, &stderr_tail));
             }
         }
         thread::sleep(POLL);
@@ -294,6 +305,7 @@ pub(crate) fn run(
     Ok(Finished {
         status,
         stderr_tail,
+        elapsed: start.elapsed(),
     })
 }
 

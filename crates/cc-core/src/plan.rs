@@ -518,7 +518,12 @@ pub fn build_jobs(
             a.extend(["-map", "0:a:0"]);
         }
         a.extend(["-c", "copy", "-movflags", "+faststart"]);
-        return Ok(vec![single(a, output, info.duration)]);
+        return Ok(vec![single(
+            a,
+            output,
+            info.duration,
+            "Saving the whole video".into(),
+        )]);
     }
 
     let ranges = effective_ranges(plan, info);
@@ -534,6 +539,13 @@ pub fn build_jobs(
                 format!("{stem} - clip {:02}", i + 1)
             };
             let output = output_for(name);
+            let label = if plan.ranges.is_empty() {
+                "Saving the whole video with fades".to_string()
+            } else if n == 1 {
+                "Cutting the clip".to_string()
+            } else {
+                format!("Cutting clip {} of {n}", i + 1)
+            };
             jobs.push(clip_job(
                 &input,
                 r,
@@ -541,6 +553,7 @@ pub fn build_jobs(
                 plan,
                 info,
                 output,
+                label,
             ));
         }
         return Ok(jobs);
@@ -549,7 +562,7 @@ pub fn build_jobs(
     joined_job(&input, &ranges, plan, info, output, work_dir).map(|j| vec![j])
 }
 
-fn single(args: Args, output: PathBuf, expected: Duration) -> FfmpegJob {
+fn single(args: Args, output: PathBuf, expected: Duration, label: String) -> FfmpegJob {
     FfmpegJob {
         prepare: vec![],
         work: None,
@@ -557,6 +570,7 @@ fn single(args: Args, output: PathBuf, expected: Duration) -> FfmpegJob {
         args: args.0,
         output,
         expected_duration: expected,
+        label,
     }
 }
 
@@ -568,6 +582,7 @@ fn clip_job(
     plan: &EditPlan,
     info: &MediaInfo,
     output: PathBuf,
+    label: String,
 ) -> FfmpegJob {
     let start = to_millis(r.start);
     let len = to_millis(r.end).saturating_sub(start);
@@ -604,7 +619,7 @@ fn clip_job(
     a.graph(fc);
     a.map("v", audio_of(info).then_some("a"));
     a.encode(audio_of(info));
-    single(a, output, Duration::from_micros(total_us))
+    single(a, output, Duration::from_micros(total_us), label)
 }
 
 fn audio_of(info: &MediaInfo) -> bool {
@@ -656,6 +671,7 @@ impl Clip<'_> {
         compact: bool,
         threads: &str,
         file: PathBuf,
+        label: &str,
     ) -> (FfmpegStep, Segment) {
         let rate = self.rate;
         let g = f0 - f0.min(rate.frames(PIECE_LEAD_MS));
@@ -696,6 +712,7 @@ impl Clip<'_> {
             args: a.0,
             expected_duration: Duration::from_micros(rate.micros(f1 - f0)),
             remove_after: vec![],
+            label: label.to_string(),
         };
         let seg = Segment {
             file,
@@ -717,6 +734,7 @@ fn dissolve_step(
     tail: Segment,
     head: Segment,
     file: PathBuf,
+    label: String,
 ) -> (FfmpegStep, Segment) {
     debug_assert_eq!((tail.frames, tail.samples), (head.frames, head.samples));
     let dk = tail.frames;
@@ -747,6 +765,7 @@ fn dissolve_step(
         args: a.0,
         expected_duration: Duration::from_micros(rate.micros(dk)),
         remove_after: vec![tail.file, head.file],
+        label,
     };
     let seg = Segment {
         file,
@@ -905,27 +924,29 @@ fn joined_job(
             frames: k,
             s0,
         };
+        let cut = format!("Cutting clip {} of {n}", i + 1);
         if head > 0 {
             let file = work.join(format!("clip{:02}-head.nut", i + 1));
-            let (step, h) = clip.piece(0, head, false, "2", file);
+            let (step, h) = clip.piece(0, head, false, "2", file, &cut);
             prepare.push(step);
             let Some(t) = pending_tail.take() else {
                 unreachable!("a dissolve has a tail before it");
             };
             let file = work.join(format!("dissolve{i:02}.nut"));
-            let (step, seg) = dissolve_step(rate, audio, t, h, file);
+            let label = format!("Making the dissolve between clips {i} and {}", i + 1);
+            let (step, seg) = dissolve_step(rate, audio, t, h, file, label);
             prepare.push(step);
             order.push(seg);
         }
         if k - tail > head {
             let file = work.join(format!("clip{:02}-body.nut", i + 1));
-            let (step, b) = clip.piece(head, k - tail, true, "4", file);
+            let (step, b) = clip.piece(head, k - tail, true, "4", file, &cut);
             prepare.push(step);
             order.push(b);
         }
         if tail > 0 {
             let file = work.join(format!("clip{:02}-tail.nut", i + 1));
-            let (step, t) = clip.piece(k - tail, k, false, "2", file);
+            let (step, t) = clip.piece(k - tail, k, false, "2", file, &cut);
             prepare.push(step);
             pending_tail = Some(t);
         }
@@ -979,6 +1000,7 @@ fn joined_job(
         args: a.0,
         output,
         expected_duration: Duration::from_micros(rate.micros(frames)),
+        label: "Joining the clips".into(),
     })
 }
 
@@ -1357,6 +1379,76 @@ mod tests {
     }
     fn bj(stem: &str, p: &EditPlan, i: &MediaInfo) -> Result<Vec<FfmpegJob>, CoreError> {
         build_jobs(&input(), &out_dir(), stem, p, i, &work())
+    }
+
+    #[test]
+    fn steps_are_labelled_in_plain_words() {
+        let i = info(true);
+        let three = vec![r(0.0, 3.0), r(5.0, 8.0), r(10.0, 13.0)];
+        let sep = bj(
+            "t",
+            &plan(
+                three.clone(),
+                OutputMode::Separate,
+                false,
+                false,
+                false,
+                0.5,
+            ),
+            &i,
+        )
+        .unwrap();
+        let labels: Vec<&str> = sep.iter().map(|j| j.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Cutting clip 1 of 3",
+                "Cutting clip 2 of 3",
+                "Cutting clip 3 of 3"
+            ]
+        );
+        let joined = bj(
+            "t",
+            &plan(three, OutputMode::Joined, true, true, true, 0.5),
+            &i,
+        )
+        .unwrap();
+        assert_eq!(joined[0].label, "Joining the clips");
+        let mut steps: Vec<&str> = joined[0].prepare.iter().map(|s| s.label.as_str()).collect();
+        steps.dedup();
+        assert_eq!(
+            steps,
+            [
+                "Cutting clip 1 of 3",
+                "Cutting clip 2 of 3",
+                "Making the dissolve between clips 1 and 2",
+                "Cutting clip 2 of 3",
+                "Cutting clip 3 of 3",
+                "Making the dissolve between clips 2 and 3",
+                "Cutting clip 3 of 3",
+            ]
+        );
+        let whole = bj(
+            "t",
+            &plan(vec![], OutputMode::Separate, false, false, false, 0.5),
+            &i,
+        )
+        .unwrap();
+        assert_eq!(whole[0].label, "Saving the whole video");
+        let one = bj(
+            "t",
+            &plan(
+                vec![r(1.0, 2.0)],
+                OutputMode::Joined,
+                false,
+                false,
+                true,
+                0.5,
+            ),
+            &i,
+        )
+        .unwrap();
+        assert_eq!(one[0].label, "Cutting the clip");
     }
 
     #[test]
