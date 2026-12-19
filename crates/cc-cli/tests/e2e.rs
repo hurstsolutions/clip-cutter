@@ -115,11 +115,13 @@ impl Env {
     /// Run cc-cli; work folders go under `<tmp>/temp`, outputs under `<tmp>/<out>`.
     fn cli(&self, out: &str, args: &[&str]) -> Output {
         let temp = self.path("temp");
+        let calls = self.path("calls.txt");
         std::fs::create_dir_all(&temp).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-yt-dlp.sh");
         let o = Command::new(env!("CARGO_BIN_EXE_cc-cli"))
             .env("FAKE_SRC", &self.src)
             .env("FAKE_TITLE", TITLE)
+            .env("FAKE_CALLS", &calls)
             .args(["--url", URL, "--ytdlp"])
             .arg(fake)
             .arg("--ffmpeg")
@@ -187,6 +189,42 @@ fn ok(o: &Output) -> String {
         String::from_utf8_lossy(&o.stderr)
     );
     s
+}
+
+impl Env {
+    /// The fake yt-dlp's runs so far ("info <id>", "download json <id>", ...).
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path("calls.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+}
+
+#[test]
+fn one_look_up_per_video() {
+    let Some(e) = setup() else { return };
+    // As the app: Load (the look-up), then the job; the job and its download reuse it.
+    let o = e.cli("out", &["--ranges", "1-3", "--load-first"]);
+    let s = ok(&o);
+    let log = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        e.calls(),
+        ["info AAAAAAAAAAA", "download json AAAAAAAAAAA"],
+        "{s}{log}"
+    );
+    assert!(
+        log.contains("Using the video info from when you loaded it (0 s ago)"),
+        "{log}"
+    );
+    // Without Load: the job's own look-up, then the download from it.
+    let o = e.cli("out2", &["--ranges", "1-3"]);
+    ok(&o);
+    assert_eq!(
+        e.calls()[2..],
+        ["info AAAAAAAAAAA", "download json AAAAAAAAAAA"]
+    );
 }
 
 #[test]

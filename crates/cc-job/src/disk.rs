@@ -179,7 +179,10 @@ fn remove_if_stale(p: &Path, kind: Kind, older_than: Duration, now: SystemTime) 
 }
 
 /// Remove ClipCutter's own leftovers from jobs that never cleaned up (the app was killed or
-/// crashed): `clipcutter-<random>` work folders directly in `temp_root`, and in each of
+/// crashed): `clipcutter-<random>` work folders directly in `temp_root` (and cc-download's
+/// `clipcutter-ytdlp-<random>` temp folders and `clipcutter-info-<random>` saved look-ups,
+/// the latter already after [`cc_download::INFO_MAX_AGE`] if that is shorter, since they are
+/// of no use after it), and in each of
 /// `output_dirs` the hidden `.ClipCutter-<random>` part folders, legacy
 /// `.ClipCutter-<random>.part.mp4` files and `.ClipCutter-write-test-<random>` files. Only
 /// entries whose name matches exactly, that are real folders/files (symbolic links are never
@@ -192,13 +195,13 @@ pub fn sweep_stale(
 ) -> Vec<PathBuf> {
     let now = SystemTime::now();
     let mut removed = Vec::new();
-    let mut sweep = |dir: &Path, pick: &dyn Fn(&str) -> Option<Kind>| {
+    let mut sweep = |dir: &Path, pick: &dyn Fn(&str) -> Option<(Kind, Duration)>| {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
         for e in rd.flatten() {
             let name = e.file_name();
-            let Some(kind) = name.to_str().and_then(pick) else {
+            let Some((kind, older_than)) = name.to_str().and_then(pick) else {
                 continue;
             };
             let p = e.path();
@@ -209,17 +212,23 @@ pub fn sweep_stale(
     };
     sweep(temp_root, &|n| {
         // Job work folders, and cc-download's private yt-dlp temp folders (info/version runs).
-        (is_ours(n, "clipcutter-", 12, "") || is_ours(n, "clipcutter-ytdlp-", 12, ""))
-            .then_some(Kind::Dir)
+        if is_ours(n, "clipcutter-", 12, "") || is_ours(n, "clipcutter-ytdlp-", 12, "") {
+            Some((Kind::Dir, older_than))
+        } else if is_ours(n, cc_download::INFO_DIR_PREFIX, 12, "") {
+            // Saved look-ups (stream links, title): useless once older than INFO_MAX_AGE.
+            Some((Kind::Dir, older_than.min(cc_download::INFO_MAX_AGE)))
+        } else {
+            None
+        }
     });
     for d in output_dirs {
         sweep(d, &|n| {
             if is_ours(n, ".ClipCutter-", 12, "") {
-                Some(Kind::Dir)
+                Some((Kind::Dir, older_than))
             } else if is_ours(n, ".ClipCutter-", 12, ".part.mp4")
                 || is_ours(n, ".ClipCutter-write-test-", 8, "")
             {
-                Some(Kind::File)
+                Some((Kind::File, older_than))
             } else {
                 None
             }
@@ -334,6 +343,16 @@ mod tests {
         let ytdlp_tmp = temp.join("clipcutter-ytdlp-Q1w2E3r4T5y6");
         std::fs::create_dir(&ytdlp_tmp).unwrap();
         age(&ytdlp_tmp, 48 * hour);
+        // A saved look-up from a crashed run: an hour old is enough (INFO_MAX_AGE is 30 min).
+        let info = temp.join("clipcutter-info-Z9y8X7w6V5u4");
+        std::fs::create_dir(&info).unwrap();
+        std::fs::write(info.join("AAAAAAAAAAA.json"), b"{}").unwrap();
+        age(&info.join("AAAAAAAAAAA.json"), hour);
+        age(&info, hour);
+        // Saved look-ups still in use (another running copy of the app) stay.
+        let info_fresh = temp.join("clipcutter-info-Fresh1Fresh1");
+        std::fs::create_dir(&info_fresh).unwrap();
+        age(&info_fresh, 10 * 60);
         let wt = out.join(".ClipCutter-write-test-abcd1234");
         std::fs::write(&wt, b"w").unwrap();
         age(&wt, 48 * hour);
@@ -348,6 +367,9 @@ mod tests {
         let others = [
             temp.join("clipcutter-settings"),
             temp.join("clipcutter-AbC123xyz789x"),
+            temp.join("clipcutter-info-short"),
+            temp.join("clipcutter-info-Z9y8X7w6V5u4.json"),
+            temp.join("clipcutter-info-Z9y8X7w6V5u4x"),
             out.join(".ClipCutter-notes.txt"),
             out.join("My video.mp4"),
             // Lower-case look-alike with its own id: macOS and Windows file names ignore
@@ -375,6 +397,7 @@ mod tests {
         let mut want = vec![
             work.clone(),
             ytdlp_tmp.clone(),
+            info.clone(),
             part_dir.clone(),
             legacy.clone(),
             wt.clone(),
@@ -384,10 +407,14 @@ mod tests {
         for p in &want {
             assert!(p.symlink_metadata().is_err(), "{p:?} not removed");
         }
-        for p in others
-            .iter()
-            .chain([&fresh, &busy, &link_dir, &link_part, &link_file])
-        {
+        for p in others.iter().chain([
+            &fresh,
+            &busy,
+            &info_fresh,
+            &link_dir,
+            &link_part,
+            &link_file,
+        ]) {
             assert!(p.symlink_metadata().is_ok(), "{p:?} removed");
         }
         assert_eq!(std::fs::read(victim.join("precious.txt")).unwrap(), b"keep");

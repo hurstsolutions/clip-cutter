@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use cc_core::activity::{self, ActivityLine, Feed, Level, Sink, Source};
 
+mod info_cache;
 mod latest;
 mod process;
 
+pub use info_cache::{CachedInfo, InfoCache, INFO_DIR_PREFIX, INFO_MAX_AGE};
 pub use latest::{
     is_newer, latest_ytdlp_version, parse_latest_release, CHECK_TIMEOUT, LATEST_RELEASE_URL,
     MAX_RESPONSE_BYTES,
@@ -357,19 +359,40 @@ pub(crate) fn js_runtime_args(deno: Option<&Path>) -> Vec<OsString> {
     vec!["--no-js-runtimes".into(), "--js-runtimes".into(), spec]
 }
 
-pub(crate) fn info_args(url: &VideoUrl, deno: Option<&Path>) -> Vec<OsString> {
+/// `ffmpeg`: the bundled ffmpeg, so yt-dlp sees the same tools as for the download (and does
+/// not warn "ffmpeg not found" or pick its default formats as if it could not merge).
+pub(crate) fn info_args(
+    url: &VideoUrl,
+    ffmpeg: Option<&Path>,
+    deno: Option<&Path>,
+) -> Vec<OsString> {
     let mut a = common_args();
     a.extend(js_runtime_args(deno));
+    if let Some(ffmpeg) = ffmpeg {
+        a.push("--ffmpeg-location".into());
+        a.push(ffmpeg.as_os_str().to_owned());
+    }
     // -v: yt-dlp's steps ("Downloading webpage", "Solving JS challenges") reach the log.
     a.extend(os(&["-v", "--dump-single-json", "--skip-download", "--"]));
     a.push(url.canonical().into());
     a
 }
 
+/// What a download starts from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Input<'a> {
+    /// Extract the video page again (`-- <canonical URL>`).
+    Url(&'a VideoUrl),
+    /// yt-dlp's info JSON from the lookup (`--load-info-json <file>`): no new page
+    /// extraction; `-f` still selects the formats from the JSON's format list. The file is
+    /// an absolute path this app wrote into its private work folder.
+    InfoJson(&'a Path),
+}
+
 pub(crate) fn download_args(
     ffmpeg: &Path,
     deno: Option<&Path>,
-    url: &VideoUrl,
+    input: Input,
     work_dir: &Path,
 ) -> Vec<OsString> {
     let mut a = common_args();
@@ -403,15 +426,44 @@ pub(crate) fn download_args(
         PRINT_FORMATS,
         "--print",
         PRINT_FILE,
-        "--",
     ]));
-    a.push(url.canonical().into());
+    match input {
+        Input::Url(url) => {
+            a.push("--".into());
+            a.push(url.canonical().into());
+        }
+        Input::InfoJson(file) => {
+            // The value goes right after the flag, so it is never read as an option (and it is
+            // absolute, so it never starts with `-` either).
+            debug_assert!(file.is_absolute());
+            a.push("--load-info-json".into());
+            a.push(file.as_os_str().to_owned());
+        }
+    }
     a
 }
 
 // ---------------------------------------------------------------------------
 // Error mapping
 // ---------------------------------------------------------------------------
+
+/// The message for YouTube's "Sign in to confirm you're not a bot".
+pub const BOT_CHECK: &str = "YouTube asked to confirm you're not a bot. This usually passes \
+after a few minutes; wait and try again. Updating yt-dlp can also help.";
+
+/// The download from the saved info JSON failed in a way that a fresh look at the video page
+/// can fix: the stream links in it expired or were refused.
+pub(crate) fn stale_info_failure(stderr: &str) -> bool {
+    [
+        "HTTP Error 403",
+        "HTTP Error 404",
+        "HTTP Error 410",
+        "unable to download video data",
+        "Requested format is not available",
+    ]
+    .iter()
+    .any(|n| stderr.contains(n))
+}
 
 /// Turn yt-dlp's stderr into a user-facing error.
 pub(crate) fn map_error(stderr: &str) -> DlError {
@@ -449,9 +501,7 @@ pub(crate) fn map_error(stderr: &str) -> DlError {
         return unavailable("the video was removed or is not available.");
     }
     if has(&["not a bot"]) {
-        return DlError::Ytdlp(
-            "YouTube asked to confirm this is not a bot. Try again later, or update yt-dlp.".into(),
-        );
+        return DlError::Ytdlp(BOT_CHECK.into());
     }
     if has(&[
         "HTTP Error 403",
@@ -787,16 +837,26 @@ fn no_cancel() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
-/// Read id, title, duration and thumbnail. `deno` is the bundled JavaScript
-/// runtime yt-dlp needs for full YouTube support (pass `None` if not bundled).
+/// What the info lookup found: the parsed fields, and yt-dlp's whole JSON (for
+/// [`InfoCache`], so the download does not ask YouTube again).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FetchedInfo {
+    pub info: VideoInfo,
+    pub json: String,
+}
+
+/// Read id, title, duration and thumbnail, and keep yt-dlp's whole JSON. `ffmpeg` is the
+/// bundled ffmpeg (as for the download); `deno` is the bundled JavaScript runtime yt-dlp
+/// needs for full YouTube support (pass `None` if not bundled).
 /// yt-dlp runs with `-v`; what it prints on stderr goes to `activity` as it runs.
 pub fn fetch_info(
     ytdlp: &Path,
+    ffmpeg: Option<&Path>,
     deno: Option<&Path>,
     url: &VideoUrl,
     cancel: &Arc<AtomicBool>,
     activity: Sink,
-) -> Result<VideoInfo, DlError> {
+) -> Result<FetchedInfo, DlError> {
     let mut feed = Feed::new(activity);
     feed.app(format!(
         "Getting the video info for {} with yt-dlp (gives up after {} s)",
@@ -804,7 +864,7 @@ pub fn fetch_info(
         INFO_TIMEOUT.as_secs()
     ));
     let tmp = TempRedirect::new();
-    let cmd = ytdlp_command(ytdlp, &info_args(url, deno), tmp.path());
+    let cmd = ytdlp_command(ytdlp, &info_args(url, ffmpeg, deno), tmp.path());
     let limits = Limits {
         timeout: Some(INFO_TIMEOUT),
         idle_timeout: None,
@@ -832,7 +892,8 @@ pub fn fetch_info(
         "yt-dlp answered in {}",
         activity::elapsed_text(done.elapsed)
     ));
-    parse_info(&json, url)
+    let info = parse_info(&json, url)?;
+    Ok(FetchedInfo { info, json })
 }
 
 pub(crate) fn parse_info(json: &str, url: &VideoUrl) -> Result<VideoInfo, DlError> {
@@ -893,8 +954,16 @@ pub(crate) fn duration_from_json(secs: f64) -> Option<Duration> {
         .then(|| Duration::from_secs_f64(secs))
 }
 
+/// Name of the info JSON copy inside the download work folder.
+pub(crate) const INFO_JSON_FILE: &str = ".info.json";
+
 /// Download into `work_dir` (must exist, private). Returns the merged mp4 path.
 /// `deno`: see [`fetch_info`]. yt-dlp's lines go to `activity` (progress at most every 2 s).
+///
+/// `info_json`: yt-dlp's JSON from [`fetch_info`] for this video (from [`InfoCache`]). With
+/// it, yt-dlp downloads with `--load-info-json` and does not extract the video page again.
+/// If that fails because the stream links in it no longer work, the download is tried once
+/// more from the URL, and the log says why.
 // Each argument is a different input of the one yt-dlp run; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub fn download(
@@ -902,6 +971,7 @@ pub fn download(
     ffmpeg: &Path,
     deno: Option<&Path>,
     url: &VideoUrl,
+    info_json: Option<&str>,
     work_dir: &Path,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(DlProgress),
@@ -917,9 +987,113 @@ pub fn download(
         )));
     }
     let mut feed = Feed::new(activity);
-    feed.app(format!("Downloading {} with yt-dlp", url.canonical()));
-    let tmp = TempRedirect::in_work(&work);
-    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, url, &work), tmp.path());
+    let saved = match info_json {
+        Some(json) => match write_private(&work.join(INFO_JSON_FILE), json) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                feed.push(ActivityLine::new(
+                    Level::Warn,
+                    Source::App,
+                    format!("Could not use the saved video info ({e}); downloading from the link"),
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let Some(file) = saved else {
+        feed.app(format!("Downloading {} with yt-dlp", url.canonical()));
+        return run_download(
+            ytdlp,
+            ffmpeg,
+            deno,
+            Input::Url(url),
+            url,
+            &work,
+            cancel,
+            on_progress,
+            &mut feed,
+        );
+    };
+    feed.app(format!(
+        "Downloading {} with yt-dlp, from the video info already fetched (no new look-up)",
+        url.canonical()
+    ));
+    let first = run_download(
+        ytdlp,
+        ffmpeg,
+        deno,
+        Input::InfoJson(&file),
+        url,
+        &work,
+        cancel,
+        on_progress,
+        &mut feed,
+    );
+    let _ = remove_file_retry(&file);
+    match first {
+        Err(e) if e.output().is_some_and(stale_info_failure) => {
+            feed.push(ActivityLine::new(
+                Level::Warn,
+                Source::App,
+                format!(
+                    "The download from the saved video info failed ({}); the stream links in it \
+                     may have expired. Trying once more from the link.",
+                    e.base()
+                ),
+            ));
+            run_download(
+                ytdlp,
+                ffmpeg,
+                deno,
+                Input::Url(url),
+                url,
+                &work,
+                cancel,
+                on_progress,
+                &mut feed,
+            )
+        }
+        r => r,
+    }
+}
+
+/// Write `text` to a new file at `p` that only this user can read (0600 on unix), replacing
+/// an older file of ours at that path. Returns `p`.
+pub(crate) fn write_private(p: &Path, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    if text.len() > MAX_INFO_JSON {
+        return Err(std::io::Error::other("the video info is too large"));
+    }
+    let _ = remove_file_retry(p);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(p)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    Ok(p.to_path_buf())
+}
+
+/// One yt-dlp download run into `work` (canonical, existing).
+#[allow(clippy::too_many_arguments)]
+fn run_download(
+    ytdlp: &Path,
+    ffmpeg: &Path,
+    deno: Option<&Path>,
+    input: Input,
+    url: &VideoUrl,
+    work: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(DlProgress),
+    feed: &mut Feed,
+) -> Result<PathBuf, DlError> {
+    let tmp = TempRedirect::in_work(work);
+    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, input, work), tmp.path());
     let limits = Limits {
         timeout: None,
         idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT),
@@ -980,12 +1154,12 @@ pub fn download(
     let done = match result {
         Ok(d) => d,
         Err(e) => {
-            remove_partials(&work, &url.id);
+            remove_partials(work, &url.id);
             return Err(e);
         }
     };
     if !done.status.success() {
-        remove_partials(&work, &url.id);
+        remove_partials(work, &url.id);
         feed.push(ActivityLine::new(
             Level::Warn,
             Source::App,
@@ -1000,7 +1174,7 @@ pub fn download(
     let expected = work.join(format!("{}.mp4", url.id));
     let candidates = reported.into_iter().chain(std::iter::once(expected));
     for c in candidates {
-        if let Some(p) = checked_output(&work, &c) {
+        if let Some(p) = checked_output(work, &c) {
             // Keeps the last step: after a merge it stays "Merging ..." rather than going
             // back to "Downloading audio (2 of 2)".
             on_progress(DlProgress {

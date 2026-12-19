@@ -383,6 +383,11 @@ impl From<DlError> for JobError {
 /// Every step that runs a tool gets an activity sink for the tool's own lines and its steps.
 pub trait Pipeline {
     fn validate_url(&self, url: &str) -> Result<VideoUrl, JobError>;
+    /// The video info from the look-up when the user pressed Load, and how long ago that
+    /// was, if it is still fresh: the job then skips its own look-up.
+    fn cached_info(&self, _url: &VideoUrl) -> Option<(VideoInfo, Duration)> {
+        None
+    }
     fn fetch_info(
         &self,
         url: &VideoUrl,
@@ -795,7 +800,16 @@ fn run_steps(
 
     send(ev(id, Stage::Info, 0.0, "Getting the video info"), env.emit);
     let url = p.validate_url(&req.url)?;
-    let info = p.fetch_info(&url, &cancel, env.activity)?;
+    let info = match p.cached_info(&url) {
+        Some((info, age)) => {
+            (env.activity)(ActivityLine::app(format!(
+                "Using the video info from when you loaded it ({} s ago)",
+                age.as_secs()
+            )));
+            info
+        }
+        None => p.fetch_info(&url, &cancel, env.activity)?,
+    };
     check_cancel(&cancel)?;
     (env.activity)(ActivityLine::app(match info.duration {
         Some(d) => format!("Video {} is {} long", url.canonical(), clock(d)),
@@ -1134,6 +1148,9 @@ mod tests {
         work_dirs: RefCell<Vec<PathBuf>>,
         plan: RefCell<Option<EditPlan>>,
         out_dir: PathBuf,
+        /// What `cached_info` returns (title, age).
+        cached: Option<(&'static str, Duration)>,
+        info_calls: RefCell<usize>,
     }
 
     impl Fake {
@@ -1160,12 +1177,26 @@ mod tests {
                 id: "dQw4w9WgXcQ".into(),
             })
         }
+        fn cached_info(&self, url: &VideoUrl) -> Option<(VideoInfo, Duration)> {
+            self.cached.map(|(title, age)| {
+                (
+                    VideoInfo {
+                        id: url.id.clone(),
+                        title: title.into(),
+                        duration: None,
+                        thumbnail: None,
+                    },
+                    age,
+                )
+            })
+        }
         fn fetch_info(
             &self,
             url: &VideoUrl,
             c: &Arc<AtomicBool>,
             activity: &mut dyn FnMut(ActivityLine),
         ) -> Result<VideoInfo, JobError> {
+            *self.info_calls.borrow_mut() += 1;
             activity(ActivityLine::new(
                 Level::Debug,
                 Source::YtDlp,
@@ -1540,6 +1571,38 @@ mod tests {
         let j = serde_json::to_value(probe).unwrap();
         assert!(j.get("downloadedBytes").is_none() && j.get("etaSecs").is_none());
         assert_eq!(probe.message, "Reading the downloaded video");
+    }
+
+    #[test]
+    fn fresh_info_from_load_skips_the_info_step() {
+        let mut f = Fake {
+            clips: 1,
+            cached: Some(("Loaded title", Duration::from_millis(42_700))),
+            ..Default::default()
+        };
+        let o = run_fake(&mut f);
+        assert_eq!(o.last.stage, Stage::Done, "{:?}", o.last);
+        assert_eq!(*f.info_calls.borrow(), 0, "no second look-up");
+        let texts: Vec<&str> = o.activity.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Using the video info from when you loaded it (42 s ago)"),
+            "{texts:#?}"
+        );
+        assert!(!texts.contains(&"[debug] fake"), "{texts:#?}");
+        // The cached title names the output.
+        assert!(o.last.outputs[0].contains("Loaded title"), "{:?}", o.last);
+        // Nothing fresh: the job looks the video up itself, as before.
+        let mut f = Fake {
+            clips: 1,
+            ..Default::default()
+        };
+        let o = run_fake(&mut f);
+        assert_eq!(o.last.stage, Stage::Done, "{:?}", o.last);
+        assert_eq!(*f.info_calls.borrow(), 1);
+        assert!(!o
+            .activity
+            .iter()
+            .any(|l| l.text.starts_with("Using the video info")));
     }
 
     #[test]

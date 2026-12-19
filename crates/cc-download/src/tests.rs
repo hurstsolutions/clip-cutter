@@ -155,11 +155,18 @@ fn assert_safe(args: &[String]) {
 
 #[test]
 fn info_args_are_safe() {
-    let a = strs(&info_args(&url(), None));
+    let a = strs(&info_args(&url(), None, None));
     assert_safe(&a);
     assert!(!a.iter().any(|x| x.contains("js-runtimes")));
+    assert!(!a.iter().any(|x| x == "--ffmpeg-location"));
     assert!(a.contains(&"--dump-single-json".into()));
     assert!(a.contains(&"--skip-download".into()));
+    // The look-up sees the same ffmpeg as the download (no "ffmpeg not found" warning).
+    let a = strs(&info_args(&url(), Some(Path::new("/opt/ff/ffmpeg")), None));
+    assert_safe(&a);
+    let at = a.iter().position(|x| x == "--ffmpeg-location").unwrap();
+    assert_eq!(a[at + 1], "/opt/ff/ffmpeg");
+    assert!(at < a.iter().position(|x| x == "--").unwrap());
 }
 
 #[test]
@@ -167,7 +174,7 @@ fn download_args_are_safe() {
     let a = strs(&download_args(
         Path::new("/opt/ff/ffmpeg"),
         Some(Path::new("/opt/deno/deno")),
-        &url(),
+        Input::Url(&url()),
         Path::new("/tmp/w%(id)s"),
     ));
     assert_safe(&a);
@@ -184,6 +191,69 @@ fn download_args_are_safe() {
     assert_eq!(after("-f"), FORMAT);
     assert!(after("--progress-template").starts_with("download:CCPROG "));
     assert!(a.contains(&"--newline".into()));
+}
+
+#[test]
+fn download_args_from_info_json_keep_every_flag() {
+    let json = std::path::absolute("/tmp/w/.info.json").unwrap();
+    let u = url();
+    let from_url = strs(&download_args(
+        Path::new("/opt/ff/ffmpeg"),
+        Some(Path::new("/opt/deno/deno")),
+        Input::Url(&u),
+        Path::new("/tmp/w"),
+    ));
+    let a = strs(&download_args(
+        Path::new("/opt/ff/ffmpeg"),
+        Some(Path::new("/opt/deno/deno")),
+        Input::InfoJson(&json),
+        Path::new("/tmp/w"),
+    ));
+    // Everything the URL download passes, except `-- <URL>`, in the same order.
+    let dd = from_url.iter().position(|x| x == "--").unwrap();
+    assert_eq!(a[..dd], from_url[..dd]);
+    // The file goes right after the flag, as its value, and nothing follows it.
+    assert_eq!(
+        a[dd..],
+        ["--load-info-json".to_string(), json.display().to_string()]
+    );
+    assert!(json.is_absolute() && !a.last().unwrap().starts_with('-'));
+    assert!(!a.iter().any(|x| x == "--"));
+    assert!(!a.iter().any(|x| x.contains("youtube.com")));
+    assert!(!a.iter().any(|x| x == "--exec"));
+    for f in [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-playlist",
+        "--no-exec",
+        "--no-cookies",
+        "--no-cookies-from-browser",
+        "--restrict-filenames",
+        "--no-cache-dir",
+        "--no-js-runtimes",
+    ] {
+        assert!(a.iter().any(|x| x == f), "missing {f}");
+    }
+    let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+    // -f still selects the formats from the loaded JSON's format list.
+    assert_eq!(after("-f"), FORMAT);
+    assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
+    assert_eq!(after("--paths"), "/tmp/w");
+    assert_eq!(after("--output"), "%(id)s.%(ext)s");
+}
+
+#[test]
+fn stale_info_failures() {
+    assert!(stale_info_failure(
+        "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+    ));
+    assert!(stale_info_failure(
+        "ERROR: [download] Got error: HTTP Error 410: Gone"
+    ));
+    assert!(!stale_info_failure(
+        "ERROR: [youtube] x: Video unavailable. This video has been removed"
+    ));
+    assert!(!stale_info_failure("ERROR: No space left on device"));
 }
 
 #[test]
@@ -306,7 +376,11 @@ fn error_mapping() {
         e => panic!("{e:?}"),
     }
     match map_error("ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies") {
-        DlError::Ytdlp(m) => assert!(m.contains("bot")),
+        DlError::Ytdlp(m) => assert_eq!(
+            m,
+            "YouTube asked to confirm you're not a bot. This usually passes after a few \
+             minutes; wait and try again. Updating yt-dlp can also help."
+        ),
         e => panic!("{e:?}"),
     }
     match map_error(
