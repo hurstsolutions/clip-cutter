@@ -4,8 +4,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cc_core::activity::ActivityLine;
 use cc_core::{EditPlan, FfmpegJob, MediaInfo, TimeRange};
-use cc_download::{VideoInfo, VideoUrl};
+use cc_download::{DlProgress, VideoInfo, VideoUrl};
 
 use crate::job::{JobError, Pipeline};
 use crate::paths::sidecar_path;
@@ -75,12 +76,18 @@ impl Pipeline for ToolPipeline {
         Ok(cc_download::validate_url(url)?)
     }
 
-    fn fetch_info(&self, url: &VideoUrl, cancel: &Arc<AtomicBool>) -> Result<VideoInfo, JobError> {
+    fn fetch_info(
+        &self,
+        url: &VideoUrl,
+        cancel: &Arc<AtomicBool>,
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<VideoInfo, JobError> {
         Ok(cc_download::fetch_info(
             &self.tools.ytdlp,
             self.tools.deno.as_deref(),
             url,
             cancel,
+            activity,
         )?)
     }
 
@@ -89,9 +96,9 @@ impl Pipeline for ToolPipeline {
         url: &VideoUrl,
         work_dir: &Path,
         cancel: &Arc<AtomicBool>,
-        on_progress: &mut dyn FnMut(f32),
+        on_progress: &mut dyn FnMut(DlProgress),
+        activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError> {
-        let mut on = |p: cc_download::DlProgress| on_progress(p.fraction);
         Ok(cc_download::download(
             &self.tools.ytdlp,
             &self.tools.ffmpeg,
@@ -99,12 +106,17 @@ impl Pipeline for ToolPipeline {
             url,
             work_dir,
             cancel,
-            &mut on,
+            on_progress,
+            activity,
         )?)
     }
 
-    fn probe(&self, input: &Path) -> Result<MediaInfo, JobError> {
-        Ok(cc_core::probe(&self.tools.ffprobe, input)?)
+    fn probe(
+        &self,
+        input: &Path,
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<MediaInfo, JobError> {
+        Ok(cc_core::probe(&self.tools.ffprobe, input, activity)?)
     }
 
     fn parse_ranges(&self, text: &str, duration: Duration) -> Result<Vec<TimeRange>, JobError> {
@@ -137,13 +149,15 @@ impl Pipeline for ToolPipeline {
         &self,
         job: &FfmpegJob,
         cancel: &Arc<AtomicBool>,
-        on_progress: &mut dyn FnMut(f32),
+        on_progress: &mut dyn FnMut(f32, &str),
+        activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError> {
         Ok(cc_core::run_ffmpeg(
             &self.tools.ffmpeg,
             job,
             cancel,
             on_progress,
+            activity,
         )?)
     }
 }

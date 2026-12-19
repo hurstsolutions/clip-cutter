@@ -206,12 +206,20 @@ fn main() -> ExitCode {
         }
     };
     let mut on_output = |_: &Path| {};
+    // The activity log, as the app writes it to its log file, on stderr.
+    let mut activity = |l: cc_core::activity::ActivityLine| {
+        eprintln!(
+            "{}",
+            cc_job::activity::ActivityEvent::new(Some(1), l).log_line()
+        );
+    };
     let mut env = JobEnv {
         id: 1,
         cancel,
         temp_parent: args.temp.clone().unwrap_or_else(std::env::temp_dir),
         emit: &mut emit,
         on_output: &mut on_output,
+        activity: &mut activity,
     };
     let last = job::run_job(&pipeline, &checked, &mut env);
     println!("{}", line(&last));
