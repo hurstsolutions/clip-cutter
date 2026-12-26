@@ -17,7 +17,7 @@ pub const MAX_URL_LEN: usize = 2048;
 pub const MAX_RANGES_TEXT_LEN: usize = 20_000;
 pub const MIN_DISSOLVE: f64 = 0.1;
 pub const MAX_DISSOLVE: f64 = 5.0;
-pub const DEFAULT_DISSOLVE: f64 = 0.5;
+pub const DEFAULT_DISSOLVE: f64 = 1.0;
 
 /// What the UI sends to `start_job` (see DESIGN.md).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -988,7 +988,10 @@ mod tests {
         r.between = false;
         r.dissolve_secs = 99.0;
         let c = check_request(&r).unwrap();
-        assert_eq!(c.transitions.duration, Duration::from_millis(500));
+        assert_eq!(
+            c.transitions.duration,
+            Duration::from_secs_f64(DEFAULT_DISSOLVE)
+        );
         // between in separate mode does not count as a transition
         r.mode = OutputMode::Separate;
         r.between = true;

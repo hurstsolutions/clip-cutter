@@ -698,8 +698,8 @@ describe("app", () => {
       expect(api.videoInfo).toHaveBeenCalledWith(`https://youtu.be/${ID}`);
       expect($("video-status").textContent).toBe("Getting video info from YouTube…");
       expect($("video-meta").hidden).toBe(false);
-      expect($("start-hint").textContent).toBe("Loading the video info…");
-      expect($<HTMLButtonElement>("start").disabled).toBe(true);
+      expect($("start-hint").textContent).toBe("Loading the video info… You can press Download & cut now.");
+      expect($<HTMLButtonElement>("start").disabled).toBe(false);
       m.calls[0].resolve(info(ID, "Song"));
       await tick();
       expect($("video-title").textContent).toBe("Song");
@@ -712,6 +712,93 @@ describe("app", () => {
       $("start").click();
       await tick();
       expect(api.startJob).toHaveBeenCalledTimes(1);
+    });
+
+    it("queues Download & cut pressed while loading and starts it once the info is in", async () => {
+      const m = manualLookups();
+      const api = fakeApi({ videoInfo: m.videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      $("start").click();
+      await tick();
+      expect(api.startJob).not.toHaveBeenCalled();
+      expect($("start").textContent).toBe("Queued…");
+      expect($<HTMLButtonElement>("start").disabled).toBe(true);
+      expect($("cancel").hidden).toBe(false);
+      expect($("start-hint").textContent).toBe("Starts as soon as the video info loads.");
+      // settings changed while queued are the ones used
+      $<HTMLInputElement>("fade-in").click();
+      m.calls[0].resolve(info(ID, "Song"));
+      await tick();
+      await tick();
+      expect(api.startJob).toHaveBeenCalledTimes(1);
+      expect(api.startJob).toHaveBeenCalledWith(expect.objectContaining({ url: `https://youtu.be/${ID}`, fadeIn: true }));
+      expect($("start").textContent).toBe("Download & cut");
+    });
+
+    it("waits for the ranges check, and does not start with bad ranges", async () => {
+      const m = manualLookups();
+      const api = fakeApi({
+        videoInfo: m.videoInfo,
+        checkRanges: vi.fn(async () => ({ ok: false, ranges: [], error: "line 1: past the end" })),
+      });
+      await mountApp(document, api, { debounceMs: 0 });
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      const ta = $<HTMLTextAreaElement>("ranges");
+      ta.value = "9:00 - 9:30";
+      ta.dispatchEvent(new Event("input"));
+      $("start").click();
+      m.calls[0].resolve(info(ID));
+      await tick(10);
+      await tick();
+      expect(api.checkRanges).toHaveBeenCalledWith("9:00 - 9:30", 100);
+      expect(api.startJob).not.toHaveBeenCalled();
+      expect($("form-error").textContent).toBe("Nothing was downloaded: fix the time ranges, then press Download & cut.");
+      expect($("start").textContent).toBe("Download & cut");
+      expect($("cancel").hidden).toBe(true);
+    });
+
+    it("drops the queued job when the lookup fails, the link changes, or Cancel is pressed", async () => {
+      const m = manualLookups();
+      const api = fakeApi({ videoInfo: m.videoInfo });
+      await mountApp(document, api, { debounceMs: 0 });
+      // fails
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      $("start").click();
+      m.calls[0].reject("Video unavailable");
+      await tick();
+      expect($("form-error").textContent).toBe("The video info didn't load, so nothing was downloaded.");
+      expect($("start").textContent).toBe("Download & cut");
+      // link changes
+      const OTHER = "aaaaaaaaaaa";
+      typeUrl(`https://youtu.be/${OTHER}`, "paste");
+      $("start").click();
+      expect($("start").textContent).toBe("Queued…");
+      typeUrl(`https://youtu.be/${ID}`, "paste");
+      expect($("start").textContent).toBe("Download & cut");
+      m.calls[1].resolve(info(OTHER));
+      await tick();
+      // Cancel
+      $("start").click();
+      expect($("start").textContent).toBe("Queued…");
+      $("cancel").click();
+      await tick();
+      expect($("start").textContent).toBe("Download & cut");
+      expect($("cancel").hidden).toBe(true);
+      expect(api.cancelJob).not.toHaveBeenCalled();
+      m.calls[2].resolve(info(ID));
+      await tick();
+      expect(api.startJob).not.toHaveBeenCalled();
+      expect($("video-card").hidden).toBe(false);
+    });
+
+    it("shows the loading messages below Download & cut", async () => {
+      await mountApp(document, fakeApi(), { debounceMs: 0 });
+      const start = $("start");
+      for (const id of ["video-status", "video-meta", "video-last", "video-error"]) {
+        expect(start.compareDocumentPosition($(id)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+      expect($<HTMLInputElement>("dissolve").value).toBe("1");
     });
 
     it("starts 600 ms after typing stops", async () => {
@@ -762,7 +849,7 @@ describe("app", () => {
       typeUrl("https://youtu.be/bbbbbbbbbbb", "paste");
       expect(api.videoInfo).toHaveBeenCalledTimes(1);
       expect($("video-status").textContent).toBe("Finishing the previous lookup, then loading this link…");
-      expect($("start-hint").textContent).toBe("Loading the video info…");
+      expect($("start-hint").textContent).toBe("Loading the video info… You can press Download & cut now.");
       m.calls[0].resolve(info("aaaaaaaaaaa", "Old"));
       await tick();
       expect($("video-title").textContent).not.toBe("Old");

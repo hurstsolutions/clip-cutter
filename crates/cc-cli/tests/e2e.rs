@@ -278,6 +278,9 @@ fn separate_whole_and_name_collisions() {
         "18 - end\n0:01-0:02.5",
         "--fade-in",
         "--fade-out",
+        // the clips are 1.5-2 s: shorter than two of the default 1 s fades
+        "--dissolve",
+        "0.5",
     ];
     ok(&e.cli("out", &args));
     ok(&e.cli("out", &args));

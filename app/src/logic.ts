@@ -72,7 +72,7 @@ export interface FormValues {
 
 export const MIN_DISSOLVE = 0.1;
 export const MAX_DISSOLVE = 5;
-export const DEFAULT_DISSOLVE = 0.5;
+export const DEFAULT_DISSOLVE = 1;
 
 /** Whether the dissolve length is used at all with these settings. */
 export function usesDissolve(f: Pick<FormValues, "mode" | "fadeIn" | "fadeOut" | "between">): boolean {
@@ -262,13 +262,15 @@ export const BAD_LINK_HINT = "That doesn't look like a YouTube video link.";
 /** The short text next to "Download & cut" that says why it cannot start yet. */
 export function startHint(s: {
   lookingUp: boolean;
+  queued?: boolean;
   video: VideoInfo | null;
   running: boolean;
   rangesText: string;
   ranges: RangesCheck | null;
 }): string {
   if (s.running) return "";
-  if (s.lookingUp) return "Loading the video info…";
+  if (s.queued) return "Starts as soon as the video info loads.";
+  if (s.lookingUp) return "Loading the video info… You can press Download & cut now.";
   if (!s.video) return "Paste a YouTube video link above.";
   if (s.rangesText.trim() !== "" && s.ranges !== null && !s.ranges.ok) return "Fix the time ranges above.";
   return "";
@@ -284,6 +286,10 @@ export interface UiState {
   running: boolean;
   cancelling: boolean;
   updating: boolean;
+  /** Info for the video in the link field is loading (or waiting to load). */
+  lookingUp: boolean;
+  /** Download & cut was pressed while loading: the job starts once the info is in. */
+  queued: boolean;
 }
 
 export interface Controls {
@@ -301,8 +307,13 @@ export function controlStates(s: UiState, f: Pick<FormValues, "fadeIn" | "fadeOu
   // Loading info and updating yt-dlp both run yt-dlp: one at a time.
   const rangesOk = s.rangesText.trim() === "" || (s.ranges !== null && s.ranges.ok);
   return {
-    start: !busy && !s.loading && s.video !== null && rangesOk && s.outputDir.trim() !== "",
-    cancel: s.running && !s.cancelling,
+    // While the info loads the job can be queued; the ranges are checked once it is in.
+    start:
+      !busy &&
+      !s.queued &&
+      s.outputDir.trim() !== "" &&
+      ((!s.loading && s.video !== null && rangesOk) || (s.lookingUp && s.video === null)),
+    cancel: (s.running && !s.cancelling) || s.queued,
     between: !s.running && s.mode === "joined",
     dissolve: !s.running && usesDissolve({ mode: s.mode, ...f }),
     changeFolder: !s.running,

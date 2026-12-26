@@ -88,7 +88,7 @@ describe("buildRequest", () => {
     expect(buildRequest(form({ dissolveSecs: "9" })).ok).toBe(false);
     expect(buildRequest(form({ dissolveSecs: "0.05" })).ok).toBe(false);
     const off = buildRequest(form({ between: false, dissolveSecs: "nonsense" }));
-    expect(off.ok && off.request.dissolveSecs).toBe(0.5);
+    expect(off.ok && off.request.dissolveSecs).toBe(1);
     expect(buildRequest(form({ mode: "separate", fadeOut: true, dissolveSecs: "" })).ok).toBe(false);
   });
 
@@ -201,6 +201,8 @@ describe("controlStates", () => {
     running: false,
     cancelling: false,
     updating: false,
+    lookingUp: false,
+    queued: false,
   };
   const f = { fadeIn: false, fadeOut: false, between: false };
 
@@ -213,6 +215,20 @@ describe("controlStates", () => {
     expect(controlStates({ ...base, rangesText: "1-2", ranges: { ok: true, ranges: [{ start: 1, end: 2 }], error: null } }, f).start).toBe(true);
     expect(controlStates({ ...base, loading: true }, f).start).toBe(false);
     expect(controlStates({ ...base, updating: true }, f).start).toBe(false);
+  });
+
+  it("start can be queued while the video info loads, once", () => {
+    const loading = { ...base, video: null, loading: true, lookingUp: true };
+    expect(controlStates(loading, f).start).toBe(true);
+    // the ranges are checked once the info is in
+    expect(controlStates({ ...loading, rangesText: "zz" }, f).start).toBe(true);
+    expect(controlStates({ ...loading, outputDir: "" }, f).start).toBe(false);
+    expect(controlStates({ ...loading, updating: true }, f).start).toBe(false);
+    const queued = controlStates({ ...loading, queued: true }, f);
+    expect(queued.start).toBe(false);
+    expect(queued.cancel).toBe(true);
+    // a lookup for an old link that is only finishing does not count
+    expect(controlStates({ ...base, video: null, loading: true }, f).start).toBe(false);
   });
 
   it("while running: only cancel", () => {
@@ -447,7 +463,8 @@ describe("startHint", () => {
   const video = { id: "dQw4w9WgXcQ", title: "t", durationSecs: 100, thumbnail: null };
   const base = { lookingUp: false, video, running: false, rangesText: "", ranges: null };
   it("says why Download is not ready", () => {
-    expect(startHint({ ...base, lookingUp: true, video: null })).toBe("Loading the video info…");
+    expect(startHint({ ...base, lookingUp: true, video: null })).toBe("Loading the video info… You can press Download & cut now.");
+    expect(startHint({ ...base, lookingUp: true, queued: true, video: null })).toBe("Starts as soon as the video info loads.");
     expect(startHint({ ...base, video: null })).toBe("Paste a YouTube video link above.");
     expect(startHint({ ...base, rangesText: "x", ranges: { ok: false, ranges: [], error: "bad" } })).toBe(
       "Fix the time ranges above.",

@@ -271,7 +271,11 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     running: false,
     cancelling: false,
     updating: false,
+    lookingUp: false,
+    queued: false,
   };
+  /** The video a queued Download & cut is for. */
+  let queuedId: string | null = null;
   const tracker = new JobTracker();
   // Video info lookups. video_info has no cancel and yt-dlp runs one at a time,
   // so a lookup for a link that changed is left to finish, its result is
@@ -429,6 +433,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   });
 
   function render() {
+    state.lookingUp = pending !== null || (inflight !== null && inflight.seq === currentSeq);
+    if (runQueued()) return;
     const c = controlStates(state, formValues());
     el.url.disabled = !c.inputs;
     el.ranges.disabled = !c.inputs;
@@ -439,12 +445,14 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.dissolve.disabled = !c.dissolve;
     el.changeFolder.disabled = !c.changeFolder;
     el.start.disabled = !c.start;
-    el.cancel.hidden = !state.running;
+    el.cancel.hidden = !state.running && !state.queued;
+    el.start.textContent = state.queued ? "Queued…" : "Download & cut";
     el.cancel.disabled = !c.cancel;
     el.update.disabled = !c.update;
     retry.disabled = state.loading || state.running;
     el.startHint.textContent = startHint({
-      lookingUp: pending !== null || (inflight !== null && inflight.seq === currentSeq),
+      lookingUp: state.lookingUp,
+      queued: state.queued,
       video: state.video,
       running: state.running,
       rangesText: state.rangesText,
@@ -462,6 +470,48 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.ranges.setAttribute("aria-invalid", sum.error ? "true" : "false");
     // A lookup waiting for a yt-dlp update starts once the update is done.
     if (pending && !inflight && !state.updating && !state.running) void runLookup(pending);
+  }
+
+  function clearQueue(msg = "") {
+    state.queued = false;
+    queuedId = null;
+    el.formError.textContent = msg;
+  }
+
+  /**
+   * Starts a queued job once its video info is in and the ranges are checked,
+   * or drops it when that can no longer happen. True when it started the job
+   * (startJob renders).
+   */
+  function runQueued(): boolean {
+    if (!state.queued) return false;
+    if (queuedId !== wantedId) {
+      clearQueue();
+      return false;
+    }
+    if (state.lookingUp) return false;
+    if (!state.video) {
+      clearQueue("The video info didn't load, so nothing was downloaded.");
+      return false;
+    }
+    if (state.loading || state.updating || state.running) return false;
+    if (state.rangesText.trim() !== "") {
+      if (state.ranges === null) return false; // still being checked
+      if (!state.ranges.ok) {
+        clearQueue("Nothing was downloaded: fix the time ranges, then press Download & cut.");
+        return false;
+      }
+    }
+    clearQueue();
+    void startJob();
+    return true;
+  }
+
+  function queueJob() {
+    el.formError.textContent = "";
+    queuedId = wantedId;
+    state.queued = true;
+    render();
   }
 
   function setVideoError(msg: string) {
@@ -718,6 +768,12 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   }
 
   async function cancelJob() {
+    if (state.queued) {
+      clearQueue();
+      render();
+      el.start.focus();
+      return;
+    }
     const id = tracker.jobId;
     if (id === null) return;
     state.cancelling = true;
@@ -852,7 +908,10 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   }
   for (const c of [el.fadeIn, el.fadeOut, el.between]) c.addEventListener("change", render);
   el.changeFolder.addEventListener("click", () => void changeFolder());
-  el.start.addEventListener("click", () => void startJob());
+  el.start.addEventListener("click", () => {
+    if (!state.video && state.lookingUp) queueJob();
+    else void startJob();
+  });
   el.cancel.addEventListener("click", () => void cancelJob());
   el.update.addEventListener("click", () => void updateYtdlp());
   el.showDebug.addEventListener("change", renderActivity);
