@@ -1,6 +1,7 @@
 // DOM wiring. Everything from Rust or yt-dlp goes in with textContent (never innerHTML).
 import type { Api } from "./api";
 import { errorText } from "./api";
+import { clipsToText, mountPicker } from "./picker";
 import {
   ActivityBuffer,
   JobTracker,
@@ -28,6 +29,7 @@ import {
   updateButtonText,
   versionsText,
   type ActivityEvent,
+  type PreviewProgress,
   type ToolVersions,
   type UpdateCheck,
   type FormValues,
@@ -42,7 +44,10 @@ const ACTIVITY_OPEN_KEY = "clipcutter.activityOpen";
 /** Lines kept per running task, for an error's Details when Rust sends none. */
 const TASK_LINES = 40;
 
-type BusyKind = "video" | "job" | "update";
+type BusyKind = "video" | "job" | "update" | "preview";
+
+/** A preview left unused this long (the Pick tab closed) is deleted. */
+const PREVIEW_IDLE_MS = 15 * 60 * 1000;
 
 interface Busy {
   startedAt: number;
@@ -203,6 +208,16 @@ export interface MountOptions {
   debounceMs?: number;
   /** Pause in typing after which the link is looked up, ms. */
   urlDebounceMs?: number;
+  /** Time after leaving the Pick tab before the preview is deleted, ms. */
+  previewIdleMs?: number;
+}
+
+type Tab = "text" | "pick";
+
+/** The preview for the Pick tab: loading, ready, failed, or waiting for a job/update/lookup. */
+interface PreviewState {
+  id: string;
+  status: "loading" | "ready" | "failed" | "waiting";
 }
 
 interface Lookup {
@@ -213,6 +228,7 @@ interface Lookup {
 export async function mountApp(doc: Document, api: Api, opts: MountOptions = {}) {
   const debounceMs = opts.debounceMs ?? 250;
   const urlDebounceMs = opts.urlDebounceMs ?? 600;
+  const previewIdleMs = opts.previewIdleMs ?? PREVIEW_IDLE_MS;
   const el = {
     urlForm: $<HTMLFormElement>(doc, "url-form"),
     url: $<HTMLInputElement>(doc, "url"),
@@ -223,6 +239,19 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     title: $(doc, "video-title"),
     duration: $(doc, "video-duration"),
     ranges: $<HTMLTextAreaElement>(doc, "ranges"),
+    tabText: $<HTMLButtonElement>(doc, "tab-text"),
+    tabPick: $<HTMLButtonElement>(doc, "tab-pick"),
+    panelText: $(doc, "panel-text"),
+    panelPick: $(doc, "panel-pick"),
+    pickMessage: $(doc, "pick-message"),
+    pickBlocked: $(doc, "pick-blocked"),
+    pickToText: $<HTMLButtonElement>(doc, "pick-to-text"),
+    pickBody: $(doc, "pick-body"),
+    pickVideo: $<HTMLVideoElement>(doc, "pick-video"),
+    pickPreviewStatus: $(doc, "pick-preview-status"),
+    pickPreviewMeta: $(doc, "pick-preview-meta"),
+    pickPreviewLast: $(doc, "pick-preview-last"),
+    pickPreviewRetry: $<HTMLButtonElement>(doc, "pick-preview-retry"),
     rangesStatus: $(doc, "ranges-status"),
     fadeIn: $<HTMLInputElement>(doc, "fade-in"),
     fadeOut: $<HTMLInputElement>(doc, "fade-out"),
@@ -302,6 +331,22 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   let checkTimer: ReturnType<typeof setTimeout> | undefined;
   /** A check came due while a job or update ran. */
   let checkWanted = false;
+  let tab: Tab = "text";
+  /** The picker holds the clips read from the text for this visit of the Pick tab. */
+  let pickLive = false;
+  let preview: PreviewState | null = null;
+  let previewSeq = 0;
+  let previewIdle: ReturnType<typeof setTimeout> | undefined;
+
+  const picker = mountPicker(doc, {
+    duration: () => state.video?.durationSecs ?? null,
+    // Only while it shows the clips read from the text: a hidden or blocked picker never writes.
+    canEdit: () => !state.running && tab === "pick" && pickLive,
+    write: (clips) => {
+      el.ranges.value = clipsToText(clips, state.video?.durationSecs ?? null);
+      scheduleRangesCheck();
+    },
+  });
 
   const videoErr = errorPanel(doc, api, el.videoError, "video");
   const retryRow = doc.createElement("p");
@@ -468,8 +513,149 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       state.video || state.rangesText.trim() === "" ? sum.text : "The ranges are checked once the video info has loaded.";
     el.rangesStatus.classList.toggle("error", sum.error);
     el.ranges.setAttribute("aria-invalid", sum.error ? "true" : "false");
+    syncPick();
     // A lookup waiting for a yt-dlp update starts once the update is done.
     if (pending && !inflight && !state.updating && !state.running) void runLookup(pending);
+    maybeStartPreview();
+  }
+
+  // --- Pick on video ----------------------------------------------------------
+
+  function showTab(next: Tab, focus = false) {
+    if (next === tab) return;
+    tab = next;
+    const pick = next === "pick";
+    el.tabText.setAttribute("aria-selected", pick ? "false" : "true");
+    el.tabPick.setAttribute("aria-selected", pick ? "true" : "false");
+    el.tabText.tabIndex = pick ? -1 : 0;
+    el.tabPick.tabIndex = pick ? 0 : -1;
+    el.panelText.hidden = pick;
+    el.panelPick.hidden = !pick;
+    // Each visit reads the clips from the text again (the text is the source of truth).
+    pickLive = false;
+    clearTimeout(previewIdle);
+    previewIdle = undefined;
+    if (!pick) {
+      picker.pause();
+      if (preview) previewIdle = setTimeout(dropPreview, previewIdleMs);
+    }
+    if (focus) (pick ? el.tabPick : el.tabText).focus();
+    render();
+  }
+
+  /** What the Pick tab shows: a message, "fix the text first", or the picker. */
+  function syncPick() {
+    if (tab !== "pick") return;
+    let msg = "";
+    let blocked = false;
+    let body = false;
+    if (!state.video) {
+      msg = state.lookingUp ? "Loading the video info…" : "Paste a YouTube video link above first.";
+    } else if (state.video.durationSecs === null) {
+      msg = "The video's length is not known, so there is no timeline. Use the Text tab.";
+    } else if (pickLive) {
+      body = true;
+    } else if (state.rangesText.trim() === "") {
+      picker.setClips([]);
+      pickLive = body = true;
+    } else if (state.ranges === null) {
+      msg = "Checking the ranges…";
+    } else if (!state.ranges.ok) {
+      // Never guess: the text keeps what the user typed until they fix it.
+      blocked = true;
+    } else {
+      picker.setClips(state.ranges.ranges);
+      pickLive = body = true;
+    }
+    el.pickMessage.textContent = msg;
+    el.pickMessage.hidden = msg === "";
+    el.pickBlocked.hidden = !blocked;
+    el.pickBody.hidden = !body;
+    if (body) picker.render();
+  }
+
+  function previewStatus(text: string, error = false) {
+    el.pickPreviewStatus.textContent = text;
+    el.pickPreviewStatus.classList.toggle("error", error);
+  }
+
+  /** Why the preview has to wait right now, or "" when it may load. */
+  function previewWait(): string {
+    if (state.running || state.queued) return "The preview loads after Download & cut is done.";
+    if (state.updating) return "The preview loads after the yt-dlp update.";
+    if (state.loading) return "The preview loads after the video info.";
+    return "";
+  }
+
+  /** Load the preview once the Pick tab is open and the video info is in (not before). */
+  function maybeStartPreview() {
+    if (tab !== "pick" || !state.video || state.video.durationSecs === null) return;
+    const id = state.video.id;
+    if (youtubeVideoId(el.url.value) !== id) return;
+    if (preview && preview.id === id && preview.status !== "waiting") return;
+    const wait = previewWait();
+    if (wait) {
+      preview = { id, status: "waiting" };
+      previewStatus(wait);
+      return;
+    }
+    void loadPreview(id, withScheme(el.url.value));
+  }
+
+  async function loadPreview(id: string, url: string) {
+    const seq = ++previewSeq;
+    preview = { id, status: "loading" };
+    el.pickPreviewRetry.hidden = true;
+    previewStatus("Loading a small preview of the video…");
+    endBusy("preview");
+    beginBusy("preview", el.pickPreviewMeta, el.pickPreviewLast, () => "yt-dlp", outsideJob);
+    let failed: string | null = null;
+    try {
+      const r = await api.previewVideo(url);
+      if (seq !== previewSeq) return;
+      if (r.videoId !== id) throw new Error("The preview is for another video.");
+      endBusy("preview");
+      preview = { id, status: "ready" };
+      previewStatus("");
+      picker.setSource(api.previewSrc(r.path));
+    } catch (e) {
+      if (seq !== previewSeq) return;
+      endBusy("preview");
+      // Stopped for Download & cut (or an update): it loads again afterwards.
+      if (previewWait()) {
+        preview = { id, status: "waiting" };
+        previewStatus(previewWait());
+      } else {
+        failed = errorText(e);
+        preview = { id, status: "failed" };
+        previewStatus(failed, !failed.startsWith("No preview:"));
+        // Too long or too large: trying again would not help.
+        el.pickPreviewRetry.hidden = failed.startsWith("No preview:");
+      }
+    }
+    render();
+  }
+
+  /** Stop and delete the preview (another video, or the tab was left for a while). */
+  function dropPreview() {
+    previewSeq++;
+    clearTimeout(previewIdle);
+    previewIdle = undefined;
+    if (preview) {
+      preview = null;
+      endBusy("preview");
+      api.discardPreview().catch(() => {});
+    }
+    picker.setSource(null);
+    previewStatus("");
+    el.pickPreviewRetry.hidden = true;
+  }
+
+  function onPreviewProgress(ev: PreviewProgress) {
+    if (!ev || preview?.status !== "loading" || ev.videoId !== preview.id) return;
+    const pct = Number.isFinite(ev.percent) ? Math.floor(Math.min(100, Math.max(0, ev.percent))) : 0;
+    previewStatus(`Loading a small preview of the video… ${pct}%`);
+    heard("preview");
   }
 
   function clearQueue(msg = "") {
@@ -571,6 +757,9 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     const video = (wantedId !== null && loaded.get(wantedId)) || null;
     if (video === state.video) return;
     state.video = video;
+    pickLive = false;
+    // The preview of another video is deleted at once.
+    if (preview && preview.id !== video?.id) dropPreview();
     showCard(video);
     void checkRanges();
   }
@@ -900,6 +1089,28 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     requestLookup({ id, url: full });
   });
   el.ranges.addEventListener("input", scheduleRangesCheck);
+  el.tabText.addEventListener("click", () => showTab("text"));
+  el.tabPick.addEventListener("click", () => showTab("pick"));
+  for (const t of [el.tabText, el.tabPick]) {
+    t.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+      e.preventDefault();
+      const next: Tab = e.key === "Home" ? "text" : e.key === "End" ? "pick" : tab === "text" ? "pick" : "text";
+      showTab(next, true);
+    });
+  }
+  el.pickToText.addEventListener("click", () => {
+    showTab("text");
+    el.ranges.focus();
+  });
+  el.pickPreviewRetry.addEventListener("click", () => {
+    if (preview) preview.status = "waiting";
+    maybeStartPreview();
+  });
+  el.pickVideo.addEventListener("error", () => {
+    if (preview?.status !== "ready") return;
+    previewStatus("This preview can't be played here. You can still use the timeline.", true);
+  });
   for (const m of modeInputs) {
     m.addEventListener("change", () => {
       if (m.checked) state.mode = m.value as Mode;
@@ -931,6 +1142,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
 
   const unlistenActivity = await api.onActivity(onActivity);
   const unlisten = await api.onProgress(onProgress);
+  const unlistenPreview = await api.onPreviewProgress(onPreviewProgress);
   render();
   try {
     state.outputDir = await api.defaultOutputDir();
@@ -944,5 +1156,15 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   /** Stop the periodic update check (tests, teardown). */
   const stopUpdateChecks = () => clearTimeout(checkTimer);
 
-  return { state, unlisten, unlistenActivity, onProgress, onActivity, stopUpdateChecks };
+  return {
+    state,
+    unlisten,
+    unlistenActivity,
+    unlistenPreview,
+    onProgress,
+    onActivity,
+    onPreviewProgress,
+    stopUpdateChecks,
+    picker,
+  };
 }

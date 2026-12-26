@@ -9,6 +9,8 @@ const COMMANDS: &[&str] = &[
     "tool_versions",
     "check_ytdlp_update",
     "update_ytdlp",
+    "preview_video",
+    "discard_preview",
     "read_log",
     "open_log_folder",
     "diagnostics",

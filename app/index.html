@@ -31,9 +31,46 @@
 
       <section aria-labelledby="h-ranges">
         <h2 id="h-ranges">2. Time ranges</h2>
-        <label for="ranges">One range per line. Leave empty to keep the whole video.</label>
-        <textarea id="ranges" rows="5" spellcheck="false" aria-describedby="ranges-status"
-                  placeholder="0:10 - 0:25&#10;1:02.5 - 1:30&#10;2:00 - end"></textarea>
+        <div class="tabs" role="tablist" aria-label="How to choose the ranges">
+          <button type="button" role="tab" id="tab-text" aria-controls="panel-text" aria-selected="true">Text</button>
+          <button type="button" role="tab" id="tab-pick" aria-controls="panel-pick" aria-selected="false" tabindex="-1">Pick on video</button>
+        </div>
+        <div id="panel-text" role="tabpanel" aria-labelledby="tab-text">
+          <label for="ranges">One range per line. Leave empty to keep the whole video.</label>
+          <textarea id="ranges" rows="5" spellcheck="false" aria-describedby="ranges-status"
+                    placeholder="0:10 - 0:25&#10;1:02.5 - 1:30&#10;2:00 - end"></textarea>
+        </div>
+        <div id="panel-pick" role="tabpanel" aria-labelledby="tab-pick" hidden>
+          <p id="pick-message" class="status" aria-live="polite"></p>
+          <p id="pick-blocked" class="row" hidden>
+            <span class="error">Fix the text ranges first.</span>
+            <button id="pick-to-text" type="button">Go to Text</button>
+          </p>
+          <div id="pick-body" hidden>
+            <div class="player">
+              <video id="pick-video" preload="auto" playsinline disablepictureinpicture hidden></video>
+              <p id="pick-preview-status" class="small muted" aria-live="polite"></p>
+              <p id="pick-preview-meta" class="small muted busy-meta" hidden></p>
+              <p id="pick-preview-last" class="small muted last-line" hidden></p>
+              <p class="row"><button id="pick-preview-retry" type="button" hidden>Try again</button></p>
+            </div>
+            <div id="pick-timeline" class="timeline" tabindex="0" role="group"
+                 aria-label="Timeline: click to move the playhead, drag a clip or its ends to change it">
+              <div id="pick-playhead" class="playhead" aria-hidden="true"></div>
+            </div>
+            <p class="row">
+              <button id="pick-play" type="button">Play</button>
+              <span id="pick-time" class="mono small">0:00.0 / –</span>
+              <button id="pick-set-start" type="button" aria-keyshortcuts="I">Set start</button>
+              <button id="pick-set-end" type="button" aria-keyshortcuts="O">Set end</button>
+              <button id="pick-add" type="button">Add clip</button>
+            </p>
+            <ol id="pick-clips" class="clips" aria-label="Clips"></ol>
+            <p id="pick-empty" class="small muted">No clips yet: move to a moment and press “Add clip”. With no clips the whole video is saved.</p>
+            <p id="pick-input-error" class="small error" aria-live="polite"></p>
+            <p class="small muted">Keys: Space play or pause · ← → 1 second · Shift+← → or , . one frame · I set start · O set end</p>
+          </div>
+        </div>
         <p id="ranges-status" class="status" aria-live="polite"></p>
       </section>
 

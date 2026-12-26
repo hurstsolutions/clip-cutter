@@ -963,3 +963,208 @@ fn other_failures_from_info_json_are_not_retried() {
     assert_eq!(f.calls(), 2);
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
+
+// --- preview for the "Pick on video" tab ---------------------------------------------
+
+fn preview(
+    f: &Fake,
+    store: &PreviewStore,
+    info: Option<&str>,
+    limits: PreviewLimits,
+    cancel: &Arc<AtomicBool>,
+    lines: &mut Vec<ActivityLine>,
+) -> Result<PathBuf, DlError> {
+    let dir = store.prepare().unwrap();
+    download_preview(
+        &f.exe,
+        Path::new("/opt/ff/ffmpeg"),
+        None,
+        &url(),
+        info,
+        Some(Duration::from_secs(5)),
+        &dir,
+        limits,
+        cancel,
+        &mut |_| {},
+        &mut |l| lines.push(l),
+    )
+}
+
+#[test]
+fn preview_downloads_from_the_saved_info_into_the_private_folder() {
+    let f = Fake::new("preview_ok");
+    let root = tempfile::tempdir().unwrap();
+    let store = PreviewStore::new(root.path());
+    let mut lines = Vec::new();
+    let mut seen = Vec::new();
+    let dir = store.prepare().unwrap();
+    let out = download_preview(
+        &f.exe,
+        Path::new("/opt/ff/ffmpeg"),
+        None,
+        &url(),
+        Some(&info_json()),
+        Some(Duration::from_secs(5)),
+        &dir,
+        PreviewLimits::default(),
+        &never(),
+        &mut |p| seen.push(p.fraction),
+        &mut |l| lines.push(l),
+    )
+    .unwrap();
+    assert_eq!(out, dir.join(format!("{ID}.mp4")));
+    assert_eq!(seen.last(), Some(&1.0));
+    assert!(seen.iter().any(|x| (x - 0.5).abs() < 1e-3), "{seen:?}");
+    // One run, from the saved JSON (no new look-up), with the safety flags and a small format.
+    let args = f.argv();
+    assert_eq!(f.calls(), 1);
+    assert!(
+        !args.iter().any(|a| a == "--" || a.contains("youtube.com")),
+        "{args:?}"
+    );
+    let after = |flag: &str| args[args.iter().position(|x| x == flag).unwrap() + 1].clone();
+    assert_eq!(after("-f"), PREVIEW_FORMAT);
+    assert_eq!(after("--max-filesize"), PREVIEW_MAX_BYTES.to_string());
+    assert_eq!(Path::new(&after("--paths")), dir);
+    assert_eq!(
+        Path::new(&after("--load-info-json")),
+        dir.join(".info.json")
+    );
+    for flag in [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-exec",
+        "--no-cookies",
+    ] {
+        assert!(args.iter().any(|a| a == flag), "missing {flag}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(f.dir.path().join("argv.txt.json.mode"))
+            .unwrap()
+            .trim(),
+        "600"
+    );
+    // Only the preview is left in the folder (the JSON copy and yt-dlp's temp folder are gone).
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(format!("{ID}.mp4"))]);
+    assert_eq!(f.temp_env(), dir.join(".tmp"));
+    let kept = store.keep(ID, &out).unwrap();
+    assert_eq!(store.served(&out), Some(kept.path));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.text.starts_with("Preview: Downloading video")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.text.starts_with("Preview ready")),
+        "{lines:#?}"
+    );
+    // Without saved info it asks yt-dlp with the canonical URL after `--`.
+    let f = Fake::new("preview_ok");
+    preview(
+        &f,
+        &store,
+        None,
+        PreviewLimits::default(),
+        &never(),
+        &mut lines,
+    )
+    .unwrap();
+    assert_common(&f.argv());
+    store.clear();
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn preview_size_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PreviewStore::new(root.path());
+    let small = PreviewLimits {
+        max_bytes: 1000,
+        max_duration: PREVIEW_MAX_DURATION,
+    };
+    let mut lines = Vec::new();
+    // Growing past the cap: stopped (the process tree is killed) and nothing is left.
+    let f = Fake::new("preview_grows");
+    let cancel = never();
+    let t = Instant::now();
+    let e = preview(&f, &store, None, small, &cancel, &mut lines).unwrap_err();
+    assert_eq!(e, DlError::TooBig(PREVIEW_TOO_BIG.into()));
+    assert!(t.elapsed() < Duration::from_secs(20));
+    if let Some(pid) = f.grandchild_pid() {
+        assert!(!alive(pid), "the sleeping child was killed");
+    }
+    let dir = store.dir().unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // A finished file over the cap is deleted.
+    let f = Fake::new("preview_bigfile");
+    let e = preview(&f, &store, None, small, &never(), &mut lines).unwrap_err();
+    assert_eq!(e, DlError::TooBig(PREVIEW_TOO_BIG.into()));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // yt-dlp's own skips (max-filesize, the duration filter) give the same plain messages.
+    let f = Fake::new("preview_skip_size");
+    let e = preview(
+        &f,
+        &store,
+        None,
+        PreviewLimits::default(),
+        &never(),
+        &mut lines,
+    )
+    .unwrap_err();
+    assert_eq!(e, DlError::TooBig(PREVIEW_TOO_BIG.into()));
+    let f = Fake::new("preview_skip_filter");
+    let e = preview(
+        &f,
+        &store,
+        None,
+        PreviewLimits::default(),
+        &never(),
+        &mut lines,
+    )
+    .unwrap_err();
+    assert_eq!(e, DlError::TooBig(PREVIEW_TOO_LONG.into()));
+}
+
+#[test]
+fn preview_outside_the_folder_is_refused_and_cancel_stops_it() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PreviewStore::new(root.path());
+    let mut lines = Vec::new();
+    let f = Fake::new("preview_outside");
+    let e = preview(
+        &f,
+        &store,
+        None,
+        PreviewLimits::default(),
+        &never(),
+        &mut lines,
+    )
+    .unwrap_err();
+    assert!(matches!(e, DlError::Ytdlp(_)), "{e:?}");
+    assert!(store.get(ID).is_none());
+    // Cancel (a job started): killed, folder emptied.
+    let f = Fake::new("sleep");
+    let cancel = never();
+    let c = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        c.store(true, Ordering::SeqCst);
+    });
+    let e = preview(
+        &f,
+        &store,
+        None,
+        PreviewLimits::default(),
+        &cancel,
+        &mut lines,
+    )
+    .unwrap_err();
+    stopper.join().unwrap();
+    assert_eq!(e, DlError::Cancelled);
+    assert_eq!(std::fs::read_dir(store.dir().unwrap()).unwrap().count(), 0);
+}

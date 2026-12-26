@@ -52,6 +52,20 @@ export interface VideoInfo {
   thumbnail: string | null;
 }
 
+/** Result of `preview_video`. */
+export interface PreviewInfo {
+  videoId: string;
+  path: string;
+  bytes: number;
+}
+
+/** Payload of the `preview-progress` event. */
+export interface PreviewProgress {
+  videoId: string;
+  percent: number;
+  message: string;
+}
+
 export interface RangesCheck {
   ok: boolean;
   ranges: { start: number; end: number }[];
