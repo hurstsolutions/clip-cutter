@@ -491,8 +491,59 @@ pub fn build_jobs(
     info: &MediaInfo,
     work_dir: &Path,
 ) -> Result<Vec<FfmpegJob>, CoreError> {
+    build(Inputs::One(input), out_dir, stem, plan, info, work_dir)
+}
+
+/// Where one clip is cut from when only parts of the video were downloaded: a section file,
+/// and the time in the video at which that file's timeline starts (its time 0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipSource {
+    pub input: PathBuf,
+    pub offset: Duration,
+}
+
+/// [`build_jobs`] for clips cut from several section files: `sources[i]` holds clip `i` of
+/// `plan.ranges` (which stay on the video's own timeline; every clip is moved onto its file's
+/// timeline by `offset`). `info` describes the section files (all of one format) with
+/// `duration` the end of the last one on the video's timeline. Needs at least one range.
+pub fn build_jobs_from_sources(
+    sources: &[ClipSource],
+    out_dir: &Path,
+    stem: &str,
+    plan: &EditPlan,
+    info: &MediaInfo,
+    work_dir: &Path,
+) -> Result<Vec<FfmpegJob>, CoreError> {
+    if plan.ranges.is_empty() || sources.len() != plan.ranges.len() {
+        return Err(CoreError::BadPlan(
+            "Every clip needs the downloaded part it is cut from.".into(),
+        ));
+    }
+    build(
+        Inputs::PerClip(sources),
+        out_dir,
+        stem,
+        plan,
+        info,
+        work_dir,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Inputs<'a> {
+    One(&'a Path),
+    PerClip(&'a [ClipSource]),
+}
+
+fn build(
+    inputs: Inputs,
+    out_dir: &Path,
+    stem: &str,
+    plan: &EditPlan,
+    info: &MediaInfo,
+    work_dir: &Path,
+) -> Result<Vec<FfmpegJob>, CoreError> {
     validate_plan(plan, info)?;
-    let input = absolute(input, "input")?;
     let out_dir = absolute(out_dir, "output folder")?;
     let stem = sanitize_file_stem(stem, "video");
     let mut taken = HashSet::new();
@@ -508,11 +559,31 @@ pub fn build_jobs(
     };
     let audio = info.has_audio;
 
+    // Clip i's file, and the clip on that file's timeline.
+    let ranges = effective_ranges(plan, info);
+    let mut clips: Vec<(PathBuf, TimeRange)> = Vec::with_capacity(ranges.len());
+    for (i, r) in ranges.iter().enumerate() {
+        clips.push(match inputs {
+            Inputs::One(input) => (absolute(input, "input")?, *r),
+            Inputs::PerClip(sources) => {
+                let s = &sources[i];
+                let moved = crate::sections::translate(r, s.offset).ok_or_else(|| {
+                    CoreError::BadPlan(format!(
+                        "{} starts before the downloaded part it is cut from.",
+                        clip_label(i, r)
+                    ))
+                })?;
+                (absolute(&s.input, "input")?, moved)
+            }
+        });
+    }
+
     // No ranges: whole video, remuxed unless fades are on.
     if plan.ranges.is_empty() && !plan.transitions.fade_in && !plan.transitions.fade_out {
+        let input = &clips[0].0;
         let output = output_for(stem.clone());
         let mut a = Args::new();
-        a.input(&input, None);
+        a.input(input, None);
         a.extend(["-map", "0:v:0"]);
         if audio {
             a.extend(["-map", "0:a:0"]);
@@ -526,11 +597,10 @@ pub fn build_jobs(
         )]);
     }
 
-    let ranges = effective_ranges(plan, info);
     if plan.mode == OutputMode::Separate || ranges.len() == 1 {
         let n = ranges.len();
         let mut jobs = Vec::with_capacity(n);
-        for (i, r) in ranges.iter().enumerate() {
+        for (i, (input, r)) in clips.iter().enumerate() {
             let name = if plan.ranges.is_empty() {
                 stem.clone()
             } else if plan.mode == OutputMode::Joined {
@@ -547,7 +617,7 @@ pub fn build_jobs(
                 format!("Cutting clip {} of {n}", i + 1)
             };
             jobs.push(clip_job(
-                &input,
+                input,
                 r,
                 clip_ends(plan, i, n),
                 plan,
@@ -559,7 +629,7 @@ pub fn build_jobs(
         return Ok(jobs);
     }
     let output = output_for(format!("{stem} - edit"));
-    joined_job(&input, &ranges, plan, info, output, work_dir).map(|j| vec![j])
+    joined_job(&clips, plan, info, output, work_dir).map(|j| vec![j])
 }
 
 fn single(args: Args, output: PathBuf, expected: Duration, label: String) -> FfmpegJob {
@@ -881,13 +951,14 @@ fn joined_timeline(
 /// Frame and sample counts come from one [`timeline`]: a dissolve's tail and head have the
 /// same number of frames and of samples, and the total is exact.
 fn joined_job(
-    input: &Path,
-    ranges: &[TimeRange],
+    clips: &[(PathBuf, TimeRange)],
     plan: &EditPlan,
     info: &MediaInfo,
     output: PathBuf,
     work_dir: &Path,
 ) -> Result<FfmpegJob, CoreError> {
+    let ranges: Vec<TimeRange> = clips.iter().map(|c| c.1).collect();
+    let ranges = ranges.as_slice();
     let audio = audio_of(info);
     let rate = Rate::new(valid_rate(info.fps).unwrap_or(FALLBACK_RATE));
     let d_ms = to_millis(plan.transitions.duration);
@@ -915,7 +986,7 @@ fn joined_job(
         let head = overlap(i);
         let tail = if i + 1 < n { overlap(i + 1) } else { 0 };
         let clip = Clip {
-            input,
+            input: &clips[i].0,
             info,
             rate,
             audio,
@@ -1094,6 +1165,7 @@ mod tests {
             fps: (30, 1),
             sar: (1, 1),
             full_range: false,
+            start: Duration::ZERO,
         }
     }
     fn plan(
@@ -2217,5 +2289,138 @@ mod tests {
         let u = estimate_disk_use(&bj("T", &p, &i).unwrap(), src, i.duration);
         assert_eq!(u.work, 62 * MB + 15_500 * 192 + DISK_MARGIN);
         assert!(u.output > 13 * 2 * MB, "{u:?}");
+    }
+
+    /// Every (-ss seconds, -i file) pair of a step's arguments.
+    fn seeks(args: &[OsString]) -> Vec<(f64, String)> {
+        let a: Vec<String> = args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let mut out = Vec::new();
+        for (k, w) in a.windows(2).enumerate() {
+            if w[0] == "-ss" {
+                let file = a[k..]
+                    .windows(2)
+                    .find(|x| x[0] == "-i")
+                    .map(|x| x[1].clone())
+                    .unwrap();
+                out.push((w[1].parse::<f64>().unwrap(), file));
+            }
+        }
+        out
+    }
+
+    fn all_seeks(jobs: &[FfmpegJob]) -> Vec<(f64, String)> {
+        jobs.iter()
+            .flat_map(|j| {
+                j.prepare
+                    .iter()
+                    .map(|s| s.args.clone())
+                    .chain(std::iter::once(j.args.clone()))
+            })
+            .flat_map(|a| seeks(&a))
+            .collect()
+    }
+
+    /// Clips cut from section files: the same jobs as from the whole video, except that each
+    /// clip is read from its own file at its time minus the file's offset.
+    #[test]
+    fn clips_from_sections_seek_inside_their_file() {
+        let i = info(true);
+        let ranges = vec![r(30.0, 33.0), r(2.0, 5.5), r(31.0, 33.5)];
+        let part = |n: u32| out_dir().join(format!("AAAAAAAAAAA.{n}.mp4"));
+        // Sections 0-10.5 and 25-38: clips 1 and 3 are in the second one.
+        let offsets = [25.0, 0.0, 25.0];
+        let sources: Vec<ClipSource> = offsets
+            .iter()
+            .map(|&o| ClipSource {
+                input: part(o as u32),
+                offset: sec(o),
+            })
+            .collect();
+        for (mode, between) in [
+            (OutputMode::Separate, false),
+            (OutputMode::Joined, false),
+            (OutputMode::Joined, true),
+        ] {
+            let p = plan(ranges.clone(), mode, true, true, between, 0.5);
+            let whole = bj("t", &p, &i).unwrap();
+            let parts =
+                build_jobs_from_sources(&sources, &out_dir(), "t", &p, &i, &work()).unwrap();
+            assert_eq!(whole.len(), parts.len());
+            let (a, b) = (all_seeks(&whole), all_seeks(&parts));
+            assert_eq!(a.len(), b.len());
+            assert!(!a.is_empty());
+            // Pieces follow the clips in order; find each piece's clip by its seek.
+            for ((t_whole, f_whole), (t_part, f_part)) in a.iter().zip(&b) {
+                assert_eq!(f_whole, &input().to_string_lossy());
+                let k = (0..ranges.len())
+                    .find(|&k| {
+                        let o = offsets[k];
+                        let s = ranges[k].start.as_secs_f64();
+                        f_part == &part(o as u32).to_string_lossy()
+                            && (t_whole - o - t_part).abs() < 1e-6
+                            && *t_whole >= s - 1.0 - 1e-6
+                            && *t_whole <= ranges[k].end.as_secs_f64()
+                    })
+                    .unwrap_or_else(|| panic!("{mode:?}: {t_whole} {t_part} {f_part}"));
+                assert!(*t_part >= 0.0, "clip {k}");
+            }
+            // Everything else is the same.
+            let strip = |args: &[OsString]| {
+                let mut v: Vec<String> = args
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                v.retain(|x| {
+                    !x.ends_with(".mp4")
+                        && !x.contains("clipcutter-edit-")
+                        && x.parse::<f64>().is_err()
+                });
+                v
+            };
+            for (x, y) in whole.iter().zip(&parts) {
+                assert_eq!(strip(&x.args), strip(&y.args));
+                assert_eq!(x.prepare.len(), y.prepare.len());
+                for (sx, sy) in x.prepare.iter().zip(&y.prepare) {
+                    assert_eq!(strip(&sx.args), strip(&sy.args));
+                    assert_eq!(sx.expected_duration, sy.expected_duration);
+                }
+                assert_eq!(x.expected_duration, y.expected_duration);
+                assert_eq!(x.label, y.label);
+            }
+        }
+    }
+
+    #[test]
+    fn clips_from_sections_are_checked() {
+        let i = info(true);
+        let p = plan(
+            vec![r(3.0, 5.0)],
+            OutputMode::Separate,
+            false,
+            false,
+            false,
+            0.5,
+        );
+        let src = |o: f64| ClipSource {
+            input: input(),
+            offset: sec(o),
+        };
+        // A clip before its file's start is refused (it would be cut from the wrong time).
+        let e = build_jobs_from_sources(&[src(3.5)], &out_dir(), "t", &p, &i, &work()).unwrap_err();
+        assert!(
+            e.to_string().contains("starts before the downloaded part"),
+            "{e}"
+        );
+        // One source per clip.
+        assert!(build_jobs_from_sources(&[], &out_dir(), "t", &p, &i, &work()).is_err());
+        let none = plan(vec![], OutputMode::Separate, false, false, false, 0.5);
+        assert!(build_jobs_from_sources(&[], &out_dir(), "t", &none, &i, &work()).is_err());
+        // The clip starts exactly at the file's start: seek 0 into that file.
+        let j = build_jobs_from_sources(&[src(3.0)], &out_dir(), "t", &p, &i, &work()).unwrap();
+        assert_eq!(arg_after(&j[0], "-ss"), "0.000");
+        assert_eq!(arg_after(&j[0], "-t"), "2.000");
     }
 }

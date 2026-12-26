@@ -251,6 +251,8 @@ fn run_preview(
                 speed_bps: p.speed,
                 eta_secs: p.eta,
                 merging: false,
+                part: 0,
+                parts: 0,
             };
             feed.push(ActivityLine::progress(
                 Source::YtDlp,

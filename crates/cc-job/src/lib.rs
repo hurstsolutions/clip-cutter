@@ -5,6 +5,7 @@ pub mod activity;
 pub mod disk;
 pub mod job;
 pub mod log;
+mod parts;
 pub mod paths;
 pub mod pipeline;
 pub mod recent;

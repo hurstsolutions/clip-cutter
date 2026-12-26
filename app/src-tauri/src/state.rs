@@ -779,6 +779,7 @@ mod tests {
                     duration: Duration::from_millis(500),
                 },
                 output_dir: root.join("out"),
+                sections_only: false,
             };
             let temp_parent = root.join("tmp");
             std::fs::create_dir_all(&temp_parent).unwrap();

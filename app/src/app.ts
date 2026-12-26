@@ -14,6 +14,7 @@ import {
   isFinal,
   knownLength,
   rangesSummary,
+  sectionsAvailable,
   activityLineText,
   busyMeta,
   downloadLine,
@@ -257,6 +258,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     fadeOut: $<HTMLInputElement>(doc, "fade-out"),
     between: $<HTMLInputElement>(doc, "between"),
     dissolve: $<HTMLInputElement>(doc, "dissolve"),
+    sectionsRow: $(doc, "sections-row"),
+    sectionsOnly: $<HTMLInputElement>(doc, "sections-only"),
     folder: $<HTMLOutputElement>(doc, "folder"),
     changeFolder: $<HTMLButtonElement>(doc, "change-folder"),
     start: $<HTMLButtonElement>(doc, "start"),
@@ -476,6 +479,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     between: el.between.checked,
     dissolveSecs: el.dissolve.value,
     outputDir: state.outputDir,
+    sectionsOnly: el.sectionsOnly.checked && sectionsAvailable(el.ranges.value, state.video),
   });
 
   function render() {
@@ -489,6 +493,9 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.fadeOut.disabled = !c.inputs;
     el.between.disabled = !c.between;
     el.dissolve.disabled = !c.dissolve;
+    // Only with ranges and a known length; hidden (and not sent) otherwise.
+    el.sectionsRow.hidden = !sectionsAvailable(state.rangesText, state.video);
+    el.sectionsOnly.disabled = !c.inputs;
     el.changeFolder.disabled = !c.changeFolder;
     el.start.disabled = !c.start;
     el.cancel.hidden = !state.running && !state.queued;

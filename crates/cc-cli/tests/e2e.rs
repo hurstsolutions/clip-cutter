@@ -122,6 +122,11 @@ impl Env {
 
     /// Run cc-cli; work folders go under `<tmp>/temp`, outputs under `<tmp>/<out>`.
     fn cli(&self, out: &str, args: &[&str]) -> Output {
+        self.cli_env(out, args, &[])
+    }
+
+    /// [`Env::cli`] with extra environment variables for the fake yt-dlp.
+    fn cli_env(&self, out: &str, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let temp = self.path("temp");
         let calls = self.path("calls.txt");
         std::fs::create_dir_all(&temp).unwrap();
@@ -130,6 +135,7 @@ impl Env {
             .env("FAKE_SRC", &self.src)
             .env("FAKE_TITLE", TITLE)
             .env("FAKE_CALLS", &calls)
+            .envs(vars.iter().copied())
             .args(["--url", URL, "--ytdlp"])
             .arg(fake)
             .arg("--ffmpeg")
@@ -409,4 +415,109 @@ fn joined_many_ranges_with_dissolves() {
     assert_eq!(frames, 20 * 60 - 19 * 12);
     assert!((dur - 32.4).abs() < 0.05, "{dur}");
     assert_eq!(e.outputs("out"), [format!("{STEM} - edit.mp4")]);
+}
+
+/// The fake reports the test video's real length (20 s), as YouTube would.
+const LEN20: (&str, &str) = ("FAKE_DURATION", "20");
+
+#[test]
+fn sections_only_cuts_exactly_from_a_part_that_starts_between_keyframes() {
+    let Some(e) = setup() else { return };
+    // The test video has a keyframe only at 0 and every 8.3 s: the part 4.5-15.5 starts with a
+    // pre-roll of 4.5 s, hidden by an edit list. The clip crosses black -> white at 10 s.
+    let o = e.cli_env(
+        "out",
+        &["--ranges", "9.5 - 10.5", "--sections-only"],
+        &[LEN20],
+    );
+    let s = ok(&o);
+    let log = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        e.calls(),
+        ["info AAAAAAAAAAA", "download json AAAAAAAAAAA sections 1"],
+        "{s}{log}"
+    );
+    assert!(
+        log.contains("Downloading only the selected part: 0:11 of 0:20"),
+        "{log}"
+    );
+    assert!(s.contains("Downloading part 1 of 1"), "{s}");
+    assert!(s.contains("Reading the downloaded parts"), "{s}");
+    let f = e.path("out").join(format!("{STEM} - clip 01.mp4"));
+    let (dur, frames) = e.probe(&f);
+    assert!((dur - 1.0).abs() < 0.05 && frames == 30, "{dur} {frames}");
+    // Exactly 15 black frames, then white: the clip starts at 9.5 s of the video, not at the
+    // part's first keyframe.
+    assert!(e.luma(&f, 14) < 20.0, "{}", e.luma(&f, 14));
+    assert!(e.luma(&f, 15) > 235.0, "{}", e.luma(&f, 15));
+}
+
+#[test]
+fn sections_only_joins_clips_from_two_parts_with_a_dissolve() {
+    let Some(e) = setup() else { return };
+    // Parts 0-7.5 (black) and 13.5-end (white, downloaded to the real end).
+    let o = e.cli_env(
+        "out",
+        &[
+            "--ranges",
+            "1 - 2.5\\n18.5 - end",
+            "--mode",
+            "joined",
+            "--between",
+            "--fade-in",
+            "--dissolve",
+            "0.5",
+            "--sections-only",
+        ],
+        &[LEN20],
+    );
+    let s = ok(&o);
+    let log = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        log.contains("Downloading only the selected parts (2)"),
+        "{log}"
+    );
+    assert!(s.contains("Downloading part 2 of 2"), "{s}");
+    assert_eq!(e.calls()[1], "download json AAAAAAAAAAA sections 2");
+    let f = e.path("out").join(format!("{STEM} - edit.mp4"));
+    // 1.5 s + 1.5 s - 0.5 s
+    let (dur, frames) = e.probe(&f);
+    assert!((dur - 2.5).abs() < 0.05 && frames == 75, "{dur} {frames}");
+    assert!(e.luma(&f, 0) < 20.0);
+    assert!(e.luma(&f, 25) < 20.0, "black clip");
+    // The dissolve runs 1.0-1.5 s (frames 30-44): half way it is mid grey.
+    let mid = (e.luma(&f, 37) + e.luma(&f, 38)) / 2.0;
+    assert!((mid - 127.5).abs() < 25.0, "dissolve mid {mid}");
+    assert!(e.luma(&f, 50) > 235.0, "white clip");
+    // `end` is the real end of the stream: the last frame is still white.
+    assert!(e.luma(&f, 74) > 235.0);
+}
+
+#[test]
+fn sections_only_falls_back_to_the_whole_video() {
+    let Some(e) = setup() else { return };
+    let o = e.cli_env(
+        "out",
+        &["--ranges", "9.5 - 10.5", "--sections-only"],
+        &[LEN20, ("FAKE_SECTIONS_FAIL", "1")],
+    );
+    let s = ok(&o);
+    let log = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        e.calls(),
+        [
+            "info AAAAAAAAAAA",
+            "download json AAAAAAAAAAA sections 1",
+            "download json AAAAAAAAAAA"
+        ],
+        "{s}{log}"
+    );
+    assert!(
+        log.contains("Downloading only the selected parts did not work")
+            && log.contains("Downloading the whole video instead"),
+        "{log}"
+    );
+    let f = e.path("out").join(format!("{STEM} - clip 01.mp4"));
+    assert_eq!(e.probe(&f).1, 30);
+    assert!(e.luma(&f, 14) < 20.0 && e.luma(&f, 15) > 235.0);
 }

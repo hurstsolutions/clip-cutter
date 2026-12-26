@@ -160,6 +160,50 @@ case "$FAKE_MODE" in
     echo "evil" > "$FAKE_OUTSIDE"
     echo "CCFILE $FAKE_OUTSIDE"
     ;;
+  dl_sections_403_once)
+    if [ ! -f "$FAKE_LOG.refused" ]; then
+      : > "$FAKE_LOG.refused"
+      echo "CCFMT 137+140"
+      echo "[in#1 @ 0x7f] Error opening input: Server returned 403 Forbidden (access denied)" >&2
+      echo "ERROR: ffmpeg exited with code 8" >&2
+      exit 1
+    fi
+    p=""
+    for a in "$@"; do
+      if [ "$p" = "--download-sections" ]; then
+        spec="${a#\*}"; start="${spec%%-*}"
+        echo "CCFMT 137+140"
+        echo "part $start" > "$work/$id.$start.mp4"
+        echo "CCPART $start $work/$id.$start.mp4"
+      fi
+      p="$a"
+    done
+    ;;
+  dl_sections|dl_sections_missing)
+    # One file per --download-sections "*start-end", named from the start, with the
+    # progress lines of the ffmpeg that yt-dlp runs for each.
+    p=""
+    for a in "$@"; do
+      if [ "$p" = "--download-sections" ]; then
+        spec="${a#\*}"; start="${spec%%-*}"
+        echo "CCFMT 137+140"
+        # stdout and stderr are read separately; a real part starts after a network round
+        # trip, so give the reader of the CCFMT line the same head start
+        sleep 0.2
+        echo "out_time_us=0" >&2
+        echo "total_size=1000" >&2
+        echo "out_time_us=2000000" >&2
+        echo "speed=4.0x" >&2
+        echo "progress=end" >&2
+        echo "CCPROG finished 2000 2000 NA NA NA 137+140" >&2
+        echo "part $start" > "$work/$id.$start.mp4"
+        if [ "$FAKE_MODE" = dl_sections ] || [ "$start" != 0 ]; then
+          echo "CCPART $start $work/$id.$start.mp4"
+        fi
+      fi
+      p="$a"
+    done
+    ;;
   dl_noprint)
     echo "fake mp4" > "$work/$id.mp4"
     ;;

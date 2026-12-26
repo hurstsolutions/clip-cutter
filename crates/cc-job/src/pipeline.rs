@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cc_core::activity::ActivityLine;
+use cc_core::sections::Section;
 use cc_core::{EditPlan, FfmpegJob, MediaInfo, TimeRange};
 use cc_download::{DlProgress, InfoCache, VideoInfo, VideoUrl};
 
@@ -179,6 +180,38 @@ impl Pipeline for ToolPipeline {
         // If its links had gone stale (the download fell back to the URL), this also keeps
         // the next job from trying them again.
         if saved.is_some() {
+            if let Some(c) = &self.info_cache {
+                c.remove(url);
+            }
+        }
+        Ok(result?)
+    }
+
+    fn download_sections(
+        &self,
+        url: &VideoUrl,
+        sections: &[Section],
+        work_dir: &Path,
+        cancel: &Arc<AtomicBool>,
+        on_progress: &mut dyn FnMut(DlProgress),
+        activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<Vec<PathBuf>, JobError> {
+        let saved = self.info_cache.as_ref().and_then(|c| c.get(url));
+        let result = cc_download::download_sections(
+            &self.tools.ytdlp,
+            &self.tools.ffmpeg,
+            self.tools.deno.as_deref(),
+            url,
+            saved.as_ref().map(|c| c.json.as_str()),
+            sections,
+            work_dir,
+            cancel,
+            on_progress,
+            activity,
+        );
+        // As for the whole video, the saved info has done its job once the parts are in. If
+        // the parts failed, the whole-video download that follows may still use it.
+        if saved.is_some() && result.is_ok() {
             if let Some(c) = &self.info_cache {
                 c.remove(url);
             }
