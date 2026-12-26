@@ -36,6 +36,9 @@ struct Inner {
     dir: Option<tempfile::TempDir>,
     /// Video id -> when its JSON was fetched.
     fetched: HashMap<String, Instant>,
+    /// The JSON a starting job took ([`InfoCache::get_for_job`]): video id and JSON, until
+    /// its download takes it.
+    job: Option<(String, String)>,
 }
 
 pub struct InfoCache {
@@ -120,6 +123,24 @@ impl InfoCache {
         found
     }
 
+    /// [`get`](Self::get) for a job that skips its own look-up: the JSON is also held for
+    /// that job's download ([`take_for_job`](Self::take_for_job)), so the download uses
+    /// exactly this look-up even if it has meanwhile passed the 30-minute mark.
+    pub fn get_for_job(&self, url: &VideoUrl) -> Option<CachedInfo> {
+        let found = self.get(url);
+        self.lock().job = found.as_ref().map(|c| (url.id.clone(), c.json.clone()));
+        found
+    }
+
+    /// The JSON [`get_for_job`](Self::get_for_job) held for `url`, once.
+    pub fn take_for_job(&self, url: &VideoUrl) -> Option<String> {
+        let mut g = self.lock();
+        match g.job.take() {
+            Some((id, json)) if id == url.id => Some(json),
+            _ => None,
+        }
+    }
+
     /// Forget the saved look-up for `url` (e.g. its stream links did not work).
     pub fn remove(&self, url: &VideoUrl) {
         let mut g = self.lock();
@@ -133,6 +154,7 @@ impl InfoCache {
     pub fn clear(&self) {
         let mut g = self.lock();
         g.fetched.clear();
+        g.job = None;
         if let Some(d) = g.dir.take() {
             let p = d.path().to_path_buf();
             if d.close().is_err() {
@@ -250,6 +272,32 @@ mod tests {
         assert!(!file.exists());
         // Gone for good, even if asked "earlier" again.
         assert!(c.get_at(&url(A), t0).is_none());
+    }
+
+    /// QA: a job that took the saved look-up at 29:59 must not lose it to the 30-minute
+    /// limit before its download starts.
+    #[test]
+    fn a_job_keeps_the_look_up_it_took() {
+        let root = tempfile::tempdir().unwrap();
+        let c = InfoCache::new(root.path());
+        c.put(&url(A), &json(A)).unwrap();
+        assert!(c.take_for_job(&url(A)).is_none(), "nothing taken yet");
+        let got = c.get_for_job(&url(A)).unwrap();
+        // The file expires meanwhile ...
+        assert!(c.get_at(&url(A), Instant::now() + INFO_MAX_AGE).is_none());
+        // ... the job still has its JSON, once, and only for its own video.
+        assert!(c.take_for_job(&url(B)).is_none());
+        assert!(
+            c.take_for_job(&url(A)).is_none(),
+            "a take for another video drops it"
+        );
+        c.put(&url(A), &json(A)).unwrap();
+        c.get_for_job(&url(A)).unwrap();
+        assert_eq!(c.take_for_job(&url(A)), Some(got.json));
+        assert!(c.take_for_job(&url(A)).is_none());
+        // Nothing saved: nothing held.
+        assert!(c.get_for_job(&url(B)).is_none());
+        assert!(c.take_for_job(&url(B)).is_none());
     }
 
     #[test]
