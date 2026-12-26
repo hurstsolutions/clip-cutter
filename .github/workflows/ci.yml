@@ -172,7 +172,7 @@ jobs:
       - name: Test cc-core, cc-download, cc-job and cc-cli (with ffmpeg on PATH)
         run: |
           ffmpeg -hide_banner -version | head -n 1
-          cargo test --locked -p cc-core -p cc-download -p cc-job -p cc-cli
+          cargo test --locked --no-fail-fast -p cc-core -p cc-download -p cc-job -p cc-cli
 
   audit:
     name: cargo audit

@@ -1138,10 +1138,12 @@ mod tests {
         assert_eq!(r.dissolve_secs, 1.5);
         // Older front ends send no sectionsOnly: whole video.
         assert!(!r.sections_only);
-        let on: JobRequest = serde_json::from_str(
+        let mut on: JobRequest = serde_json::from_str(
             &j.replace(r#""outputDir""#, r#""sectionsOnly":true,"outputDir""#),
         )
         .unwrap();
+        // "/x" is not a full path on Windows
+        on.output_dir = req().output_dir;
         assert!(on.sections_only && check_request(&on).unwrap().sections_only);
         assert!(serde_json::from_str::<JobRequest>(&j.replace("separate", "both")).is_err());
     }
