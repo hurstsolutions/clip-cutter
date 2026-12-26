@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/clipcutter-ffmpeg", "binaries/clipcutter-ffprobe", "binaries/clipcutter-deno"]
+  }
+}

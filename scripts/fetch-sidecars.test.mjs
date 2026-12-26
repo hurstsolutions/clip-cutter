@@ -1,7 +1,7 @@
 // Tests for the zip safety rules of fetch-sidecars.mjs: node --test scripts/fetch-sidecars.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { safeParts, safeLinkTarget, planUnpack } from './fetch-sidecars.mjs';
+import { safeParts, safeLinkTarget, planUnpack, binName } from './fetch-sidecars.mjs';
 
 const file = (name, size = 1, mode = 0o100644) => ({ name, usize: size, system: 3, external: (mode << 16) >>> 0 });
 
@@ -31,4 +31,11 @@ test('plan checks sizes, duplicates and entries below links', () => {
   assert.throws(() => planUnpack([...good, file('dev', 0, 0o020644)]), /not a file/);
   // Windows-made zips carry no unix mode: plain files.
   assert.equal(planUnpack([{ name: 'yt-dlp.exe', usize: 1, system: 0, external: 0x20 }])[0].kind, 'file');
+});
+
+test('Linux externalBin names do not clash with the distribution ffmpeg in /usr/bin', () => {
+  assert.equal(binName('ffmpeg', 'x86_64-unknown-linux-gnu'), 'clipcutter-ffmpeg');
+  assert.equal(binName('deno', 'aarch64-unknown-linux-gnu'), 'clipcutter-deno');
+  assert.equal(binName('ffmpeg', 'universal-apple-darwin'), 'ffmpeg');
+  assert.equal(binName('ffprobe', 'x86_64-pc-windows-msvc'), 'ffprobe');
 });

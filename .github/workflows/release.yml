@@ -130,6 +130,44 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: npx --no-install tauri build --target "$TARGET" --bundles "$BUNDLES" -- --locked
 
+      # The .deb installs externalBin files into /usr/bin: ours are named clipcutter-ffmpeg etc.
+      # (tauri.linux.conf.json) so they never clash with the distribution's ffmpeg package.
+      # Install it on the runner and check where everything lands.
+      - name: Install the .deb and check its files
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          deb="$(find "target/$TARGET/release/bundle/deb" -maxdepth 1 -name '*.deb' | head -n 1)"
+          test -n "$deb"
+          listing="$(dpkg-deb -c "$deb" | awk '{print $NF}' | sed 's#^\./#/#; s#^\([^/]\)#/\1#')"
+          echo "$listing" | grep -v '/yt-dlp-onedir/_internal/'
+          for t in ffmpeg ffprobe deno; do
+            if echo "$listing" | grep -qx "/usr/bin/$t"; then
+              echo "::error::the .deb installs /usr/bin/$t (it would clash with the distribution's package)"
+              exit 1
+            fi
+          done
+          pkg="$(dpkg-deb -f "$deb" Package)"
+          sudo apt-get install -y --no-install-recommends "$(realpath "$deb")"
+          for t in clipcutter-ffmpeg clipcutter-ffprobe clipcutter-deno; do
+            test -x "/usr/bin/$t" || { echo "::error::/usr/bin/$t missing"; exit 1; }
+            test "$(dpkg -S "/usr/bin/$t" | cut -d: -f1)" = "$pkg"
+          done
+          for t in ffmpeg ffprobe deno; do
+            if dpkg -S "/usr/bin/$t" 2>/dev/null | grep -q "^$pkg:"; then
+              echo "::error::$pkg owns /usr/bin/$t"
+              exit 1
+            fi
+          done
+          test -x /usr/lib/ClipCutter/yt-dlp-onedir/yt-dlp_linux
+          test -d /usr/lib/ClipCutter/yt-dlp-onedir/_internal
+          /usr/bin/clipcutter-ffmpeg -hide_banner -version | head -n 1
+          /usr/bin/clipcutter-ffprobe -hide_banner -version | head -n 1
+          /usr/bin/clipcutter-deno --version | head -n 1
+          /usr/lib/ClipCutter/yt-dlp-onedir/yt-dlp_linux --version
+          sudo apt-get remove -y "$pkg"
+
       # yt-dlp_macos.zip is a universal2 build: every Mach-O file in it must hold both slices.
       - name: Check the bundled yt-dlp folder is universal
         if: runner.os == 'macOS'

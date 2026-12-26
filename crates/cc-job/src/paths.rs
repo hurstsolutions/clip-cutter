@@ -7,9 +7,22 @@ use std::sync::Mutex;
 /// Tauri 2 copies each `externalBin` next to the main executable, without the
 /// target-triple suffix (`ffmpeg`, `ffmpeg.exe`). `cargo build` does the same
 /// for dev builds via tauri-build.
+///
+/// On Linux the bundled tools are named `clipcutter-ffmpeg` etc. (tauri.linux.conf.json):
+/// the .deb puts them in /usr/bin, where `ffmpeg` belongs to the distribution's package.
+/// That name is used when it exists, else the plain one (a hand-made folder, tests).
 pub fn sidecar_path(exe_dir: &Path, name: &str) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        let ours = exe_dir.join(format!("{LINUX_PREFIX}{name}"));
+        if ours.is_file() {
+            return ours;
+        }
+    }
     exe_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
+
+/// Prefix of the bundled tools' names on Linux.
+pub const LINUX_PREFIX: &str = "clipcutter-";
 
 /// Directory of the running executable.
 pub fn exe_dir() -> Result<PathBuf, String> {
@@ -74,6 +87,22 @@ pub fn parse_ffmpeg_version(stdout: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_tools_have_their_own_names() {
+        let d = tempfile::tempdir().unwrap();
+        let plain = d
+            .path()
+            .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(sidecar_path(d.path(), "ffmpeg"), plain);
+        std::fs::write(d.path().join("clipcutter-ffmpeg"), "x").unwrap();
+        let want = if cfg!(target_os = "linux") {
+            d.path().join("clipcutter-ffmpeg")
+        } else {
+            plain
+        };
+        assert_eq!(sidecar_path(d.path(), "ffmpeg"), want);
+    }
 
     #[test]
     fn sidecar_is_next_to_exe() {
