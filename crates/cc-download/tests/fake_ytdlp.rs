@@ -624,6 +624,16 @@ fn entries(dir: &Path) -> Vec<String> {
     v
 }
 
+/// Windows and Linux: always a version folder (`ensure_updatable_copy` there).
+fn ensure(bundle_dir: &Path, data: &Path) -> Result<PathBuf, DlError> {
+    ensure_ytdlp(bundle_dir, data, RunFrom::Copy)
+}
+
+/// macOS: the bundle itself unless an update is installed.
+fn ensure_mac(bundle_dir: &Path, data: &Path) -> Result<PathBuf, DlError> {
+    ensure_ytdlp(bundle_dir, data, RunFrom::BundleUnlessUpdated)
+}
+
 /// The single-file copy of earlier builds (which hung on Intel Macs) is removed on the
 /// first start without being run, and the bundled folder is copied in its place.
 #[test]
@@ -637,7 +647,7 @@ fn first_start_copies_the_bundle_and_removes_the_old_single_file_copy() {
     std::fs::write(bin.join(".copied-from"), "1\n2\ncopied\n").unwrap();
     std::fs::write(bin.join(".bundled-yt-dlp-version"), "1\n2\n2026.12.12\n").unwrap();
     let t = Instant::now();
-    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let copy = ensure(&b.dir, data.path()).unwrap();
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     assert!(!marker.exists(), "the old copy was run");
     assert!(!bin.exists());
@@ -668,10 +678,10 @@ fn first_start_copies_the_bundle_and_removes_the_old_single_file_copy() {
 fn the_copy_is_kept_while_the_bundle_is_unchanged() {
     let data = tempfile::tempdir().unwrap();
     let b = bundle("2026.12.12", "aa");
-    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let copy = ensure(&b.dir, data.path()).unwrap();
     let marker = copy.parent().unwrap().join("_internal/still-mine");
     std::fs::write(&marker, "x").unwrap();
-    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), copy);
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), copy);
     assert!(marker.exists(), "the folder was replaced");
 }
 
@@ -681,12 +691,12 @@ fn the_copy_is_kept_while_the_bundle_is_unchanged() {
 fn an_app_update_replaces_a_copy_from_the_bundle() {
     let data = tempfile::tempdir().unwrap();
     let b = bundle("2026.12.12", "aa");
-    let copy = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let copy = ensure(&b.dir, data.path()).unwrap();
     let marker = data.path().join("ran");
     hanging(&copy, &marker);
     let b2 = bundle("2026.12.12", "bb");
     let t = Instant::now();
-    let new = ensure_updatable_copy(&b2.dir, data.path()).unwrap();
+    let new = ensure(&b2.dir, data.path()).unwrap();
     assert!(t.elapsed() < Duration::from_secs(10));
     assert!(!marker.exists(), "the old copy was run");
     assert_eq!(new, launcher_in(&data.path().join("yt-dlp/2026.12.12-2")));
@@ -719,22 +729,19 @@ fn mark_updated(data: &Path, version: &str) -> PathBuf {
 fn an_updated_copy_stays_unless_the_bundle_is_newer() {
     let data = tempfile::tempdir().unwrap();
     let b = bundle("2026.01.01", "aa");
-    ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    ensure(&b.dir, data.path()).unwrap();
     let updated = mark_updated(data.path(), "2026.12.12");
     // Next start: the update runs once, then the bundle copy (previous) is removed.
-    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), updated);
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), updated);
     assert_eq!(record(data.path())["confirmed"], true);
     assert!(!data.path().join("yt-dlp/2026.01.01").exists());
     // An app build with an older yt-dlp keeps the update ...
     let older = bundle("2026.06.01", "bb");
-    assert_eq!(
-        ensure_updatable_copy(&older.dir, data.path()).unwrap(),
-        updated
-    );
+    assert_eq!(ensure(&older.dir, data.path()).unwrap(), updated);
     assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Update);
     // ... a newer one replaces it.
     let newer = bundle("2027.01.01", "cc");
-    let copy = ensure_updatable_copy(&newer.dir, data.path()).unwrap();
+    let copy = ensure(&newer.dir, data.path()).unwrap();
     assert_eq!(copy, launcher_in(&data.path().join("yt-dlp/2027.01.01")));
     assert_eq!(ytdlp_version(&copy).unwrap(), "2027.01.01");
     assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Bundle);
@@ -745,29 +752,26 @@ fn an_updated_copy_stays_unless_the_bundle_is_newer() {
 fn a_broken_update_falls_back_to_the_previous_folder() {
     let data = tempfile::tempdir().unwrap();
     let b = bundle("2026.01.01", "aa");
-    let good = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let good = ensure(&b.dir, data.path()).unwrap();
     let bad = mark_updated(data.path(), "2026.12.12");
     std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-    assert_eq!(ensure_updatable_copy(&b.dir, data.path()).unwrap(), good);
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), good);
     let r = record(data.path());
     assert_eq!(r["active"]["folder"], "2026.01.01");
     assert_eq!(r["confirmed"], true);
     assert!(!data.path().join("yt-dlp/2026.12.12").exists());
     // A broken active folder with nothing to go back to: a fresh copy of the bundle.
     std::fs::write(&good, "#!/bin/sh\nexit 1\n").unwrap();
-    let fresh = ensure_updatable_copy(&b.dir, data.path()).unwrap();
+    let fresh = ensure(&b.dir, data.path()).unwrap();
     assert_eq!(ytdlp_version(&fresh).unwrap(), "2026.01.01");
     assert_ne!(fresh, good);
     // An app update whose bundled build does not run: the working folder stays.
     let broken = bundle("2026.02.02", "dd");
     std::fs::write(launcher_in(&broken.dir), "#!/bin/sh\nexit 1\n").unwrap();
-    assert_eq!(
-        ensure_updatable_copy(&broken.dir, data.path()).unwrap(),
-        fresh
-    );
+    assert_eq!(ensure(&broken.dir, data.path()).unwrap(), fresh);
     // Nothing that runs at all is an error (the app then runs the bundled one directly).
     let empty = tempfile::tempdir().unwrap();
-    assert!(ensure_updatable_copy(&broken.dir, empty.path()).is_err());
+    assert!(ensure(&broken.dir, empty.path()).is_err());
 }
 
 /// The bundled build runs, but nothing runs from the app data folder (a policy that blocks
@@ -783,7 +787,7 @@ fn copies_that_never_run_do_not_pile_up() {
     )
     .unwrap();
     for _ in 0..3 {
-        assert!(ensure_updatable_copy(&b.dir, data.path()).is_err());
+        assert!(ensure(&b.dir, data.path()).is_err());
         let names = entries(&data.path().join("yt-dlp"));
         let folders: Vec<_> = names.iter().filter(|n| n.starts_with("2026")).collect();
         assert_eq!(folders.len(), 1, "{names:?}");
@@ -791,10 +795,158 @@ fn copies_that_never_run_do_not_pile_up() {
     }
 }
 
+/// After a start where no copy could run, later starts with the same bundled build do not
+/// copy it again; an app update (another bundled build) or "Use the bundled yt-dlp" retries.
+#[test]
+fn a_copy_that_cannot_run_is_not_retried_until_the_app_changes() {
+    let data = tempfile::tempdir().unwrap();
+    let only_bundle =
+        "#!/bin/sh\ncase \"$0\" in */yt-dlp-onedir/*) echo 2026.12.12;; *) exit 1;; esac\n";
+    let b = bundle("2026.12.12", "aa");
+    std::fs::write(launcher_in(&b.dir), only_bundle).unwrap();
+    assert!(ensure(&b.dir, data.path()).is_err());
+    let root = data.path().join("yt-dlp");
+    assert!(root.join("copy-failed.json").is_file());
+    let before = record(data.path());
+    // Make any new copy visible: the next start must not make one.
+    let e = ensure(&b.dir, data.path()).unwrap_err().to_string();
+    assert!(e.contains("not tried again"), "{e}");
+    assert_eq!(record(data.path()), before);
+    // Another bundled build: tried again (and fails again here).
+    let b2 = bundle("2026.12.12", "bb");
+    std::fs::write(launcher_in(&b2.dir), only_bundle).unwrap();
+    let e = ensure(&b2.dir, data.path()).unwrap_err().to_string();
+    assert!(!e.contains("not tried again"), "{e}");
+    assert_eq!(record(data.path())["active"]["bundle_id"], "sha256:bb");
+    // A build whose copies run: works, and the marker goes.
+    let good = bundle("2026.12.12", "cc");
+    ensure(&good.dir, data.path()).unwrap();
+    assert!(!root.join("copy-failed.json").exists());
+}
+
+/// Write an updated folder for `version` as the only one, as macOS has it after an update.
+fn install_update_only(data: &Path, version: &str) -> PathBuf {
+    let root = data.join("yt-dlp");
+    let dir = root.join(version);
+    std::fs::create_dir_all(dir.join("_internal")).unwrap();
+    std::fs::write(dir.join("_internal/lib.so"), "lib").unwrap();
+    let f = Fake::with_version("info_ok", version);
+    std::fs::copy(&f.exe, launcher_in(&dir)).unwrap();
+    std::mem::forget(f);
+    let r = serde_json::json!({"schema": 1, "confirmed": false,
+        "active": {"folder": version, "version": version, "origin": "update"}});
+    std::fs::write(root.join("active.json"), r.to_string()).unwrap();
+    launcher_in(&dir)
+}
+
+/// The file hashes of an updated folder: recorded (the first start after an older build
+/// that did not record them), then checked before every run; a change means the bundle.
+#[test]
+fn a_changed_updated_folder_is_not_run() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.01.01", "aa");
+    ensure(&b.dir, data.path()).unwrap();
+    let updated = mark_updated(data.path(), "2026.12.12");
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), updated);
+    let files = record(data.path())["active"]["files"].clone();
+    assert!(files[launcher_name()].is_string(), "{files}");
+    // Every run checks them.
+    assert!(
+        version_check(&updated, "--version", Duration::from_secs(10))
+            .result
+            .is_ok()
+    );
+    let extra = updated.parent().unwrap().join("_internal/planted.dylib");
+    std::fs::write(&extra, "evil").unwrap();
+    let r = version_check(&updated, "--version", Duration::from_secs(10)).result;
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("could not start yt-dlp") && e.contains("_internal/planted.dylib was added"),
+        "{e}"
+    );
+    // The next start: a fresh copy of the bundle instead.
+    let fresh = ensure(&b.dir, data.path()).unwrap();
+    assert_ne!(fresh, updated);
+    assert_eq!(active_ytdlp(data.path()).unwrap().origin, Origin::Bundle);
+}
+
+/// macOS: no copy of the bundle is made; an update runs from its folder while its files are
+/// unchanged; otherwise the bundle runs again.
+#[test]
+fn macos_runs_the_bundle_unless_updated() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.01.01", "aa");
+    assert_eq!(
+        ensure_mac(&b.dir, data.path()).unwrap(),
+        launcher_in(&b.dir)
+    );
+    let root = data.path().join("yt-dlp");
+    assert_eq!(entries(&root), [".lock"]);
+    // A copy left by an earlier build is removed.
+    ensure(&b.dir, data.path()).unwrap();
+    assert_eq!(
+        ensure_mac(&b.dir, data.path()).unwrap(),
+        launcher_in(&b.dir)
+    );
+    assert_eq!(entries(&root), [".lock"]);
+    // An update is used, its hashes recorded and checked.
+    let updated = install_update_only(data.path(), "2026.12.12");
+    assert_eq!(ensure_mac(&b.dir, data.path()).unwrap(), updated);
+    assert_eq!(ensure_mac(&b.dir, data.path()).unwrap(), updated);
+    std::fs::write(
+        updated.parent().unwrap().join("_internal/lib.so"),
+        "changed",
+    )
+    .unwrap();
+    let e = ensure_mac(&b.dir, data.path()).unwrap_err().to_string();
+    assert!(
+        e.contains("_internal/lib.so was changed") && e.contains("bundled"),
+        "{e}"
+    );
+    assert_eq!(entries(&root), [".lock"]);
+    assert_eq!(
+        ensure_mac(&b.dir, data.path()).unwrap(),
+        launcher_in(&b.dir)
+    );
+    // An app with a newer bundled yt-dlp than the update: the bundle.
+    install_update_only(data.path(), "2026.12.12");
+    let newer = bundle("2027.01.01", "bb");
+    assert_eq!(
+        ensure_mac(&newer.dir, data.path()).unwrap(),
+        launcher_in(&newer.dir)
+    );
+}
+
+#[test]
+fn use_the_bundled_ytdlp_again() {
+    let data = tempfile::tempdir().unwrap();
+    let b = bundle("2026.01.01", "aa");
+    ensure(&b.dir, data.path()).unwrap();
+    let updated = mark_updated(data.path(), "2026.12.12");
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), updated);
+    let back = use_bundled_ytdlp(&b.dir, data.path(), RunFrom::Copy).unwrap();
+    assert_ne!(back, updated);
+    assert_eq!(ytdlp_version(&back).unwrap(), "2026.01.01");
+    let a = active_ytdlp(data.path()).unwrap();
+    assert_eq!(a.origin, Origin::Bundle);
+    assert!(a.confirmed);
+    assert!(!updated.exists());
+    // It stays at the next start.
+    assert_eq!(ensure(&b.dir, data.path()).unwrap(), back);
+    // macOS: back to the bundle itself.
+    let updated = install_update_only(data.path(), "2026.12.12");
+    assert_eq!(ensure_mac(&b.dir, data.path()).unwrap(), updated);
+    assert_eq!(
+        use_bundled_ytdlp(&b.dir, data.path(), RunFrom::BundleUnlessUpdated).unwrap(),
+        launcher_in(&b.dir)
+    );
+    assert_eq!(entries(&data.path().join("yt-dlp")), [".lock"]);
+}
+
 #[test]
 fn missing_bundle_is_an_error() {
     let data = tempfile::tempdir().unwrap();
-    assert!(ensure_updatable_copy(Path::new("/nonexistent/yt-dlp-onedir"), data.path()).is_err());
+    assert!(ensure(Path::new("/nonexistent/yt-dlp-onedir"), data.path()).is_err());
 }
 
 #[test]
@@ -804,7 +956,7 @@ fn updatable_copy_concurrent_and_no_temp_leftovers() {
     let want = launcher_in(&data.path().join("yt-dlp/2026.01.01"));
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..6)
-            .map(|_| s.spawn(|| ensure_updatable_copy(&b.dir, data.path())))
+            .map(|_| s.spawn(|| ensure(&b.dir, data.path())))
             .collect();
         for h in hs {
             assert_eq!(h.join().unwrap().unwrap(), want);

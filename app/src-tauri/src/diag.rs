@@ -511,7 +511,7 @@ mod tests {
             r#"{"version":"2026.12.12","sha256":"aa"}"#,
         )
         .unwrap();
-        cc_download::ensure_updatable_copy(&bundle, &data).unwrap();
+        cc_download::ensure_ytdlp(&bundle, &data, cc_download::RunFrom::Copy).unwrap();
         tool(&exe_dir.join("ffmpeg"), "ffmpeg version 7.1");
         std::fs::write(
             exe_dir.join("ffprobe"),

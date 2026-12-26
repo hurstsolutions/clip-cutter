@@ -559,6 +559,8 @@ export interface ToolVersions {
   ytDlp: string | null;
   /** Why `ytDlp` is null: it timed out, or ran and failed; missing: not found. */
   ytDlpProblem?: "notResponding" | "notWorking" | null;
+  /** The app runs a yt-dlp from "Update yt-dlp" (not the one in the app). */
+  ytDlpUpdated?: boolean;
   ffmpeg: string | null;
 }
 

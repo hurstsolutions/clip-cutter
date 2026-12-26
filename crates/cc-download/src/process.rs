@@ -91,6 +91,36 @@ impl Drop for InUse {
     }
 }
 
+/// Updated yt-dlp folders and the file hashes recorded when they were installed: checked
+/// before every run of a program in such a folder (store::check_files).
+fn expected_files() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<PathBuf, Arc<std::collections::BTreeMap<String, String>>>,
+> {
+    type Map = std::collections::HashMap<PathBuf, Arc<std::collections::BTreeMap<String, String>>>;
+    static REG: std::sync::OnceLock<std::sync::Mutex<Map>> = std::sync::OnceLock::new();
+    REG.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// From now on, programs in `dir` run only while its files match `files`.
+pub(crate) fn expect_files(dir: &Path, files: std::collections::BTreeMap<String, String>) {
+    expected_files().insert(dir.to_path_buf(), Arc::new(files));
+}
+
+/// The check for `program`, if its folder is a registered updated folder.
+fn check_program_files(program: &Path) -> Result<(), String> {
+    let Some(dir) = program.parent() else {
+        return Ok(());
+    };
+    let want = expected_files().get(dir).cloned();
+    match want {
+        Some(w) => crate::store::check_files(dir, &w),
+        None => Ok(()),
+    }
+}
+
 /// Run `delete` unless a child of this process runs from `dir` or a folder inside it.
 pub(crate) fn unless_in_use(dir: &Path, delete: impl FnOnce()) {
     let reg = in_use_registry();
@@ -269,6 +299,9 @@ pub(crate) fn run(
     };
     // The program's folder must not be deleted while it runs (see store::cleanup).
     let _in_use = InUse::new(Path::new(cmd.get_program()));
+    // An updated yt-dlp folder must still hold the files it was installed with.
+    check_program_files(Path::new(cmd.get_program()))
+        .map_err(|e| DlError::Io(format!("could not start {name}: {e}")))?;
     let mut child =
         spawn(&mut cmd).map_err(|e| DlError::Io(format!("could not start {name}: {e}")))?;
     let (tx, rx) = mpsc::channel();

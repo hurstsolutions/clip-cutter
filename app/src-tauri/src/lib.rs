@@ -75,7 +75,18 @@ struct ToolVersions {
     /// Why `yt_dlp` is missing: "notResponding" (it timed out), "notWorking" (it ran and
     /// failed), or none (not found).
     yt_dlp_problem: Option<&'static str>,
+    /// The app runs an updated yt-dlp (so "Use the bundled yt-dlp" can go back).
+    yt_dlp_updated: bool,
     ffmpeg: Option<String>,
+}
+
+/// Whether `ytdlp` is the active version folder and that came from "Update yt-dlp".
+fn runs_updated_ytdlp(app: &AppHandle, ytdlp: &std::path::Path) -> bool {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|d| cc_download::active_ytdlp(&d))
+        .is_some_and(|a| a.origin == cc_download::Origin::Update && a.launcher == ytdlp)
 }
 
 /// The footer's word for a yt-dlp that gave no version.
@@ -351,6 +362,7 @@ async fn tool_versions(app: AppHandle) -> Result<ToolVersions, String> {
         Ok(ToolVersions {
             yt_dlp,
             yt_dlp_problem: problem,
+            yt_dlp_updated: runs_updated_ytdlp(&app, &tools.ytdlp),
             ffmpeg: st
                 .tools
                 .ffmpeg_version(|| pipeline::ffmpeg_version(&tools.ffmpeg)),
@@ -463,7 +475,11 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
             ));
         }
         let mut sink = |l: ActivityLine| activity(&app, None, l);
-        match cc_download::update_ytdlp(&tools.ytdlp, &mut sink) {
+        let data_dir = match app.path().app_data_dir() {
+            Ok(d) => d,
+            Err(e) => return refuse(&format!("cannot find the app data folder: {e}")),
+        };
+        match cc_download::update_ytdlp(&tools.ytdlp, &data_dir, &mut sink) {
             Ok(v) => {
                 // Video info saved by the old yt-dlp is not reused by the new one.
                 st.info_cache.clear();
@@ -491,6 +507,48 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
                 Err(msg)
             }
         }
+    })
+    .await?
+}
+
+/// "Use the bundled yt-dlp": go back from an updated copy to the build in the app.
+#[tauri::command]
+async fn use_bundled_ytdlp(app: AppHandle) -> Result<String, String> {
+    blocking(move || {
+        let st = app.state::<AppState>();
+        let refuse = |msg: &str| {
+            log_failure(&app, msg, None);
+            Err(msg.to_string())
+        };
+        let Ok(guard) = st.updating.try_lock() else {
+            return refuse("An update is running; try again when it has finished.");
+        };
+        if st.slot.is_busy() {
+            return refuse("Wait for the current job to finish.");
+        }
+        let data_dir = match app.path().app_data_dir() {
+            Ok(d) => d,
+            Err(e) => return refuse(&format!("cannot find the app data folder: {e}")),
+        };
+        let exe_dir = paths::exe_dir()?;
+        let bundle = pipeline::bundled_ytdlp_dir(&exe_dir, &resource_dir(&app, &exe_dir));
+        app_line(&app, Level::Info, "Going back to the bundled yt-dlp");
+        if let Err(e) =
+            cc_download::use_bundled_ytdlp(&bundle, &data_dir, cc_download::RunFrom::PLATFORM)
+        {
+            let msg = format!("Could not go back to the bundled yt-dlp: {e}");
+            st.tools.invalidate();
+            return refuse(&msg);
+        }
+        // Locate again: the version, the updatable flag and the path all change.
+        st.tools.invalidate();
+        st.info_cache.clear();
+        let tools = st.tools.get_or_locate(&guard, || locate_sidecars(&app))?;
+        let v = current_ytdlp_version(&app, &tools).unwrap_or_default();
+        st.update_check
+            .after_update(Some(v.clone()), tools.ytdlp_updatable);
+        app_line(&app, Level::Info, format!("yt-dlp is now the bundled {v}"));
+        Ok(v)
     })
     .await?
 }
@@ -547,6 +605,30 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
     .await?
 }
 
+/// Paths in the log and the diagnostics report: the home folder shows as `~`, and paths
+/// outside it are hidden unless they are in one of the app's own folders.
+fn set_log_folders(app: &AppHandle) {
+    let p = app.path();
+    let temp = std::env::temp_dir();
+    let mut folders: Vec<PathBuf> = [
+        paths::exe_dir().ok(),
+        p.resource_dir().ok(),
+        p.app_data_dir().ok(),
+        p.app_log_dir().ok(),
+        std::fs::canonicalize(&temp).ok(),
+        Some(temp),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // macOS: the app may show as /Applications/ClipCutter.app/Contents/MacOS; keep the
+    // whole bundle (Resources, Frameworks).
+    if let Some(b) = folders.first().and_then(|d| diag::app_bundle(d)) {
+        folders.push(b);
+    }
+    cc_core::activity::set_app_folders(folders);
+}
+
 /// The first log line of a run: app version, OS and processor.
 fn log_startup(app: &AppHandle) {
     let version = app.package_info().version.to_string();
@@ -595,6 +677,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .setup(|app| {
+            set_log_folders(app.handle());
             if let Ok(dir) = log_dir(app.handle()) {
                 let _ = app.state::<AppState>().log.set(Arc::new(LogFile::new(dir)));
             }
@@ -624,6 +707,7 @@ pub fn run() {
             tool_versions,
             check_ytdlp_update,
             update_ytdlp,
+            use_bundled_ytdlp,
             read_log,
             open_log_folder,
             diagnostics
