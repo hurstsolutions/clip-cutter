@@ -72,7 +72,20 @@ fn log_failure(app: &AppHandle, message: &str, output: Option<&str>) {
 #[serde(rename_all = "camelCase")]
 struct ToolVersions {
     yt_dlp: Option<String>,
+    /// Why `yt_dlp` is missing: "notResponding" (it timed out), "notWorking" (it ran and
+    /// failed), or none (not found).
+    yt_dlp_problem: Option<&'static str>,
     ffmpeg: Option<String>,
+}
+
+/// The footer's word for a yt-dlp that gave no version.
+fn ytdlp_problem(e: &cc_download::DlError) -> Option<&'static str> {
+    match e.base() {
+        cc_download::DlError::Timeout(_) => Some("notResponding"),
+        // "could not start yt-dlp: ..." (missing file): plain "not found".
+        cc_download::DlError::Io(m) if m.starts_with("could not start") => None,
+        _ => Some("notWorking"),
+    }
 }
 
 /// Tauri's resource folder (`Contents/Resources` on macOS, the install folder on
@@ -329,10 +342,15 @@ async fn tool_versions(app: AppHandle) -> Result<ToolVersions, String> {
     blocking(move || {
         let tools = sidecars(&app)?;
         let st = app.state::<AppState>();
+        let mut problem = None;
+        let yt_dlp = st.tools.ytdlp_version(|| {
+            cc_download::ytdlp_version(&tools.ytdlp)
+                .map_err(|e| problem = ytdlp_problem(&e))
+                .ok()
+        });
         Ok(ToolVersions {
-            yt_dlp: st
-                .tools
-                .ytdlp_version(|| cc_download::ytdlp_version(&tools.ytdlp).ok()),
+            yt_dlp,
+            yt_dlp_problem: problem,
             ffmpeg: st
                 .tools
                 .ffmpeg_version(|| pipeline::ffmpeg_version(&tools.ffmpeg)),
@@ -505,15 +523,16 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
     blocking(move || {
         let st = app.state::<AppState>();
         app_line(&app, Level::Info, "Making a diagnostics report");
-        // Never run the yt-dlp copy while it is being updated or replaced.
-        let guard = st.updating.try_lock().ok();
+        // No lock: a tool that hangs here must not make Start and Update say an update is
+        // running. Running the active copy is safe without it: a version folder is never
+        // changed once the record names it, and a folder a yt-dlp of this process runs from
+        // is never deleted (cc_download's in-use registry).
         let exe_dir = paths::exe_dir()?;
         let places = diag::Places {
             resource_dir: resource_dir(&app, &exe_dir),
             exe_dir,
             data_dir: app.path().app_data_dir().ok(),
             log_dir: log_dir(&app).ok(),
-            may_run_copy: guard.is_some(),
             update_check: st.update_check.last(),
             running_ytdlp: st.tools.cached().map(|t| (t.ytdlp, t.ytdlp_problem)),
         };
@@ -523,9 +542,7 @@ async fn diagnostics(app: AppHandle) -> Result<String, String> {
             .map(|l| l.last_lines(diag::REPORT_LOG_LINES))
             .unwrap_or_default();
         let version = app.package_info().version.to_string();
-        let report = diag::report(&places, &version, &lines);
-        drop(guard);
-        Ok(report)
+        Ok(diag::report(&places, &version, &lines))
     })
     .await?
 }
@@ -649,5 +666,24 @@ mod tests {
         assert!(!r.ok);
         assert!(ranges_for("1:00 - end", 120.0).ok);
         assert!(!ranges_for(&"1".repeat(job::MAX_RANGES_TEXT_LEN + 1), 0.0).ok);
+    }
+
+    #[test]
+    fn a_timed_out_ytdlp_is_not_responding() {
+        use cc_download::DlError;
+        let t = DlError::Timeout("yt-dlp took longer than 30 s printing its version".into());
+        assert_eq!(ytdlp_problem(&t), Some("notResponding"));
+        assert_eq!(
+            ytdlp_problem(&t.with_output("still loading")),
+            Some("notResponding")
+        );
+        assert_eq!(
+            ytdlp_problem(&DlError::Io("could not start yt-dlp: No such file".into())),
+            None
+        );
+        assert_eq!(
+            ytdlp_problem(&DlError::Ytdlp("exit code 1".into())),
+            Some("notWorking")
+        );
     }
 }

@@ -494,6 +494,12 @@ describe("yt-dlp update check", () => {
     expect(versionsText(v, failed)).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
     expect(versionsText(v, null)).toBe("yt-dlp 2026.11.01 · ffmpeg 7.1");
     expect(versionsText({ ytDlp: null, ffmpeg: null }, ok)).toBe("yt-dlp not found · ffmpeg not found");
+    expect(versionsText({ ytDlp: null, ytDlpProblem: "notResponding", ffmpeg: "7.1" }, null)).toBe(
+      "yt-dlp not responding · ffmpeg 7.1",
+    );
+    expect(versionsText({ ytDlp: null, ytDlpProblem: "notWorking", ffmpeg: "7.1" }, null)).toBe(
+      "yt-dlp not working · ffmpeg 7.1",
+    );
     // Not writable: the latest is known but an error is given.
     expect(isUpToDate({ ...ok, error: "not writable" }, "2026.11.01")).toBe(false);
     // An answer for another version (before the versions were refreshed) does not count.
