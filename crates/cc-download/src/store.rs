@@ -31,6 +31,8 @@ pub const RECORD_FILE: &str = "active.json";
 const LOCK_FILE: &str = ".lock";
 pub(crate) const TMP_PREFIX: &str = ".tmp-";
 pub(crate) const DOWNLOAD_PREFIX: &str = ".dl-";
+/// The record's temp file while it is replaced.
+const RECORD_TMP_PREFIX: &str = ".active.";
 
 /// How long the first run of a version folder may take: macOS and Windows Defender
 /// scan the ~150 new files once (15 s on an Intel Mac), later runs take about 0.5 s.
@@ -144,7 +146,7 @@ impl Record {
         use std::io::Write;
         let io = |e: std::io::Error| DlError::Io(format!("save the yt-dlp record: {e}"));
         let mut tmp = tempfile::Builder::new()
-            .prefix(".active.")
+            .prefix(RECORD_TMP_PREFIX)
             .suffix(".tmp")
             .tempfile_in(root)
             .map_err(io)?;
@@ -349,8 +351,12 @@ pub(crate) fn cleanup(root: &Path, rec: &Record) {
             || name == LOCK_FILE
             || name == rec.active.folder
             || (!rec.confirmed && rec.previous.as_ref().is_some_and(|p| p.folder == name));
-        // Another app instance may be copying or downloading into a fresh temp entry.
-        let fresh_tmp = (name.starts_with(TMP_PREFIX) || name.starts_with(DOWNLOAD_PREFIX))
+        // Another app instance may be copying, downloading or saving the record into a fresh
+        // temp entry. Older ones are what a crash or force-quit during an update or a copy
+        // left behind (the updater's only temp files: everything it writes is in this root).
+        let fresh_tmp = (name.starts_with(TMP_PREFIX)
+            || name.starts_with(DOWNLOAD_PREFIX)
+            || name.starts_with(RECORD_TMP_PREFIX))
             && e.metadata()
                 .and_then(|m| m.modified())
                 .ok()
@@ -579,6 +585,47 @@ mod tests {
         cleanup(root, &r);
         assert!(!root.join("b").exists());
         assert!(root.join("a").exists());
+    }
+
+    /// What a crash during an update or a copy leaves: removed once older than an hour (a
+    /// younger one may belong to another running ClipCutter window).
+    #[test]
+    fn cleanup_removes_stale_update_leftovers() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("a").join("_internal")).unwrap();
+        let r = Record {
+            schema: 1,
+            active: slot("a", "2026.12.12", Origin::Update),
+            previous: None,
+            confirmed: true,
+        };
+        r.write(root).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let age = |p: &Path| {
+            std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+        };
+        let stale_zip = root.join(".dl-AbCdEf.zip");
+        let stale_rec = root.join(".active.XyZ123.tmp");
+        let stale_dir = root.join(".tmp-QwErTy");
+        std::fs::write(&stale_zip, "z").unwrap();
+        std::fs::write(&stale_rec, "{").unwrap();
+        std::fs::create_dir_all(stale_dir.join("build")).unwrap();
+        for p in [&stale_zip, &stale_rec] {
+            age(p);
+        }
+        #[cfg(unix)]
+        age(&stale_dir);
+        let fresh_zip = root.join(".dl-fresh1.zip");
+        let fresh_rec = root.join(".active.fresh1.tmp");
+        std::fs::write(&fresh_zip, "z").unwrap();
+        std::fs::write(&fresh_rec, "{").unwrap();
+        cleanup(root, &r);
+        assert!(!stale_zip.exists() && !stale_rec.exists());
+        #[cfg(unix)]
+        assert!(!stale_dir.exists());
+        assert!(fresh_zip.exists() && fresh_rec.exists());
+        assert!(root.join("a").exists() && root.join(RECORD_FILE).exists());
     }
 
     #[test]

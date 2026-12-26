@@ -208,6 +208,10 @@ fn start_job(
     let (id, cancel) = state.slot.try_start()?;
     state.exit.job_started(id);
     drop(no_update);
+    // So the next start's sweep also looks in this folder if the job is cut short.
+    if let Ok(data) = app.path().app_data_dir() {
+        let _ = cc_job::recent::remember_output_dir(&data, &checked.output_dir);
+    }
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
     let info_cache = state.info_cache.clone();
@@ -267,9 +271,17 @@ fn default_dir(app: &AppHandle) -> Option<PathBuf> {
 /// files in the output folder) must be before the startup sweep removes them.
 const SWEEP_OLDER_THAN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// Remove what a crashed or killed run left behind. Runs on its own thread at startup.
+/// Remove what a crashed or killed run left behind: in the temp folder, the default output
+/// folder and the last output folders jobs wrote to. Runs on its own thread at startup.
 fn sweep_stale_files(app: &AppHandle) {
-    let output_dirs: Vec<PathBuf> = default_dir(app).into_iter().collect();
+    let mut output_dirs: Vec<PathBuf> = default_dir(app).into_iter().collect();
+    if let Ok(data) = app.path().app_data_dir() {
+        for d in cc_job::recent::recent_output_dirs(&data) {
+            if !output_dirs.contains(&d) {
+                output_dirs.push(d);
+            }
+        }
+    }
     let _ = cc_job::sweep_stale(&std::env::temp_dir(), &output_dirs, SWEEP_OLDER_THAN);
 }
 

@@ -375,6 +375,11 @@ mod tests {
             // Lower-case look-alike with its own id: macOS and Windows file names ignore
             // case, so reusing an id from above would name the same entry.
             out.join(".clipcutter-ZyX987wvu654"),
+            // Wrong length or characters (each with its own id, for the same reason).
+            out.join(".ClipCutter-Short1short"),
+            out.join(".ClipCutter-Dash1-dash1-"),
+            out.join(".ClipCutter-write-test-sev7en7"),
+            out.join(".ClipCutter-Tail1tail1ta.part.mp4.bak"),
         ];
         for o in &others {
             std::fs::write(o, b"user").unwrap();

@@ -7,5 +7,6 @@ pub mod job;
 pub mod log;
 pub mod paths;
 pub mod pipeline;
+pub mod recent;
 
 pub use disk::sweep_stale;
