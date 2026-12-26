@@ -3,7 +3,7 @@ use cc_job::pipeline;
 pub use cc_job::{job, paths};
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cc_core::activity::{elapsed_text, ActivityLine, Level, Source};
@@ -20,9 +20,12 @@ use pipeline::{Sidecars, ToolPipeline};
 use state::{ExitControl, ExitDecision, OutputDirs, ToolCache, UpdateCheck, UpdateCheckCache};
 
 mod diag;
+mod preview;
 mod state;
 
 pub const PROGRESS_EVENT: &str = "job-progress";
+/// Progress of the preview download for the "Pick on video" tab.
+pub const PREVIEW_PROGRESS_EVENT: &str = "preview-progress";
 
 /// Placeholder length for a syntax-only range check when the real length is
 /// not known yet (before the download, or when yt-dlp reports none): `end`
@@ -46,6 +49,12 @@ struct AppState {
     /// yt-dlp's JSON from `video_info` (and from a job's own look-up), so a job asks YouTube
     /// about its video once. Removed at exit.
     info_cache: Arc<cc_download::InfoCache>,
+    /// The small copy for the "Pick on video" tab (one video at a time). Removed at exit.
+    preview: Arc<cc_download::PreviewStore>,
+    /// The preview download that runs, if any: a job, an update or a look-up stops it first.
+    preview_run: Arc<preview::PreviewSlot>,
+    /// Running `video_info` look-ups; a preview does not start while one runs.
+    lookups: std::sync::atomic::AtomicUsize,
 }
 
 /// Send one activity line to the UI (`activity` event) and append it to the log file.
@@ -171,9 +180,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String> {
     let url = cc_download::validate_url(&url).map_err(|e| e.to_string())?;
     blocking(move || {
+        let st = app.state::<AppState>();
+        st.lookups.fetch_add(1, Ordering::SeqCst);
+        let _done = Lookup(&st.lookups);
+        // One yt-dlp at a time: a preview still loading (for the previous link) stops first.
+        st.preview_run.stop_and_wait(preview::STOP_WAIT);
         let tools = sidecars(&app)?;
         let never = Arc::new(AtomicBool::new(false));
-        let cache = app.state::<AppState>().info_cache.clone();
+        let cache = st.info_cache.clone();
         let mut sink = |l: ActivityLine| activity(&app, None, l);
         ToolPipeline::fetch_and_keep(&tools, Some(&cache), &url, &never, &mut sink)
             .map(|v| job::video_info_dto(&v))
@@ -185,6 +199,156 @@ async fn video_info(app: AppHandle, url: String) -> Result<VideoInfoDto, String>
             })
     })
     .await?
+}
+
+/// Counts a running look-up until dropped.
+struct Lookup<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Lookup<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewDto {
+    video_id: String,
+    /// Absolute path of the preview file; the webview plays it through the asset protocol,
+    /// whose scope holds exactly this file.
+    path: String,
+    bytes: u64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PreviewProgress {
+    video_id: String,
+    percent: f64,
+    message: String,
+}
+
+/// Let the webview play `file` (and nothing else is added): only the preview file the store
+/// recorded, checked again here.
+fn serve_preview(app: &AppHandle, file: &cc_download::PreviewFile) -> Result<PreviewDto, String> {
+    let st = app.state::<AppState>();
+    let path = st
+        .preview
+        .served(&file.path)
+        .ok_or_else(|| "The preview file is not there any more.".to_string())?;
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|e| format!("Could not open the preview: {e}"))?;
+    Ok(PreviewDto {
+        video_id: file.id.clone(),
+        path: path.to_string_lossy().into_owned(),
+        bytes: file.bytes,
+    })
+}
+
+/// Download (or reuse) the small preview for the "Pick on video" tab. Refused while a job,
+/// a yt-dlp update or a look-up runs; a job that starts stops it (the UI asks again later).
+#[tauri::command]
+async fn preview_video(app: AppHandle, url: String) -> Result<PreviewDto, String> {
+    let url = cc_download::validate_url(&url).map_err(|e| e.to_string())?;
+    blocking(move || {
+        let st = app.state::<AppState>();
+        if let Some(f) = st.preview.get(&url.id) {
+            return serve_preview(&app, &f);
+        }
+        // start_job and update_ytdlp hold this lock while they reserve their slot, so neither
+        // can start between these checks and the preview's reservation.
+        let (tools, run) = {
+            let guard = st
+                .updating
+                .try_lock()
+                .map_err(|_| "Wait for the yt-dlp update to finish.".to_string())?;
+            if st.slot.is_busy() {
+                return Err(PREVIEW_WAITS_FOR_JOB.into());
+            }
+            if st.lookups.load(Ordering::SeqCst) > 0 {
+                return Err("Wait for the video info to load.".into());
+            }
+            let tools = st.tools.get_or_locate(&guard, || locate_sidecars(&app))?;
+            (tools, st.preview_run.try_start()?)
+        };
+        let saved = st.info_cache.get(&url);
+        if let Some(c) = &saved {
+            app_line(
+                &app,
+                Level::Info,
+                format!(
+                    "Using the video info from when you loaded it ({} ago) for the preview",
+                    elapsed_text(c.age)
+                ),
+            );
+        }
+        let dir = st
+            .preview
+            .prepare()
+            .map_err(|e| format!("Could not make the preview folder: {e}"))?;
+        let id = url.id.clone();
+        let emitter = app.clone();
+        let mut on_progress = |p: cc_download::DlProgress| {
+            let _ = emitter.emit(
+                PREVIEW_PROGRESS_EVENT,
+                PreviewProgress {
+                    video_id: id.clone(),
+                    percent: f64::from(p.fraction.clamp(0.0, 1.0)) * 100.0,
+                    message: p.describe(),
+                },
+            );
+        };
+        let mut sink = |l: ActivityLine| activity(&app, None, l);
+        let r = cc_download::download_preview(
+            &tools.ytdlp,
+            &tools.ffmpeg,
+            tools.deno.as_deref(),
+            &url,
+            saved.as_ref().map(|c| c.json.as_str()),
+            saved.as_ref().and_then(|c| c.info.duration),
+            &dir,
+            cc_download::PreviewLimits::default(),
+            &run.cancel,
+            &mut on_progress,
+            &mut sink,
+        );
+        drop(run);
+        match r {
+            Ok(path) => {
+                let f = st.preview.keep(&url.id, &path).map_err(|e| e.to_string())?;
+                serve_preview(&app, &f)
+            }
+            Err(cc_download::DlError::Cancelled) => {
+                app_line(&app, Level::Info, "The preview download was stopped");
+                Err(PREVIEW_STOPPED.into())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !matches!(e, cc_download::DlError::TooBig(_)) {
+                    log_failure(&app, &msg, e.output());
+                    forget_tools_if_unstartable(&app, &msg);
+                }
+                Err(msg)
+            }
+        }
+    })
+    .await?
+}
+
+const PREVIEW_WAITS_FOR_JOB: &str = "The preview loads after Download & cut is done.";
+const PREVIEW_STOPPED: &str = "The preview download was stopped.";
+
+/// Stop a preview download and delete the preview (the link changed, or the tab was left
+/// unused for a while).
+#[tauri::command]
+async fn discard_preview(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let st = app.state::<AppState>();
+        st.preview_run.stop_and_wait(preview::STOP_WAIT);
+        st.preview.clear();
+    })
+    .await
 }
 
 /// Ranges against the video length; with an unknown length (`durationSecs`
@@ -239,10 +403,25 @@ fn start_job(
     let slot = state.slot.clone();
     let outputs = state.outputs.clone();
     let info_cache = state.info_cache.clone();
+    // A real job comes first: stop a preview download now (its thread is told at once).
+    state.preview_run.cancel();
+    let preview_run = state.preview_run.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("clipcutter-job-{id}"))
         .spawn(move || {
             let emitter = app.clone();
+            // One yt-dlp at a time: wait until the stopped preview's yt-dlp has exited.
+            if !preview_run.stop_and_wait(preview::STOP_WAIT) {
+                activity(
+                    &emitter,
+                    Some(id),
+                    ActivityLine::new(
+                        Level::Warn,
+                        Source::App,
+                        "The preview download did not stop in time; starting anyway",
+                    ),
+                );
+            }
             state::run_guarded(
                 &slot,
                 id,
@@ -455,6 +634,10 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, String> {
         };
         if st.slot.is_busy() {
             return refuse("Wait for the current job to finish before updating yt-dlp.");
+        }
+        // The preview downloads again later (from the new yt-dlp); never two yt-dlp runs.
+        if !st.preview_run.stop_and_wait(preview::STOP_WAIT) {
+            return refuse("The preview download did not stop; try the update again.");
         }
         let tools = match st.tools.get_or_locate(&guard, || locate_sidecars(&app)) {
             Ok(t) => t,
@@ -708,6 +891,8 @@ pub fn run() {
             check_ytdlp_update,
             update_ytdlp,
             use_bundled_ytdlp,
+            preview_video,
+            discard_preview,
             read_log,
             open_log_folder,
             diagnostics
@@ -728,7 +913,12 @@ pub fn run() {
                 }
             }
             // The process exits without dropping the state: remove the saved look-ups now.
-            tauri::RunEvent::Exit => app.state::<AppState>().info_cache.clear(),
+            tauri::RunEvent::Exit => {
+                let st = app.state::<AppState>();
+                st.info_cache.clear();
+                st.preview_run.cancel();
+                st.preview.clear();
+            }
             _ => {}
         });
 }

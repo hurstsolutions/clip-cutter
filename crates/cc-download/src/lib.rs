@@ -10,6 +10,7 @@ use cc_core::activity::{self, ActivityLine, Feed, Level, Sink, Source};
 mod info_cache;
 mod latest;
 mod openpgp;
+mod preview;
 mod process;
 mod store;
 mod unzip;
@@ -21,6 +22,10 @@ pub use latest::{
     MAX_RESPONSE_BYTES,
 };
 
+pub use preview::{
+    download_preview, PreviewFile, PreviewLimits, PreviewStore, PREVIEW_DIR_PREFIX, PREVIEW_FORMAT,
+    PREVIEW_MAX_BYTES, PREVIEW_MAX_DURATION, PREVIEW_TOO_BIG, PREVIEW_TOO_LONG,
+};
 pub use store::{
     active_ytdlp, bundled_dir, ensure_updatable_copy, ensure_ytdlp, launcher_in, launcher_name,
     release_asset, store_root, use_bundled_ytdlp, ActiveYtdlp, Origin, RunFrom, BUNDLE_DIR,
@@ -48,6 +53,9 @@ pub enum DlError {
     /// Asking GitHub for the latest yt-dlp failed (offline, rate-limited, a bad answer).
     #[error("{0}")]
     Network(String),
+    /// The preview is not downloaded: the video is too long or the file too large.
+    #[error("{0}")]
+    TooBig(String),
     /// `error`, with the last lines the tool printed to stderr (cleaned, at most
     /// [`activity::TAIL_LINES`]) for the details and the log.
     #[error("{error}")]

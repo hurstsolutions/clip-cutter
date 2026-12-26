@@ -132,6 +132,34 @@ case "$FAKE_MODE" in
     rm -f "$work/$id.f137.mp4" "$work/$id.f140.m4a"
     echo "CCFILE $work/$id.mp4"
     ;;
+  preview_ok)
+    echo "[info] $id: Downloading 1 format(s): 18" >&2
+    echo "CCPROG downloading 0 4000 NA NA NA 18" >&2
+    echo "CCPROG downloading 2000 4000 NA NA NA 18 1000.0 2" >&2
+    echo "CCPROG finished 4000 4000 NA NA NA 18" >&2
+    echo "fake preview" > "$work/$id.mp4"
+    echo "CCFILE $work/$id.mp4"
+    ;;
+  preview_grows)
+    : > "$work/$id.mp4.part"
+    echo "CCPROG downloading 10 NA NA NA NA 18" >&2
+    echo "CCPROG downloading 999999 NA NA NA NA 18" >&2
+    sleep_forever
+    ;;
+  preview_bigfile)
+    head -c 2000 /dev/zero > "$work/$id.mp4"
+    echo "CCFILE $work/$id.mp4"
+    ;;
+  preview_skip_size)
+    echo "[download] File is larger than max-filesize (400000000 bytes > 300000000 bytes). Aborting." >&2
+    ;;
+  preview_skip_filter)
+    echo "[download] Long video does not pass filter (duration <=? 10800), skipping .." >&2
+    ;;
+  preview_outside)
+    echo "evil" > "$FAKE_OUTSIDE"
+    echo "CCFILE $FAKE_OUTSIDE"
+    ;;
   dl_noprint)
     echo "fake mp4" > "$work/$id.mp4"
     ;;

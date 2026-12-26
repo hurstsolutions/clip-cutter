@@ -35,6 +35,10 @@ function fakeApi(over: Partial<Api> = {}) {
     readLog: vi.fn(async () => ""),
     openLogFolder: vi.fn(async () => {}),
     diagnostics: vi.fn(async () => "ClipCutter 0.1.0\nmacOS 15.2 arm64"),
+    previewVideo: vi.fn(async () => ({ videoId: "dQw4w9WgXcQ", path: "/tmp/clipcutter-preview-x/dQw4w9WgXcQ.mp4", bytes: 1000 })),
+    discardPreview: vi.fn(async () => {}),
+    previewSrc: vi.fn((p: string) => `asset://localhost/${encodeURIComponent(p)}`),
+    onPreviewProgress: vi.fn(async () => () => {}),
     ...over,
   };
   return a as unknown as Api & typeof a;
