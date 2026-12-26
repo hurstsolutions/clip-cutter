@@ -57,6 +57,8 @@ pub(crate) struct Planned {
     pub entry: Entry,
     pub parts: Vec<String>,
     pub kind: Kind,
+    // read only where file modes exist
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub exec: bool,
 }
 
@@ -350,6 +352,8 @@ pub(crate) fn unpack_file(
             }
         }
     }
+    // without unix symlinks the first link is an error, so the loop ends there
+    #[cfg_attr(not(unix), allow(clippy::never_loop))]
     for x in plan.iter().filter(|x| x.kind == Kind::Link) {
         let mut t = Vec::new();
         copy_entry(&mut f, &x.entry, MAX_LINK, &mut t)?;

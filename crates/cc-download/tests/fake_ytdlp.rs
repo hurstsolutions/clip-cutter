@@ -1248,6 +1248,11 @@ fn preview_size_cap() {
     assert_eq!(e, DlError::TooBig(PREVIEW_TOO_BIG.into()));
     assert!(t.elapsed() < Duration::from_secs(20));
     if let Some(pid) = f.grandchild_pid() {
+        // the kill can take a moment to land on a busy machine
+        let t = Instant::now();
+        while alive(pid) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!alive(pid), "the sleeping child was killed");
     }
     let dir = store.dir().unwrap();
