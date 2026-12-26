@@ -117,14 +117,17 @@ pub fn validate_plan(plan: &EditPlan, info: &MediaInfo) -> Result<(), CoreError>
         for (i, r) in ranges.iter().enumerate() {
             let len = r.end - r.start;
             let ends = clip_ends(plan, i, n);
-            let who = if plan.ranges.is_empty() {
-                "The video".to_string()
+            let (who, fix) = if plan.ranges.is_empty() {
+                ("The video".to_string(), "Make the dissolve length shorter.")
             } else {
-                clip_label(i, r)
+                (
+                    clip_label(i, r),
+                    "Make the clip longer or the dissolve length shorter.",
+                )
             };
             if ends.start && ends.end && d * 2 >= len {
                 return bad(format!(
-                    "{who} is {} long; a {} fade/dissolve on both ends needs it to be longer than {}.",
+                    "{who} is {} long; a {} fade/dissolve on both ends needs it to be longer than {}. {fix}",
                     format_secs(len),
                     format_secs(d),
                     format_secs(d * 2)
@@ -132,7 +135,7 @@ pub fn validate_plan(plan: &EditPlan, info: &MediaInfo) -> Result<(), CoreError>
             }
             if (ends.start || ends.end) && d >= len {
                 return bad(format!(
-                    "{who} is {} long; it must be longer than the {} fade/dissolve.",
+                    "{who} is {} long; it must be longer than the {} fade/dissolve. {fix}",
                     format_secs(len),
                     format_secs(d)
                 ));

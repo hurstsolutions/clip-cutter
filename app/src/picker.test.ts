@@ -497,6 +497,51 @@ describe("Pick on video tab", () => {
     expect(video().hasAttribute("src")).toBe(false);
   });
 
+  it("asks for the next preview only after the old one is deleted", async () => {
+    const OTHER = "AAAAAAAAAAA";
+    let discarded: () => void = () => {};
+    const order: string[] = [];
+    const { api } = await mount({
+      videoInfo: vi.fn(async (url: string) => ({
+        id: url.includes(OTHER) ? OTHER : ID,
+        title: "T",
+        durationSecs: DURATION,
+        thumbnail: null,
+      })),
+      previewVideo: vi.fn(async (url: string) => {
+        const id = url.includes(OTHER) ? OTHER : ID;
+        order.push(`preview ${id}`);
+        return { videoId: id, path: `/tmp/clipcutter-preview-x/${id}.mp4`, bytes: 1 };
+      }),
+      discardPreview: vi.fn(() => {
+        order.push("discard");
+        return new Promise<void>((r) => (discarded = r));
+      }),
+    });
+    await loadVideo();
+    $("tab-pick").click();
+    await settle();
+    const u = $<HTMLInputElement>("url");
+    const paste = async (v: string) => {
+      u.value = v;
+      u.dispatchEvent(new InputEvent("input", { inputType: "insertFromPaste" }));
+      await settle();
+    };
+    await paste(`https://youtu.be/${OTHER}`);
+    discarded();
+    await settle();
+    expect(order).toEqual([`preview ${ID}`, "discard", `preview ${OTHER}`]);
+    // Back to the first video: its info is known, so the preview is asked for at once,
+    // but Rust must not start it while the discard (which stops and deletes) still runs.
+    await paste(`https://youtu.be/${ID}`);
+    expect(order).toEqual([`preview ${ID}`, "discard", `preview ${OTHER}`, "discard"]);
+    discarded();
+    await settle();
+    expect(order).toEqual([`preview ${ID}`, "discard", `preview ${OTHER}`, "discard", `preview ${ID}`]);
+    expect(video().getAttribute("src")).toBe(`asset://localhost/${encodeURIComponent(`/tmp/clipcutter-preview-x/${ID}.mp4`)}`);
+    expect(api.previewVideo).toHaveBeenCalledTimes(3);
+  });
+
   it("deletes the preview a while after the tab is left", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

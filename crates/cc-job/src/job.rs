@@ -104,6 +104,34 @@ pub fn check_request(req: &JobRequest) -> Result<CheckedRequest, String> {
     })
 }
 
+/// The plan checks that need only the video's length (`length`, yt-dlp's, which may be
+/// rounded by up to [`cc_core::END_TOLERANCE`]), done leniently: the ranges are read against
+/// the longest the video can be, and anything that cannot be decided without the file (range
+/// errors, frame-exact dissolve math) is left to the checks after the download. So this fails
+/// only where the downloaded video would fail too.
+pub fn early_plan_check(req: &CheckedRequest, length: Duration) -> Result<(), JobError> {
+    if length.is_zero() {
+        return Ok(());
+    }
+    let longest = length + cc_core::END_TOLERANCE;
+    let Ok(ranges) = cc_core::parse_ranges(&req.ranges_text, Some(longest)) else {
+        return Ok(());
+    };
+    let media = MediaInfo {
+        duration: longest,
+        has_audio: true,
+        width: 0,
+        height: 0,
+        // Unknown: the frame-exact checks wait for the download.
+        fps: (0, 1),
+        sar: (1, 1),
+        full_range: false,
+        start: Duration::ZERO,
+    };
+    cc_core::validate_plan(&make_plan(req, ranges), &media)?;
+    Ok(())
+}
+
 pub fn make_plan(req: &CheckedRequest, ranges: Vec<TimeRange>) -> EditPlan {
     EditPlan {
         ranges,
@@ -426,6 +454,13 @@ pub trait Pipeline {
         Err(JobError::Failed(
             "Downloading only parts of a video is not available here.".into(),
         ))
+    }
+    /// Before anything is downloaded: the checks of the edit plan that need only the video's
+    /// length from the look-up (e.g. a clip too short for its fades), so the user does not wait
+    /// for a download to hear about them. Errors only where the downloaded video would fail
+    /// too ([`early_plan_check`]). Default: nothing is checked early.
+    fn check_plan_early(&self, _req: &CheckedRequest, _length: Duration) -> Result<(), JobError> {
+        Ok(())
     }
     fn probe(
         &self,
@@ -939,6 +974,9 @@ fn run_steps(
         Some(d) => format!("Video {} is {} long", url.canonical(), clock(d)),
         None => format!("Video {}: length unknown", url.canonical()),
     }));
+    if let Some(d) = info.duration {
+        p.check_plan_early(req, d)?;
+    }
 
     let out_full = |e: JobError| locate_disk_full(e, false, &req.output_dir);
     let temp_full = |e: JobError| locate_disk_full(e, true, &env.temp_parent);

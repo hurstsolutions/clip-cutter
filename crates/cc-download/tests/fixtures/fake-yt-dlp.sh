@@ -186,12 +186,11 @@ case "$FAKE_MODE" in
     for a in "$@"; do
       if [ "$p" = "--download-sections" ]; then
         spec="${a#\*}"; start="${spec%%-*}"
-        echo "CCFMT 137+140"
-        # stdout and stderr are read separately; a real part starts after a network round
-        # trip, so give the reader of the CCFMT line the same head start
-        sleep 0.2
+        # stdout and stderr are read separately, so ffmpeg's lines may be handled before
+        # or after the CCFMT line: half of them come first here, without any pause.
         echo "out_time_us=0" >&2
         echo "total_size=1000" >&2
+        echo "CCFMT 137+140"
         echo "out_time_us=2000000" >&2
         echo "speed=4.0x" >&2
         echo "progress=end" >&2

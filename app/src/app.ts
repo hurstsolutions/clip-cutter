@@ -341,6 +341,11 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   let preview: PreviewState | null = null;
   let previewSeq = 0;
   let previewIdle: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The last discard_preview call. Rust's discard stops whatever preview runs and deletes the
+   * folder, so the next preview is asked for only once it is done.
+   */
+  let discarding: Promise<unknown> = Promise.resolve();
 
   const picker = mountPicker(doc, {
     duration: () => state.video?.durationSecs ?? null,
@@ -621,6 +626,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     beginBusy("preview", el.pickPreviewMeta, el.pickPreviewLast, () => "yt-dlp", outsideJob);
     let failed: string | null = null;
     try {
+      await discarding;
+      if (seq !== previewSeq) return;
       const r = await api.previewVideo(url);
       if (seq !== previewSeq) return;
       if (r.videoId !== id) throw new Error("The preview is for another video.");
@@ -654,7 +661,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     if (preview) {
       preview = null;
       endBusy("preview");
-      api.discardPreview().catch(() => {});
+      discarding = api.discardPreview().catch(() => {});
     }
     picker.setSource(null);
     previewStatus("");
