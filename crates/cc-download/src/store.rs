@@ -904,7 +904,15 @@ mod tests {
         r.write(root).unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
         let age = |p: &Path| {
-            std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+            // Windows refuses to change a file's date through a read-only handle; a folder
+            // (Unix only here) cannot be opened for writing.
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .or_else(|_| std::fs::File::open(p))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
         };
         let stale_zip = root.join(".dl-AbCdEf.zip");
         let stale_rec = root.join(".active.XyZ123.tmp");

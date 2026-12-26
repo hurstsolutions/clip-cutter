@@ -735,18 +735,19 @@ fn ytdlp_version_runs_once_per_start() {
     let bundled = d.path().join("bundle");
     let data = d.path().join("data");
     fake_bundle(&bundled, &log, "2026.01.01", "aa");
+    // The copy mode (Windows, Linux); macOS runs the bundle itself, tested elsewhere.
     // A new process forgets what it read.
     let restart = || version_memo().clear();
 
     // First start: the folder is copied and run once; the version display reuses that.
-    let copy = ensure_updatable_copy(&bundled, &data).unwrap();
+    let copy = ensure_ytdlp(&bundled, &data, RunFrom::Copy).unwrap();
     assert_eq!(copy, data.join("yt-dlp/2026.01.01").join(launcher_name()));
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
     assert_eq!(runs(), 1);
 
     // Every later start: one run, and never the bundled one.
     restart();
-    assert_eq!(ensure_updatable_copy(&bundled, &data).unwrap(), copy);
+    assert_eq!(ensure_ytdlp(&bundled, &data, RunFrom::Copy).unwrap(), copy);
     assert_eq!(ytdlp_version(&copy).unwrap(), "2026.01.01");
     assert_eq!(runs(), 2);
 
@@ -754,7 +755,7 @@ fn ytdlp_version_runs_once_per_start() {
     restart();
     std::fs::remove_dir_all(&bundled).unwrap();
     fake_bundle(&bundled, &log, "2026.12.12.1", "bb");
-    let new = ensure_updatable_copy(&bundled, &data).unwrap();
+    let new = ensure_ytdlp(&bundled, &data, RunFrom::Copy).unwrap();
     assert_eq!(new, data.join("yt-dlp/2026.12.12.1").join(launcher_name()));
     assert_eq!(ytdlp_version(&new).unwrap(), "2026.12.12.1");
     assert_eq!(runs(), 3);
