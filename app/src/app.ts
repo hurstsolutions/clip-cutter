@@ -286,6 +286,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     outputs: $<HTMLUListElement>(doc, "outputs"),
     versions: $(doc, "versions"),
     update: $<HTMLButtonElement>(doc, "update"),
+    useBundled: $<HTMLButtonElement>(doc, "use-bundled"),
     updateStatus: $(doc, "update-status"),
   };
   const modeInputs = Array.from(doc.querySelectorAll<HTMLInputElement>('input[name="mode"]'));
@@ -494,6 +495,8 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
     el.start.textContent = state.queued ? "Queued…" : "Download & cut";
     el.cancel.disabled = !c.cancel;
     el.update.disabled = !c.update;
+    el.useBundled.disabled = !c.update;
+    el.useBundled.hidden = !(versions?.ytDlpUpdated ?? false) && !state.updating;
     retry.disabled = state.loading || state.running;
     el.startHint.textContent = startHint({
       lookingUp: state.lookingUp,
@@ -989,6 +992,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
 
   function renderVersions() {
     if (versions) el.versions.textContent = versionsText(versions, updateCheck);
+    el.useBundled.hidden = !(versions?.ytDlpUpdated ?? false) && !state.updating;
   }
 
   async function refreshVersions() {
@@ -1051,6 +1055,28 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
       el.updateStatus.textContent = `Update failed: ${errorText(e)}`;
       el.updateStatus.classList.add("error");
       updateErr.show(lines);
+    } finally {
+      state.updating = false;
+      render();
+      runWaitingCheck();
+    }
+  }
+
+  /** "Use the bundled yt-dlp": drop the updated copy (shown only while one runs). */
+  async function useBundledYtdlp() {
+    state.updating = true;
+    el.updateStatus.textContent = "Going back to the bundled yt-dlp…";
+    el.updateStatus.classList.remove("error");
+    updateErr.hide();
+    render();
+    try {
+      const v = await api.useBundledYtdlp();
+      el.updateStatus.textContent = `yt-dlp is now the bundled ${v}.`;
+      await refreshVersions();
+      checkWanted = true;
+    } catch (e) {
+      el.updateStatus.textContent = `Could not go back to the bundled yt-dlp: ${errorText(e)}`;
+      el.updateStatus.classList.add("error");
     } finally {
       state.updating = false;
       render();
@@ -1125,6 +1151,7 @@ export async function mountApp(doc: Document, api: Api, opts: MountOptions = {})
   });
   el.cancel.addEventListener("click", () => void cancelJob());
   el.update.addEventListener("click", () => void updateYtdlp());
+  el.useBundled.addEventListener("click", () => void useBundledYtdlp());
   el.showDebug.addEventListener("change", renderActivity);
   try {
     el.activity.open = doc.defaultView?.localStorage.getItem(ACTIVITY_OPEN_KEY) === "1";

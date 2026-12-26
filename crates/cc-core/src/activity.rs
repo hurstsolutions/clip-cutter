@@ -119,9 +119,120 @@ pub fn home_dir() -> Option<String> {
     .clone()
 }
 
-/// [`clean_text_with`] with the real home folder.
+/// The app's own folders (install, resources, app data, logs, temp), whose paths stay in the
+/// log. Unset (tests, cc-cli): no path is hidden.
+static APP_FOLDERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// From now on, [`clean_text`] hides absolute paths outside the home folder and outside
+/// `folders` (see [`hide_foreign_paths`]). Only the first call counts.
+pub fn set_app_folders(folders: impl IntoIterator<Item = std::path::PathBuf>) {
+    let home = home_dir();
+    let list = folders
+        .into_iter()
+        .map(|f| {
+            let s = f.to_string_lossy();
+            let s = s.trim_end_matches(['/', '\\']);
+            match home.as_deref() {
+                Some(h) => replace_home(s, h),
+                None => s.to_string(),
+            }
+        })
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+    let _ = APP_FOLDERS.set(list);
+}
+
+/// [`clean_text_with`] with the real home folder, and paths outside it and outside the app's
+/// folders hidden once [`set_app_folders`] was called.
 pub fn clean_text(raw: &str) -> String {
-    clean_text_with(raw, home_dir().as_deref())
+    let s = clean_text_with(raw, home_dir().as_deref());
+    match APP_FOLDERS.get() {
+        Some(f) => cap_chars(&hide_foreign_paths(&s, f), MAX_TEXT_CHARS),
+        None => s,
+    }
+}
+
+const HIDDEN_PATH: &str = "<path>";
+
+/// Where a path may start: the line start, after a space, a quote, `(`, `[` or `=`.
+fn path_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '='))
+}
+
+/// Length of an absolute path starting at the start of `s`, if one does: `/x...`,
+/// `C:\...` / `C:/...`, or `\\server...`.
+fn abs_path_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let is_abs = (b.len() >= 2 && b[0] == b'/' && !b[1].is_ascii_whitespace() && b[1] != b'/')
+        || (b.len() >= 4
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/')
+            && !b[3].is_ascii_whitespace())
+        || (b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2].is_ascii_alphanumeric());
+    if !is_abs {
+        return None;
+    }
+    let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';');
+    let mut end = s.find(stop).unwrap_or(s.len());
+    // A name with spaces: later words that still contain a separator belong to it
+    // ("/Volumes/My Drive/a.mp4").
+    loop {
+        let rest = &s[end..];
+        let word_start = rest.len() - rest.trim_start_matches(' ').len();
+        if word_start == 0 || word_start == rest.len() {
+            break;
+        }
+        let word = &rest[word_start..];
+        let wlen = word.find(stop).unwrap_or(word.len());
+        if !word[..wlen].contains(['/', '\\']) || abs_path_len(&word[..wlen]).is_some() {
+            break;
+        }
+        end += word_start + wlen;
+    }
+    Some(end)
+}
+
+/// Absolute paths outside the home folder (already shown as `~`) and outside `allowed`
+/// become `<path>`: the names of other drives and shared folders stay out of the log. A path
+/// is kept when it is one of `allowed` or inside one (on a separator boundary; any letter
+/// case for Windows-style paths).
+pub fn hide_foreign_paths(s: &str, allowed: &[String]) -> String {
+    let inside = |p: &str| {
+        allowed.iter().any(|a| {
+            let windows = a.contains('\\') || a.as_bytes().get(1) == Some(&b':');
+            let head = p.get(..a.len());
+            let same = match head {
+                Some(h) if windows => h.eq_ignore_ascii_case(a),
+                Some(h) => h == a,
+                None => false,
+            };
+            same && p[a.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '/' || c == '\\')
+        })
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if path_boundary(prev) {
+            if let Some(n) = abs_path_len(rest) {
+                let p = &rest[..n];
+                out.push_str(if inside(p) { p } else { HIDDEN_PATH });
+                prev = p.chars().next_back();
+                i += n;
+                continue;
+            }
+        }
+        let c = rest.chars().next().expect("not at the end");
+        out.push(c);
+        prev = Some(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// One line of text made safe for the activity log and the log file: ANSI escape codes and
@@ -130,6 +241,7 @@ pub fn clean_text(raw: &str) -> String {
 /// trimmed and cut to [`MAX_TEXT_CHARS`]. Cleaning a cleaned line changes nothing.
 pub fn clean_text_with(raw: &str, home: Option<&str>) -> String {
     let s = strip_controls(raw);
+    let s = hide_proxy_map(&s);
     let s = hide_secrets(&s);
     let s = replace_urls(&s);
     let s = match home {
@@ -196,6 +308,23 @@ fn strip_controls(s: &str) -> String {
         }
     }
     out
+}
+
+/// yt-dlp's `-v` prints `[debug] Proxy map: {...}` with the system's proxies and no-proxy
+/// host list (company host names): the value is hidden.
+fn hide_proxy_map(s: &str) -> String {
+    const KEY: &str = "Proxy map:";
+    match s.find(KEY) {
+        Some(p) if !s[p + KEY.len()..].trim_start().starts_with(HIDDEN) => {
+            let rest = s[p + KEY.len()..].trim();
+            if rest.is_empty() || rest == "{}" {
+                s.to_string()
+            } else {
+                format!("{} {HIDDEN}", &s[..p + KEY.len()])
+            }
+        }
+        _ => s.to_string(),
+    }
 }
 
 /// Words after which the rest of the line is a secret value.
@@ -583,6 +712,69 @@ mod tests {
             clean_text_with(r"c:\users\ann\x and C:/Users/Ann/y", Some(r"C:\Users\Ann")),
             r"~\x and ~/y"
         );
+    }
+
+    #[test]
+    fn proxy_map_is_hidden() {
+        assert_eq!(
+            c("[debug] Proxy map: {'http': 'http://proxy.corp:8080', 'no': 'intranet.corp,10.0.0.0/8'}"),
+            "[debug] Proxy map: [hidden]"
+        );
+        assert_eq!(c("[debug] Proxy map: {}"), "[debug] Proxy map: {}");
+        let once = c("[debug] Proxy map: {'no': 'a.corp'}");
+        assert_eq!(c(&once), once, "idempotent");
+    }
+
+    #[test]
+    fn paths_outside_home_and_app_folders_are_hidden() {
+        let allowed = [
+            "/Applications/ClipCutter.app/Contents".to_string(),
+            "/var/folders/xy/T".to_string(),
+            r"C:\Program Files\ClipCutter".to_string(),
+        ];
+        let h = |s: &str| hide_foreign_paths(s, &allowed);
+        assert_eq!(
+            h("[download] Destination: /Volumes/Client X/Secret project/a.mp4"),
+            "[download] Destination: <path>"
+        );
+        assert_eq!(
+            h("Saved '/Volumes/Backup/b.mp4' and ~/Movies/c.mp4"),
+            "Saved '<path>' and ~/Movies/c.mp4"
+        );
+        assert_eq!(
+            h("ffmpeg: /Applications/ClipCutter.app/Contents/MacOS/ffmpeg -> 7.1"),
+            "ffmpeg: /Applications/ClipCutter.app/Contents/MacOS/ffmpeg -> 7.1"
+        );
+        // A look-alike prefix is not the app's folder.
+        assert_eq!(h("/Applications/ClipCutter.app/ContentsX/y"), "<path>");
+        assert_eq!(
+            h("work in /var/folders/xy/T/clipcutter-abc"),
+            "work in /var/folders/xy/T/clipcutter-abc"
+        );
+        assert_eq!(
+            h(r"run c:\program files\clipcutter\yt-dlp.exe and D:\Clients\x.mp4"),
+            r"run c:\program files\clipcutter\yt-dlp.exe and <path>"
+        );
+        assert_eq!(h(r"share \\server\videos\a.mp4 ok"), "share <path> ok");
+        assert_eq!(
+            h("--ffmpeg-location=/opt/ff/ffmpeg"),
+            "--ffmpeg-location=<path>"
+        );
+        // Not paths.
+        for s in [
+            "3.1 MB/s",
+            "clip 1/2",
+            "a / b",
+            "and/or",
+            "<url> done",
+            "x // y",
+            "http:/ nope",
+        ] {
+            assert_eq!(h(s), s);
+        }
+        let once = h("Destination: /Volumes/A B/c.mp4 done");
+        assert_eq!(once, "Destination: <path> done");
+        assert_eq!(h(&once), once, "idempotent");
     }
 
     #[test]

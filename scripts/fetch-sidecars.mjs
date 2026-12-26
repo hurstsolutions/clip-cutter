@@ -4,6 +4,10 @@
 //
 //   app/src-tauri/binaries/<name>-<triple>[.exe]
 //
+// (on Linux `clipcutter-<name>-<triple>`: the .deb installs externalBin files into /usr/bin,
+// where a plain `ffmpeg` would clash with the distribution's package; see
+// app/src-tauri/tauri.linux.conf.json)
+//
 // and yt-dlp, the unpacked ("onedir") PyInstaller build (a launcher plus `_internal/`),
 // as a folder that tauri.conf.json bundles as a resource:
 //
@@ -115,6 +119,11 @@ function hostTriple() {
 
 function exeSuffix(triple) {
   return triple.includes('windows') ? '.exe' : '';
+}
+
+/** The externalBin base name for `tool` on `triple`: `clipcutter-ffmpeg` on Linux, else `ffmpeg`. */
+export function binName(tool, triple) {
+  return triple.includes('linux') ? `clipcutter-${tool}` : tool;
 }
 
 function validateLock(lock) {
@@ -507,7 +516,9 @@ async function main() {
     console.log(`${triple}:`);
     for (const tool of TOOLS.filter((t) => t !== 'yt-dlp')) {
       const keys = [].concat(lock.targets[triple][tool]);
-      const dest = path.join(opts.out, `${tool}-${triple}${exeSuffix(triple)}`);
+      const dest = path.join(opts.out, `${binName(tool, triple)}-${triple}${exeSuffix(triple)}`);
+      // The unprefixed name of earlier builds (Linux) would only confuse.
+      if (binName(tool, triple) !== tool) await fs.rm(path.join(opts.out, `${tool}-${triple}`), { force: true });
       if (keys.length === 1) {
         await install(await get(tool, keys[0]), dest);
       } else {

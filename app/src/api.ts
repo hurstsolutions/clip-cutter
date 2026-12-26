@@ -28,6 +28,8 @@ export const api = {
   /** Is a newer yt-dlp out? Rust asks GitHub at most every 6 hours. */
   checkYtdlpUpdate: () => invoke<UpdateCheck>("check_ytdlp_update"),
   updateYtdlp: () => invoke<string>("update_ytdlp"),
+  /** Go back from an updated yt-dlp to the one in the app; returns its version. */
+  useBundledYtdlp: () => invoke<string>("use_bundled_ytdlp"),
   onProgress: (cb: (ev: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("job-progress", (e) => cb(e.payload)),
   onActivity: (cb: (ev: ActivityEvent) => void): Promise<UnlistenFn> =>

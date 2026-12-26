@@ -27,8 +27,9 @@ pub use preview::{
     PREVIEW_MAX_BYTES, PREVIEW_MAX_DURATION, PREVIEW_TOO_BIG, PREVIEW_TOO_LONG,
 };
 pub use store::{
-    active_ytdlp, bundled_dir, ensure_updatable_copy, launcher_in, launcher_name, release_asset,
-    store_root, ActiveYtdlp, Origin, BUNDLE_DIR, FIRST_RUN_TIMEOUT, STORE_DIR,
+    active_ytdlp, bundled_dir, ensure_updatable_copy, ensure_ytdlp, launcher_in, launcher_name,
+    release_asset, store_root, use_bundled_ytdlp, ActiveYtdlp, Origin, RunFrom, BUNDLE_DIR,
+    FIRST_RUN_TIMEOUT, STORE_DIR,
 };
 pub use update::{active_launcher, update_ytdlp, ASSET_HOSTS, MAX_ZIP_BYTES};
 

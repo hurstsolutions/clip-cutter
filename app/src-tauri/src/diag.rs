@@ -227,8 +227,6 @@ pub struct Places {
     pub resource_dir: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
-    /// Whether the yt-dlp copy may be run now (not while it is being updated or replaced).
-    pub may_run_copy: bool,
     /// The last "is a newer yt-dlp out?" check, if any.
     pub update_check: Option<crate::state::UpdateCheck>,
     /// The yt-dlp the app runs now and, if it is the bundled one, why (`None`: the tools
@@ -316,8 +314,7 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
     let run =
         |p: &Path, arg: &'static str| p.is_file().then(|| version_check(p, arg, VERSION_WAIT));
     let (c_copy, c_bundled, c_ffmpeg, c_ffprobe, c_deno, os, cpu) = std::thread::scope(|s| {
-        let copy_run = copy.as_deref().filter(|_| places.may_run_copy);
-        let h1 = s.spawn(move || copy_run.and_then(|p| run(p, "--version")));
+        let h1 = s.spawn(|| copy.as_deref().and_then(|p| run(p, "--version")));
         let h2 = s.spawn(|| run(&bundled, "--version"));
         let h3 = s.spawn(|| run(&ffmpeg, "-version"));
         let h4 = s.spawn(|| run(&ffprobe, "-version"));
@@ -360,13 +357,8 @@ pub fn report(places: &Places, app_version: &str, log_lines: &[String]) -> Strin
     }
     out.push(String::new());
     out.push("Tools (time to answer --version):".into());
-    let copy_note = if places.may_run_copy {
-        "no app data folder"
-    } else {
-        "skipped: yt-dlp is being updated or prepared right now"
-    };
     match &copy {
-        Some(c) => out.push(check_line("yt-dlp (active)", c, c_copy.as_ref(), copy_note)),
+        Some(c) => out.push(check_line("yt-dlp (active)", c, c_copy.as_ref(), "")),
         None => out.push("  yt-dlp (active): no version folder yet".into()),
     }
     out.push(check_line(
@@ -519,7 +511,7 @@ mod tests {
             r#"{"version":"2026.12.12","sha256":"aa"}"#,
         )
         .unwrap();
-        cc_download::ensure_updatable_copy(&bundle, &data).unwrap();
+        cc_download::ensure_ytdlp(&bundle, &data, cc_download::RunFrom::Copy).unwrap();
         tool(&exe_dir.join("ffmpeg"), "ffmpeg version 7.1");
         std::fs::write(
             exe_dir.join("ffprobe"),
@@ -540,7 +532,6 @@ mod tests {
                 resource_dir: res.clone(),
                 data_dir: Some(data.clone()),
                 log_dir: None,
-                may_run_copy: true,
                 update_check: None,
                 running_ytdlp: None,
             },
@@ -583,7 +574,6 @@ mod tests {
                 resource_dir: res,
                 data_dir: Some(data),
                 log_dir: None,
-                may_run_copy: false,
                 update_check: Some(crate::state::UpdateCheck {
                     current: Some("2026.11.01".into()),
                     latest: Some("2026.12.12".into()),
@@ -599,7 +589,6 @@ mod tests {
             "0.1.0",
             &[],
         );
-        assert!(r.contains("not run (skipped"), "{r}");
         assert!(
             r.contains("yt-dlp-onedir/yt-dlp_")
                 && r.contains(

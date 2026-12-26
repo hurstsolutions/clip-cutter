@@ -571,6 +571,10 @@ export interface UpdateCheck {
 
 export interface ToolVersions {
   ytDlp: string | null;
+  /** Why `ytDlp` is null: it timed out, or ran and failed; missing: not found. */
+  ytDlpProblem?: "notResponding" | "notWorking" | null;
+  /** The app runs a yt-dlp from "Update yt-dlp" (not the one in the app). */
+  ytDlpUpdated?: boolean;
   ffmpeg: string | null;
 }
 
@@ -604,5 +608,7 @@ export function isUpToDate(check: UpdateCheck | null, shownVersion: string | nul
 /** "yt-dlp 2026.12.12 · up to date · ffmpeg 7.1". */
 export function versionsText(v: ToolVersions, check: UpdateCheck | null): string {
   const upToDate = isUpToDate(check, v.ytDlp) ? " · up to date" : "";
-  return `yt-dlp ${v.ytDlp ?? "not found"}${upToDate} · ffmpeg ${v.ffmpeg ?? "not found"}`;
+  const missing =
+    v.ytDlpProblem === "notResponding" ? "not responding" : v.ytDlpProblem === "notWorking" ? "not working" : "not found";
+  return `yt-dlp ${v.ytDlp ?? missing}${upToDate} · ffmpeg ${v.ffmpeg ?? "not found"}`;
 }

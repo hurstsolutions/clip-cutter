@@ -21,7 +21,7 @@ scripts/dev-sidecars.sh        # links ffmpeg, ffprobe, yt-dlp, deno into src-ta
 npx tauri dev                  # or: cargo tauri dev
 ```
 
-`dev-sidecars.sh` names the tools `binaries/<name>-<target-triple>` as Tauri's
+`dev-sidecars.sh` names the tools `binaries/<name>-<target-triple>` (on Linux `binaries/clipcutter-<name>-<target-triple>`, see `src-tauri/tauri.linux.conf.json`) as Tauri's
 `externalBin` expects (the folder is gitignored; CI fetches pinned release
 binaries instead). If `yt-dlp` or `deno` is not on PATH it writes a stub that
 fails when run, so the app still builds. Use `--copy` to copy instead of link.

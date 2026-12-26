@@ -195,28 +195,35 @@ fn mb(n: u64) -> String {
     format!("{:.1} MB", n as f64 / 1_000_000.0)
 }
 
-/// The store root and record for the launcher the app runs.
-fn store_of(ytdlp_copy: &Path) -> Result<(std::path::PathBuf, Record), DlError> {
+/// The store root and record for the launcher the app runs: a version folder named by the
+/// record, or (macOS, no record) the bundled launcher itself.
+fn store_of(
+    ytdlp: &Path,
+    data_dir: &Path,
+) -> Result<(std::path::PathBuf, Option<Record>), DlError> {
     let not = || {
         DlError::Io(
             "yt-dlp can only be updated in the app data folder (it runs the bundled copy)".into(),
         )
     };
-    let root = ytdlp_copy.parent().and_then(Path::parent).ok_or_else(not)?;
-    let rec = Record::read(root).ok_or_else(not)?;
-    if rec.launcher(root) != ytdlp_copy {
-        return Err(not());
+    let root = store::store_root(data_dir);
+    match Record::read(&root) {
+        Some(rec) if rec.launcher(&root) == ytdlp => Ok((root, Some(rec))),
+        None if !ytdlp.starts_with(&root) && ytdlp.is_file() => Ok((root, None)),
+        _ => Err(not()),
     }
-    Ok((root.to_path_buf(), rec))
 }
 
 /// Install the latest yt-dlp release next to the active one and switch to it. Returns the
 /// version now active (the current one when nothing newer is out). Every step goes to
 /// `activity`, whether it works or not.
-pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError> {
+///
+/// `ytdlp` is the launcher the app runs: the active version folder's, or on macOS (no
+/// update installed yet) the bundled one; `data_dir` is the app data folder.
+pub fn update_ytdlp(ytdlp: &Path, data_dir: &Path, activity: Sink) -> Result<String, DlError> {
     let key = openpgp::ytdlp_signing_key().map_err(net)?;
     let mut feed = Feed::unlimited(activity);
-    let r = update_with(ytdlp_copy, &GitHub, &key, &YTDLP_ZIP_LIMITS, &mut feed);
+    let r = update_with(ytdlp, data_dir, &GitHub, &key, &YTDLP_ZIP_LIMITS, &mut feed);
     if let Err(e) = &r {
         feed.app(format!("yt-dlp was not updated: {e}"));
     }
@@ -224,14 +231,19 @@ pub fn update_ytdlp(ytdlp_copy: &Path, activity: Sink) -> Result<String, DlError
 }
 
 pub(crate) fn update_with(
-    ytdlp_copy: &Path,
+    ytdlp: &Path,
+    data_dir: &Path,
     src: &dyn ReleaseSource,
     key: &PublicKey,
     limits: &ZipLimits,
     feed: &mut Feed,
 ) -> Result<String, DlError> {
-    let (root, rec) = store_of(ytdlp_copy)?;
-    let current = rec.active.version.clone();
+    let (root, rec) = store_of(ytdlp, data_dir)?;
+    std::fs::create_dir_all(&root).map_err(|e| DlError::Io(format!("yt-dlp update: {e}")))?;
+    let current = match &rec {
+        Some(r) => r.active.version.clone(),
+        None => crate::ytdlp_version(ytdlp).unwrap_or_default(),
+    };
     feed.app(format!(
         "Updating yt-dlp (you have {}; download from GitHub, gives up after {} s)",
         if current.is_empty() {
@@ -319,7 +331,8 @@ pub(crate) fn update_with(
     // ClipCutter window switched it to another folder meanwhile (confirming it is fine),
     // writing ours would drop that folder from the record and let cleanup delete the
     // folder that window runs from.
-    if Record::read(&root).map(|r| r.active.folder).as_ref() != Some(&rec.active.folder) {
+    if Record::read(&root).map(|r| r.active.folder) != rec.as_ref().map(|r| r.active.folder.clone())
+    {
         return Err(DlError::Io(
             "yt-dlp was changed by another ClipCutter window while this update downloaded; \
              restart ClipCutter and try again"
@@ -345,7 +358,18 @@ pub(crate) fn update_with(
         }
     };
 
-    // 5. Switch. The old folder stays until the new one has run again (next start).
+    // The files as installed (after the first run, so anything that run wrote is
+    // included); checked before every later run.
+    let files = match store::hash_files(&dir) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = crate::remove_dir_all_retry(&dir);
+            return Err(io(e));
+        }
+    };
+
+    // 5. Switch. The old folder stays until the new one has run again (next start); on
+    // macOS running the bundle itself there is no old folder.
     let new = Record {
         schema: 1,
         active: Slot {
@@ -353,15 +377,17 @@ pub(crate) fn update_with(
             version: v.clone(),
             origin: Origin::Update,
             bundle_id: None,
+            files: Some(files.clone()),
         },
-        previous: Some(rec.active),
+        previous: rec.map(|r| r.active),
         confirmed: false,
     };
     if let Err(e) = new.write(&root) {
         let _ = crate::remove_dir_all_retry(&dir);
         return Err(e);
     }
-    store::cleanup(&root, &new);
+    crate::process::expect_files(&dir, files);
+    store::cleanup(&root, Some(&new));
     feed.app(format!("yt-dlp is now version {v}"));
     Ok(v)
 }
@@ -435,6 +461,11 @@ mod tests {
         }
     }
 
+    /// The app data folder of a launcher in `<data>/yt-dlp/<version>/`.
+    fn data_of(copy: &Path) -> &Path {
+        copy.ancestors().nth(3).unwrap()
+    }
+
     /// A store with one active bundle folder whose launcher says `version`.
     fn store(version: &str) -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -452,6 +483,7 @@ mod tests {
                 version: version.into(),
                 origin: Origin::Bundle,
                 bundle_id: Some("sha256:aa".into()),
+                files: None,
             },
             previous: None,
             confirmed: true,
@@ -466,7 +498,14 @@ mod tests {
         let r = {
             let mut sink = |l: ActivityLine| lines.push(l.text);
             let mut feed = Feed::unlimited(&mut sink);
-            update_with(copy, src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+            update_with(
+                copy,
+                data_of(copy),
+                src,
+                &test_key(),
+                &YTDLP_ZIP_LIMITS,
+                &mut feed,
+            )
         };
         (r, lines)
     }
@@ -522,6 +561,54 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("is up to date")));
     }
 
+    /// macOS with no update yet: the app runs the bundled launcher and there is no record.
+    /// The update installs a version folder with its file hashes and no previous folder.
+    #[test]
+    fn updates_from_the_bundle_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let bundle = d.path().join("res").join(store::BUNDLE_DIR);
+        std::fs::create_dir_all(&bundle).unwrap();
+        let l = launcher_in(&bundle);
+        std::fs::write(&l, "#!/bin/sh\necho 2026.12.12\n").unwrap();
+        std::fs::set_permissions(&l, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = Fixture::new("good");
+        let mut lines = Vec::new();
+        let r = {
+            let mut sink = |l: ActivityLine| lines.push(l.text);
+            let mut feed = Feed::unlimited(&mut sink);
+            update_with(&l, &data, &src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+        };
+        assert_eq!(r.unwrap(), "2027.01.05", "{lines:#?}");
+        let root = store::store_root(&data);
+        let rec = Record::read(&root).unwrap();
+        assert_eq!(rec.active.origin, Origin::Update);
+        assert!(rec.previous.is_none());
+        let files = rec.active.files.clone().unwrap();
+        assert!(files.contains_key(store::launcher_name()), "{files:?}");
+        assert_eq!(store::check_files(&root.join("2027.01.05"), &files), Ok(()));
+        // A launcher that is neither the bundle nor the record's is refused.
+        let other = d.path().join("elsewhere").join("x");
+        let (r, _) = {
+            let mut lines = Vec::new();
+            let mut sink = |l: ActivityLine| lines.push(l.text);
+            let mut feed = Feed::unlimited(&mut sink);
+            (
+                update_with(
+                    &other,
+                    &data,
+                    &src,
+                    &test_key(),
+                    &YTDLP_ZIP_LIMITS,
+                    &mut feed,
+                ),
+                (),
+            )
+        };
+        assert!(r.is_err());
+    }
+
     fn assert_unchanged(d: &tempfile::TempDir, before: &Record) {
         let root = d.path().join("yt-dlp");
         assert_eq!(&Record::read(&root).unwrap(), before);
@@ -562,6 +649,7 @@ mod tests {
             let real = openpgp::ytdlp_signing_key().unwrap();
             update_with(
                 &copy,
+                data_of(&copy),
                 &Fixture::new("good"),
                 &real,
                 &YTDLP_ZIP_LIMITS,
@@ -615,7 +703,14 @@ mod tests {
         let r = {
             let mut sink = |l: ActivityLine| lines.push(l.text);
             let mut feed = Feed::unlimited(&mut sink);
-            update_with(&copy, &src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+            update_with(
+                &copy,
+                data_of(&copy),
+                &src,
+                &test_key(),
+                &YTDLP_ZIP_LIMITS,
+                &mut feed,
+            )
         };
         assert_eq!(r.unwrap(), "2027.01.05", "{lines:#?}");
     }
@@ -648,7 +743,14 @@ mod tests {
         let r = {
             let mut sink = |l: ActivityLine| lines.push(l.text);
             let mut feed = Feed::unlimited(&mut sink);
-            update_with(&copy, &src, &test_key(), &YTDLP_ZIP_LIMITS, &mut feed)
+            update_with(
+                &copy,
+                data_of(&copy),
+                &src,
+                &test_key(),
+                &YTDLP_ZIP_LIMITS,
+                &mut feed,
+            )
         };
         assert!(r
             .unwrap_err()
@@ -802,7 +904,14 @@ mod tests {
             let mut sink = |l: ActivityLine| lines.push(l.text);
             let mut feed = Feed::unlimited(&mut sink);
             let key = openpgp::ytdlp_signing_key().unwrap();
-            update_with(&copy, &Pinned, &key, &YTDLP_ZIP_LIMITS, &mut feed)
+            update_with(
+                &copy,
+                data_of(&copy),
+                &Pinned,
+                &key,
+                &YTDLP_ZIP_LIMITS,
+                &mut feed,
+            )
         };
         assert_eq!(r.unwrap(), "2026.12.12", "{lines:#?}");
         eprintln!("{lines:#?}");

@@ -7,8 +7,12 @@
 //! - Windows: every child is put in one job object per app process with
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Its handle is never closed, so the system closes it
 //!   when the app process ends, however it ends, and kills everything in the job. Children
-//!   are added right after they start; a grandchild started before that (yt-dlp's
-//!   bootloader needs far longer to unpack and start its child) would not be in the job.
+//!   are started with `CREATE_SUSPENDED`, assigned to the job, and only then resumed, so not
+//!   even a grandchild can start outside the job. std gives no handle to the child's main
+//!   thread, so it is found by listing the threads of the new process (Toolhelp32 snapshot;
+//!   a suspended new process has only its initial thread) and resumed with `ResumeThread`.
+//!   If that fails the child is killed and the spawn fails, so a child never stays
+//!   suspended.
 //! - macOS has no equivalent: ffmpeg does not stop on stdin EOF (checked with 7.1: it only
 //!   reads keys from stdin) and ignores a broken progress pipe. An orphan runs until its
 //!   current pass ends (no further pass is started) and the startup sweep removes the files
@@ -49,33 +53,49 @@ pub fn die_with_parent(cmd: &mut Command) {
 }
 
 /// Spawn `cmd` (set up with [`die_with_parent`]) and, on Windows, put the child in the app's
-/// kill-on-close job object.
+/// kill-on-close job object before it runs.
+///
+/// On Windows this sets the creation flags to `CREATE_NO_WINDOW | CREATE_SUSPENDED`
+/// (replacing flags set before; every child of the app wants no console window).
 pub fn spawn(cmd: &mut Command) -> io::Result<Child> {
-    let child = cmd.spawn()?;
-    adopt(&child);
-    Ok(child)
-}
-
-/// Put a running child in the app's kill-on-close job object (Windows; elsewhere nothing).
-pub fn adopt(child: &Child) {
     #[cfg(windows)]
-    windows_job::assign(child);
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_job::CREATE_NO_WINDOW | windows_job::CREATE_SUSPENDED);
+        let mut child = cmd.spawn()?;
+        windows_job::assign(&child);
+        if let Err(e) = windows_job::resume(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok(child)
+    }
     #[cfg(not(windows))]
-    let _ = child;
+    cmd.spawn()
 }
 
 #[cfg(windows)]
 mod windows_job {
+    use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub(super) const CREATE_SUSPENDED: u32 =
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
     /// The job's handle (as an integer: raw handles are not `Sync`), or 0 if none could be
     /// made. Created once and never closed: it closes when the process ends.
@@ -98,7 +118,7 @@ mod windows_job {
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
                 if ok == 0 {
-                    windows_sys::Win32::Foundation::CloseHandle(job);
+                    CloseHandle(job);
                     return 0;
                 }
                 job as usize
@@ -117,6 +137,46 @@ mod windows_job {
         unsafe {
             AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
         }
+    }
+
+    /// Resume every thread of `child`, which was started suspended (it has only its initial
+    /// thread; resuming a thread that is not suspended does nothing). Error if none could be
+    /// resumed.
+    pub(super) fn resume(child: &Child) -> io::Result<()> {
+        let pid = child.id();
+        let mut resumed = 0u32;
+        // SAFETY: plain Win32 calls; the snapshot and thread handles are closed on every path,
+        // the entry struct is initialised with its size as Thread32First requires.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut more = Thread32First(snap, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        if ResumeThread(thread) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+        }
+        if resumed == 0 {
+            return Err(io::Error::other(
+                "could not start the program's main thread (it was created suspended)",
+            ));
+        }
+        Ok(())
     }
 }
 

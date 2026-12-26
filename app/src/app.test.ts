@@ -28,6 +28,7 @@ function fakeApi(over: Partial<Api> = {}) {
     revealOutput: vi.fn(async () => {}),
     toolVersions: vi.fn(async () => ({ ytDlp: "2026.11.01", ffmpeg: "7.1" })),
     updateYtdlp: vi.fn(async () => "2026.12.01"),
+    useBundledYtdlp: vi.fn(async () => "2026.11.01"),
     checkYtdlpUpdate: vi.fn(async (): Promise<UpdateCheck> => upToDate),
     onProgress: vi.fn(async () => () => {}),
     onActivity: vi.fn(async () => () => {}),
@@ -306,6 +307,31 @@ describe("app", () => {
     expect(api.checkYtdlpUpdate).toHaveBeenCalledTimes(2);
     expect($("update").hidden).toBe(true);
     expect($("versions").textContent).toBe("yt-dlp 2026.12.01 · up to date · ffmpeg 7.1");
+  });
+
+  it("goes back to the bundled yt-dlp from an update", async () => {
+    const api = fakeApi({
+      toolVersions: vi.fn(async () => ({ ytDlp: "2026.12.01", ytDlpUpdated: true, ffmpeg: "7.1" })),
+    });
+    await mountApp(document, api, { debounceMs: 0 });
+    await flush();
+    expect($("use-bundled").hidden).toBe(false);
+    vi.mocked(api.toolVersions).mockImplementation(async () => ({ ytDlp: "2026.11.01", ytDlpUpdated: false, ffmpeg: "7.1" }));
+    $("use-bundled").click();
+    await flush();
+    await flush();
+    await flush();
+    expect(api.useBundledYtdlp).toHaveBeenCalledTimes(1);
+    expect($("update-status").textContent).toBe("yt-dlp is now the bundled 2026.11.01.");
+    expect($("use-bundled").hidden).toBe(true);
+    expect($("versions").textContent).toContain("yt-dlp 2026.11.01");
+  });
+
+  it("does not offer the bundled yt-dlp when it already runs", async () => {
+    const api = fakeApi();
+    await mountApp(document, api, { debounceMs: 0 });
+    await flush();
+    expect($("use-bundled").hidden).toBe(true);
   });
 
   it("says nothing extra when the update check fails", async () => {

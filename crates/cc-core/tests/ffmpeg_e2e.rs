@@ -39,6 +39,8 @@ fn tool(name: &str, env: &str) -> Option<PathBuf> {
                 std::env::consts::EXE_SUFFIX
             ))
         }),
+        // Linux names them clipcutter-ffmpeg etc. (tauri.linux.conf.json).
+        host_triple().map(|t| root.join(format!("app/src-tauri/binaries/clipcutter-{name}-{t}"))),
         Some(PathBuf::from(name)),
     ];
     candidates.into_iter().flatten().find(|p| runs(p))

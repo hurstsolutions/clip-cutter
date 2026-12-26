@@ -25,11 +25,14 @@ if [[ -z "$triple" ]]; then
 fi
 ext=""
 case "$triple" in *windows*) ext=".exe" ;; esac
+# Linux: clipcutter-ffmpeg etc. (tauri.linux.conf.json; the .deb puts them in /usr/bin).
+pre=""
+case "$triple" in *linux*) pre="clipcutter-" ;; esac
 
 mkdir -p "$dest"
 
 place() { # name source
-  local target="$dest/$1-$triple$ext"
+  local target="$dest/$pre$1-$triple$ext"
   rm -f "$target"
   if [[ "$mode" == "copy" ]]; then
     cp "$2" "$target"
@@ -73,7 +76,7 @@ src="$(find_tool deno)"
 if [[ -n "$src" ]]; then
   place deno "$src"
 else
-  stub="$dest/deno-$triple$ext"
+  stub="$dest/${pre}deno-$triple$ext"
   rm -f "$stub"
   cat > "$stub" <<'STUB'
 #!/bin/sh

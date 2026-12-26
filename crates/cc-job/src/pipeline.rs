@@ -131,7 +131,7 @@ impl Pipeline for ToolPipeline {
     }
 
     fn cached_info(&self, url: &VideoUrl) -> Option<(VideoInfo, Duration)> {
-        let c = self.info_cache.as_ref()?.get(url)?;
+        let c = self.info_cache.as_ref()?.get_for_job(url)?;
         Some((c.info, c.age))
     }
 
@@ -158,14 +158,18 @@ impl Pipeline for ToolPipeline {
         on_progress: &mut dyn FnMut(DlProgress),
         activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError> {
-        // The look-up from Load or from this job's info step: no third look-up.
-        let saved = self.info_cache.as_ref().and_then(|c| c.get(url));
+        // The look-up from Load (held since the job took it) or from this job's info step:
+        // no third look-up.
+        let saved = self
+            .info_cache
+            .as_ref()
+            .and_then(|c| c.take_for_job(url).or_else(|| c.get(url).map(|i| i.json)));
         let result = cc_download::download(
             &self.tools.ytdlp,
             &self.tools.ffmpeg,
             self.tools.deno.as_deref(),
             url,
-            saved.as_ref().map(|c| c.json.as_str()),
+            saved.as_deref(),
             work_dir,
             cancel,
             on_progress,
