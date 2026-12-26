@@ -41,7 +41,7 @@ pub const PREVIEW_MAX_DURATION: Duration = Duration::from_secs(3 * 3600);
 
 /// The preview is not downloaded: too long or too large. The message is for the user.
 pub const PREVIEW_TOO_LONG: &str =
-    "No preview: the video is longer than 3 hours. You can still use the timeline.";
+    "No preview: the video is live or longer than 3 hours. You can still use the timeline.";
 pub const PREVIEW_TOO_BIG: &str =
     "No preview: it would be larger than 300 MB. You can still use the timeline.";
 
@@ -81,7 +81,10 @@ pub(crate) fn preview_args(
         // Never for a video longer than the cap (when the info has a duration).
         s("--match-filters"),
         // `<=?`: a video whose length is unknown passes.
-        s(&format!("duration <=? {}", limits.max_duration.as_secs())),
+        s(&format!(
+            "!is_live & duration <=? {}",
+            limits.max_duration.as_secs()
+        )),
         // A fallback format that is not mp4 is remuxed (no re-encode) so the webview gets mp4.
         s("--remux-video"),
         s("mp4"),
@@ -530,7 +533,7 @@ mod tests {
         assert_eq!(after("-f"), PREVIEW_FORMAT);
         assert!(PREVIEW_FORMAT.starts_with("18/"));
         assert_eq!(after("--max-filesize"), "300000000");
-        assert_eq!(after("--match-filters"), "duration <=? 10800");
+        assert_eq!(after("--match-filters"), "!is_live & duration <=? 10800");
         assert_eq!(after("--ffmpeg-location"), "/opt/ff/ffmpeg");
         assert_eq!(after("--paths"), "/tmp/p%(id)s");
         assert_eq!(after("--output"), "%(id)s.%(ext)s");
@@ -562,7 +565,7 @@ mod tests {
         );
         let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
         assert_eq!(after("--max-filesize"), "5");
-        assert_eq!(after("--match-filters"), "duration <=? 60");
+        assert_eq!(after("--match-filters"), "!is_live & duration <=? 60");
     }
 
     #[test]
