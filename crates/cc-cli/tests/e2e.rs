@@ -32,10 +32,18 @@ fn runs(p: &Path) -> bool {
 
 fn tool(name: &str, env: &str) -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // On PATH: as an absolute path (cc-cli resolves relative paths against its folder).
+    let on_path = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+            .find(|f| f.is_file())
+    });
     let candidates = [
         std::env::var_os(env).map(PathBuf::from),
         host_triple().map(|t| root.join(format!("app/src-tauri/binaries/{name}-{t}"))),
-        Some(PathBuf::from(name)),
+        // Linux names them clipcutter-ffmpeg etc. (tauri.linux.conf.json).
+        host_triple().map(|t| root.join(format!("app/src-tauri/binaries/clipcutter-{name}-{t}"))),
+        on_path,
     ];
     candidates.into_iter().flatten().find(|p| runs(p))
 }
