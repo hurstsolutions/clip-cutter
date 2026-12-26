@@ -331,6 +331,8 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
     let duration = parse_secs(v.get("format").and_then(|f| f.get("duration")))
         .or_else(|| parse_secs(video.get("duration")))
         .ok_or_else(|| CoreError::Probe("unknown duration".into()))?;
+    // Negative (an edit list's pre-roll) or absent means zero.
+    let start = parse_secs(v.get("format").and_then(|f| f.get("start_time"))).unwrap_or_default();
     Ok(MediaInfo {
         duration,
         has_audio,
@@ -339,6 +341,7 @@ pub(crate) fn parse_probe_json(bytes: &[u8]) -> Result<MediaInfo, CoreError> {
         fps,
         sar,
         full_range,
+        start,
     })
 }
 

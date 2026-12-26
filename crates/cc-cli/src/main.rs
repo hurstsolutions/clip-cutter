@@ -32,7 +32,7 @@ use cc_job::pipeline::{Sidecars, ToolPipeline};
 const USAGE: &str = "usage: cc-cli --url URL [--ranges TEXT] [--mode separate|joined] \
 [--fade-in] [--fade-out] [--between] [--dissolve SECS] --out DIR \
 [--ytdlp PATH] [--ffmpeg PATH] [--ffprobe PATH] [--deno PATH] [--temp DIR] \
-[--cancel-at STAGE[:PERCENT]] [--load-first]";
+[--cancel-at STAGE[:PERCENT]] [--load-first] [--sections-only]";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -51,6 +51,7 @@ struct Args {
     temp: Option<PathBuf>,
     cancel_at: Option<(Stage, f64)>,
     load_first: bool,
+    sections_only: bool,
 }
 
 fn parse_stage(s: &str) -> Option<Stage> {
@@ -104,6 +105,9 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 a.cancel_at = Some((stage, pct));
             }
             "--load-first" => a.load_first = true,
+            // Download only the parts the ranges need (the app's "Download only the selected
+            // parts" option).
+            "--sections-only" => a.sections_only = true,
             "-h" | "--help" => return Err(String::new()),
             f => return Err(format!("unknown argument: {f}")),
         }
@@ -180,6 +184,7 @@ fn main() -> ExitCode {
         between: args.between,
         dissolve_secs: args.dissolve.unwrap_or(job::DEFAULT_DISSOLVE),
         output_dir: absolute(&out).to_string_lossy().into_owned(),
+        sections_only: args.sections_only,
     };
     let checked = match job::check_request(&request)
         .and_then(|c| {
@@ -296,8 +301,11 @@ mod tests {
             "/o",
             "--cancel-at",
             "process:60",
+            "--sections-only",
         ])
         .unwrap();
+        assert!(a.sections_only);
+        assert!(!p(&["--url", "u"]).unwrap().sections_only);
         assert_eq!(a.ranges, "0:01-0:02\n3-4");
         assert_eq!(a.mode, Some(OutputMode::Joined));
         assert!(a.fade_in && a.between && !a.fade_out);

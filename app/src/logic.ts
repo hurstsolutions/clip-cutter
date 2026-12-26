@@ -43,6 +43,8 @@ export interface JobRequest {
   between: boolean;
   dissolveSecs: number;
   outputDir: string;
+  /** Download only the parts the ranges need (each plus 5 s around it). */
+  sectionsOnly: boolean;
 }
 
 export interface VideoInfo {
@@ -68,6 +70,8 @@ export interface FormValues {
   between: boolean;
   dissolveSecs: string;
   outputDir: string;
+  /** "Download only the selected parts", as sent: false when the option is not shown. */
+  sectionsOnly: boolean;
 }
 
 export const MIN_DISSOLVE = 0.1;
@@ -114,8 +118,18 @@ export function buildRequest(f: FormValues): BuildResult {
       between,
       dissolveSecs,
       outputDir,
+      // Without ranges the whole video is wanted anyway.
+      sectionsOnly: f.sectionsOnly && f.rangesText.trim() !== "",
     },
   };
+}
+
+/**
+ * Whether "Download only the selected parts" applies: there are ranges and the video's
+ * length is known (the parts to download are worked out from it).
+ */
+export function sectionsAvailable(rangesText: string, video: VideoInfo | null): boolean {
+  return rangesText.trim() !== "" && video !== null && knownLength(video.durationSecs) !== null;
 }
 
 /**

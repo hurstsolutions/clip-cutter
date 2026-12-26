@@ -8,10 +8,13 @@ mod names;
 mod plan;
 mod process;
 mod ranges;
+pub mod sections;
 mod timecode;
 
 pub use names::{sanitize_file_stem, unique_output_path};
-pub use plan::{build_jobs, estimate_disk_use, validate_plan, DiskUse};
+pub use plan::{
+    build_jobs, build_jobs_from_sources, estimate_disk_use, validate_plan, ClipSource, DiskUse,
+};
 pub use process::{probe, run_ffmpeg};
 pub use ranges::parse_ranges;
 pub use timecode::parse_timecode;
@@ -25,7 +28,7 @@ pub(crate) const MIN_DISSOLVE: Duration = Duration::from_millis(100);
 pub(crate) const MAX_DISSOLVE: Duration = Duration::from_secs(5);
 /// A range may end up to this much after the probed duration (YouTube rounds the duration it
 /// shows); it is clamped to the real end instead of being rejected.
-pub(crate) const END_TOLERANCE: Duration = Duration::from_millis(500);
+pub const END_TOLERANCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
 pub enum CoreError {
@@ -95,6 +98,11 @@ pub struct MediaInfo {
     pub sar: (u32, u32),
     /// Full-range ("PC", `yuvj*`) video: converted to limited range when re-encoding.
     pub full_range: bool,
+    /// Time of the file's first frame or sample (ffprobe's format `start_time`), zero for
+    /// most files. A part downloaded with yt-dlp's `--download-sections` keeps the video's
+    /// own timestamps, so this is where the part starts on the video's timeline; `duration`
+    /// is counted from here.
+    pub start: Duration,
 }
 
 /// One ffmpeg run that writes intermediate files (see [`FfmpegJob::prepare`]).

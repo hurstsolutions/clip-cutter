@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cc_core::activity::{ActivityLine, Level, Source};
-use cc_core::{CoreError, EditPlan, FfmpegJob, MediaInfo, OutputMode, TimeRange, Transitions};
+use cc_core::sections::Section;
+use cc_core::{
+    ClipSource, CoreError, EditPlan, FfmpegJob, MediaInfo, OutputMode, TimeRange, Transitions,
+};
 use cc_download::{DlError, DlProgress, VideoInfo, VideoUrl};
 
 use crate::disk::DISK_FULL_PREFIX;
@@ -31,6 +34,11 @@ pub struct JobRequest {
     pub between: bool,
     pub dissolve_secs: f64,
     pub output_dir: String,
+    /// Download only the parts of the video the ranges need (each padded by
+    /// [`cc_core::sections::SECTION_PAD`]) instead of the whole video. Ignored without ranges
+    /// or when the video's length is unknown. Off when missing.
+    #[serde(default)]
+    pub sections_only: bool,
 }
 
 /// A request that passed the checks that need no external tool.
@@ -41,6 +49,7 @@ pub struct CheckedRequest {
     pub mode: OutputMode,
     pub transitions: Transitions,
     pub output_dir: PathBuf,
+    pub sections_only: bool,
 }
 
 /// Checks that need no yt-dlp/ffmpeg. URL allowlisting and range parsing are
@@ -91,6 +100,7 @@ pub fn check_request(req: &JobRequest) -> Result<CheckedRequest, String> {
             duration: Duration::from_millis((secs * 1000.0).round() as u64),
         },
         output_dir,
+        sections_only: req.sections_only,
     })
 }
 
@@ -402,6 +412,21 @@ pub trait Pipeline {
         on_progress: &mut dyn FnMut(DlProgress),
         activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<PathBuf, JobError>;
+    /// Download only `sections` of the video: one file per section, in their order, each
+    /// starting (its time 0) exactly at the section's start.
+    fn download_sections(
+        &self,
+        _url: &VideoUrl,
+        _sections: &[Section],
+        _work_dir: &Path,
+        _cancel: &Arc<AtomicBool>,
+        _on_progress: &mut dyn FnMut(DlProgress),
+        _activity: &mut dyn FnMut(ActivityLine),
+    ) -> Result<Vec<PathBuf>, JobError> {
+        Err(JobError::Failed(
+            "Downloading only parts of a video is not available here.".into(),
+        ))
+    }
     fn probe(
         &self,
         input: &Path,
@@ -422,6 +447,21 @@ pub trait Pipeline {
     ) -> Result<Vec<FfmpegJob>, JobError>;
     /// Returns the path actually written (it can differ from `job.output` if that name was
     /// taken meanwhile). `on_progress` gets the fraction and the label of the step running.
+    /// [`Pipeline::build_jobs`] for clips cut from section files
+    /// ([`cc_core::build_jobs_from_sources`]).
+    fn build_jobs_from_sources(
+        &self,
+        sources: &[ClipSource],
+        out_dir: &Path,
+        stem: &str,
+        plan: &EditPlan,
+        info: &MediaInfo,
+        work_dir: &Path,
+    ) -> Result<Vec<FfmpegJob>, JobError> {
+        Ok(cc_core::build_jobs_from_sources(
+            sources, out_dir, stem, plan, info, work_dir,
+        )?)
+    }
     fn run(
         &self,
         job: &FfmpegJob,
@@ -505,7 +545,7 @@ fn known_failure(raw: &str) -> Option<&'static str> {
 }
 
 /// True if `raw` says a drive is full.
-fn mentions_disk_full(raw: &str) -> bool {
+pub(crate) fn mentions_disk_full(raw: &str) -> bool {
     let l = raw.to_ascii_lowercase();
     [
         "no space left on device",
@@ -755,7 +795,7 @@ fn describe_transitions(t: &Transitions) -> String {
 }
 
 /// "3:32" / "1:02:03.5" for the log.
-fn clock(d: Duration) -> String {
+pub(crate) fn clock(d: Duration) -> String {
     let ms = d.as_millis() as u64;
     let (h, m, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
     let frac = if f == 0 {
@@ -780,6 +820,90 @@ pub fn check_writable(dir: &Path) -> std::io::Result<()> {
     f.write_all(b"ClipCutter")?;
     f.as_file().sync_all()?;
     f.close()
+}
+
+/// The download-stage event for yt-dlp's progress.
+fn download_event(id: u64, d: &DlProgress) -> ProgressEvent {
+    ProgressEvent {
+        downloaded_bytes: d.downloaded_bytes,
+        total_bytes: d.total_bytes,
+        speed_bps: d.speed_bps,
+        eta_secs: d.eta_secs,
+        ..ev(
+            id,
+            Stage::Download,
+            download_percent(d.fraction),
+            d.describe(),
+        )
+    }
+}
+
+/// Sends a progress event through the given emitter (the job's own, borrowed per call).
+type SendEvent<'a> = dyn FnMut(ProgressEvent, &mut dyn FnMut(ProgressEvent)) + 'a;
+
+/// The whole video: download, read and plan the jobs.
+fn whole_video(
+    p: &dyn Pipeline,
+    req: &CheckedRequest,
+    env: &mut JobEnv,
+    url: &VideoUrl,
+    info: &VideoInfo,
+    work_path: &Path,
+    send: &mut SendEvent<'_>,
+) -> Result<crate::parts::Prepared, JobError> {
+    let id = env.id;
+    let cancel = env.cancel.clone();
+    let temp_full = |e: JobError| locate_disk_full(e, true, &env.temp_parent);
+    let input = {
+        let emit = &mut *env.emit;
+        let mut on = |d: DlProgress| send(download_event(id, &d), emit);
+        p.download(url, work_path, &cancel, &mut on, env.activity)
+            .map_err(temp_full)?
+    };
+    check_cancel(&cancel)?;
+
+    send(
+        ev(id, Stage::Probe, 50.0, "Reading the downloaded video"),
+        env.emit,
+    );
+    let media = p.probe(&input, env.activity)?;
+    check_cancel(&cancel)?;
+    (env.activity)(ActivityLine::app(format!(
+        "Downloaded video: {}",
+        describe_media(&media)
+    )));
+
+    let ranges = p.parse_ranges(&req.ranges_text, media.duration)?;
+    let plan = make_plan(req, ranges);
+    p.validate_plan(&plan, &media)?;
+    let stem = p.file_stem(&info.title, &info.id);
+    let jobs = p.build_jobs(&input, &req.output_dir, &stem, &plan, &media, work_path)?;
+    let src_bytes = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
+    Ok(crate::parts::Prepared {
+        src_duration: media.duration,
+        jobs,
+        src_bytes,
+    })
+}
+
+/// "1920x1080, 30 fps, 3:32, with audio" for the log.
+pub(crate) fn describe_media(media: &MediaInfo) -> String {
+    format!(
+        "{}x{}, {}, {}, {}",
+        media.width,
+        media.height,
+        match media.fps {
+            (n, d) if n > 0 && d > 0 =>
+                format!("{:.3} fps", f64::from(n) / f64::from(d)).replace(".000 ", " "),
+            _ => "unknown frame rate".into(),
+        },
+        clock(media.duration),
+        if media.has_audio {
+            "with audio"
+        } else {
+            "no audio"
+        }
+    )
 }
 
 fn run_steps(
@@ -840,57 +964,83 @@ fn run_steps(
         ev(id, Stage::Download, 0.0, "Starting the download"),
         env.emit,
     );
-    let input = {
-        let emit = &mut *env.emit;
-        let mut on = |d: DlProgress| {
-            let pct = download_percent(d.fraction);
-            send(
-                ProgressEvent {
-                    downloaded_bytes: d.downloaded_bytes,
-                    total_bytes: d.total_bytes,
-                    speed_bps: d.speed_bps,
-                    eta_secs: d.eta_secs,
-                    ..ev(id, Stage::Download, pct, d.describe())
-                },
-                emit,
-            );
+    let mut prepared = None;
+    if let Some(sections) = crate::parts::sections_for(p, req, &info, env.activity) {
+        let stem = p.file_stem(&info.title, &info.id);
+        let files = {
+            let emit = &mut *env.emit;
+            let mut on = |d: DlProgress| send(download_event(id, &d), emit);
+            p.download_sections(&url, &sections, &work_path, &cancel, &mut on, env.activity)
         };
-        p.download(&url, &work_path, &cancel, &mut on, env.activity)
-            .map_err(temp_full)?
-    };
-    check_cancel(&cancel)?;
-
-    send(
-        ev(id, Stage::Probe, 50.0, "Reading the downloaded video"),
-        env.emit,
-    );
-    let media = p.probe(&input, env.activity)?;
-    check_cancel(&cancel)?;
-    (env.activity)(ActivityLine::app(format!(
-        "Downloaded video: {}x{}, {}, {}, {}",
-        media.width,
-        media.height,
-        match media.fps {
-            (n, d) if n > 0 && d > 0 =>
-                format!("{:.3} fps", f64::from(n) / f64::from(d)).replace(".000 ", " "),
-            _ => "unknown frame rate".into(),
-        },
-        clock(media.duration),
-        if media.has_audio {
-            "with audio"
-        } else {
-            "no audio"
+        let result = match files {
+            Ok(files) => {
+                check_cancel(&cancel)?;
+                send(
+                    ev(id, Stage::Probe, 50.0, "Reading the downloaded parts"),
+                    env.emit,
+                );
+                let r = crate::parts::prepare(
+                    p,
+                    req,
+                    &info,
+                    &sections,
+                    &files,
+                    &stem,
+                    &work_path,
+                    env.activity,
+                );
+                if r.is_err() {
+                    for f in &files {
+                        let _ = cc_download::remove_file_retry(f);
+                    }
+                }
+                r
+            }
+            Err(e) => Err(crate::parts::PartsError::Fallback(e)),
+        };
+        match result {
+            Ok(x) => prepared = Some(x),
+            Err(crate::parts::PartsError::Fatal(e)) => return Err(e),
+            Err(crate::parts::PartsError::Fallback(e)) => {
+                if !crate::parts::may_fall_back(&e) {
+                    return Err(temp_full(e));
+                }
+                let why = match &e {
+                    JobError::Tool { message, .. } | JobError::Failed(message) => message.clone(),
+                    JobError::Cancelled => "cancelled".into(),
+                };
+                (env.activity)(ActivityLine::new(
+                    Level::Warn,
+                    Source::App,
+                    format!(
+                        "Downloading only the selected parts did not work ({}). Downloading the \
+                         whole video instead.",
+                        cap_chars(why.trim(), MAX_MESSAGE_CHARS)
+                    ),
+                ));
+                check_cancel(&cancel)?;
+                send(
+                    ev(
+                        id,
+                        Stage::Download,
+                        0.0,
+                        "Downloading the whole video instead",
+                    ),
+                    env.emit,
+                );
+            }
         }
-    )));
-
-    let ranges = p.parse_ranges(&req.ranges_text, media.duration)?;
-    let plan = make_plan(req, ranges);
-    p.validate_plan(&plan, &media)?;
-    let stem = p.file_stem(&info.title, &info.id);
-    let jobs = p.build_jobs(&input, &req.output_dir, &stem, &plan, &media, &work_path)?;
+    }
+    let crate::parts::Prepared {
+        jobs,
+        src_bytes,
+        src_duration,
+    } = match prepared {
+        Some(x) => x,
+        None => whole_video(p, req, env, &url, &info, &work_path, &mut send)?,
+    };
     // Fail now rather than after an hour of encoding if a drive is too full.
-    let src_bytes = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
-    let need = cc_core::estimate_disk_use(&jobs, src_bytes, media.duration);
+    let need = cc_core::estimate_disk_use(&jobs, src_bytes, src_duration);
     crate::disk::check_space(need, &work_path, &req.output_dir, &crate::disk::free_space)
         .map_err(JobError::Failed)?;
     let n = jobs.len();
@@ -936,6 +1086,7 @@ mod tests {
             } else {
                 "/out".into()
             },
+            sections_only: false,
         }
     }
 
@@ -947,6 +1098,13 @@ mod tests {
         assert_eq!(r.mode, OutputMode::Separate);
         assert!(r.fade_out && r.between);
         assert_eq!(r.dissolve_secs, 1.5);
+        // Older front ends send no sectionsOnly: whole video.
+        assert!(!r.sections_only);
+        let on: JobRequest = serde_json::from_str(
+            &j.replace(r#""outputDir""#, r#""sectionsOnly":true,"outputDir""#),
+        )
+        .unwrap();
+        assert!(on.sections_only && check_request(&on).unwrap().sections_only);
         assert!(serde_json::from_str::<JobRequest>(&j.replace("separate", "both")).is_err());
     }
 
@@ -1235,6 +1393,8 @@ mod tests {
                     speed_bps: Some(2_000_000.0),
                     eta_secs: Some((100 - i) as f64 / 2.0),
                     merging: false,
+                    part: 0,
+                    parts: 0,
                 });
             }
             self.step("download", c)?;
@@ -1255,6 +1415,7 @@ mod tests {
                 fps: (30, 1),
                 sar: (1, 1),
                 full_range: false,
+                start: Duration::ZERO,
             })
         }
         fn parse_ranges(&self, text: &str, d: Duration) -> Result<Vec<TimeRange>, JobError> {

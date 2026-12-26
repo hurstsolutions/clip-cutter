@@ -130,6 +130,8 @@ describe("app", () => {
     expect(api.checkRanges).toHaveBeenLastCalledWith("1:00 - end", 0);
     expect($("ranges-status").textContent).toBe("1 range. Length unknown — ranges will be checked after download.");
     expect($<HTMLButtonElement>("start").disabled).toBe(false);
+    // The parts to download are worked out from the length: not offered without it.
+    expect($("sections-row").hidden).toBe(true);
   });
 
   it("adds https:// to a pasted link without it and loads it", async () => {
@@ -139,6 +141,48 @@ describe("app", () => {
     await flush();
     expect($<HTMLInputElement>("url").value).toBe("https://youtu.be/dQw4w9WgXcQ");
     expect(api.videoInfo).toHaveBeenCalledWith("https://youtu.be/dQw4w9WgXcQ");
+  });
+
+  it("offers downloading only the selected parts with ranges and a known length", async () => {
+    const api = fakeApi();
+    await mountApp(document, api, { debounceMs: 0 });
+    const row = $("sections-row");
+    const box = $<HTMLInputElement>("sections-only");
+    // Off by default, and hidden until there is a video with a length and some ranges.
+    expect(box.checked).toBe(false);
+    expect(row.hidden).toBe(true);
+    await loadVideo();
+    expect(row.hidden).toBe(true);
+    const ta = $<HTMLTextAreaElement>("ranges");
+    ta.value = "0:10 - 0:25";
+    ta.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 5));
+    await flush();
+    expect(row.hidden).toBe(false);
+    box.click();
+    $("start").click();
+    await flush();
+    expect(api.startJob).toHaveBeenLastCalledWith(expect.objectContaining({ sectionsOnly: true }));
+  });
+
+  it("does not send sectionsOnly once the ranges are cleared", async () => {
+    const api = fakeApi();
+    await mountApp(document, api, { debounceMs: 0 });
+    await loadVideo();
+    const ta = $<HTMLTextAreaElement>("ranges");
+    ta.value = "0:10 - 0:25";
+    ta.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 5));
+    await flush();
+    $<HTMLInputElement>("sections-only").click();
+    ta.value = "";
+    ta.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 5));
+    await flush();
+    expect($("sections-row").hidden).toBe(true);
+    $("start").click();
+    await flush();
+    expect(api.startJob).toHaveBeenLastCalledWith(expect.objectContaining({ sectionsOnly: false, rangesText: "" }));
   });
 
   it("starts with One joined video selected", async () => {

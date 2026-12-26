@@ -176,6 +176,7 @@ fn download_args_are_safe() {
         Some(Path::new("/opt/deno/deno")),
         Input::Url(&url()),
         Path::new("/tmp/w%(id)s"),
+        &[],
     ));
     assert_safe(&a);
     let js = a.iter().position(|x| x == "--js-runtimes").unwrap();
@@ -202,12 +203,14 @@ fn download_args_from_info_json_keep_every_flag() {
         Some(Path::new("/opt/deno/deno")),
         Input::Url(&u),
         Path::new("/tmp/w"),
+        &[],
     ));
     let a = strs(&download_args(
         Path::new("/opt/ff/ffmpeg"),
         Some(Path::new("/opt/deno/deno")),
         Input::InfoJson(&json),
         Path::new("/tmp/w"),
+        &[],
     ));
     // Everything the URL download passes, except `-- <URL>`, in the same order.
     let dd = from_url.iter().position(|x| x == "--").unwrap();
@@ -573,6 +576,8 @@ fn progress_descriptions() {
         speed_bps: Some(3_100_000.0),
         eta_secs: Some(25.0),
         merging: false,
+        part: 0,
+        parts: 0,
     };
     assert_eq!(
         p.describe(),
@@ -824,4 +829,131 @@ fn http_statuses_become_plain_errors() {
         assert!(matches!(e, DlError::Network(_)));
         assert!(e.to_string().contains(want), "{s}: {e}");
     }
+}
+
+fn section(a: u64, b: u64, to_end: bool) -> Section {
+    Section {
+        start: Duration::from_millis(a),
+        end: Duration::from_millis(b),
+        to_end,
+    }
+}
+
+#[test]
+fn section_specs() {
+    assert_eq!(section_spec(&section(595_000, 725_000, false)), "*595-725");
+    assert_eq!(
+        section_spec(&section(56_237, 67_001, false)),
+        "*56.237-67.001"
+    );
+    assert_eq!(section_spec(&section(0, 15_500, false)), "*0-15.5");
+    assert_eq!(
+        section_spec(&section(7_185_000, 7_200_000, true)),
+        "*7185-inf"
+    );
+}
+
+#[test]
+fn download_args_for_sections() {
+    let u = url();
+    let ff = Path::new("/opt/ff/ffmpeg");
+    let whole = strs(&download_args(
+        ff,
+        None,
+        Input::Url(&u),
+        Path::new("/tmp/w"),
+        &[],
+    ));
+    let parts = [
+        section(5_000, 25_000, false),
+        section(4_995_000, 5_015_500, true),
+    ];
+    let a = strs(&download_args(
+        ff,
+        None,
+        Input::Url(&u),
+        Path::new("/tmp/w"),
+        &parts,
+    ));
+    assert_safe(&a);
+    let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+    // One file per section, named from the id and the section's start only.
+    assert_eq!(after("--output"), "%(id)s.%(section_start)s.%(ext)s");
+    let specs: Vec<&String> = a
+        .windows(2)
+        .filter(|w| w[0] == "--download-sections")
+        .map(|w| &w[1])
+        .collect();
+    assert_eq!(specs, ["*5-25", "*4995-inf"]);
+    assert_eq!(after("--downloader-args"), SECTION_FFMPEG_ARGS);
+    assert!(a.contains(&PRINT_PART.to_string()) && !a.contains(&PRINT_FILE.to_string()));
+    // No re-encode at the cuts: the pipeline cuts exactly anyway.
+    assert!(!a.iter().any(|x| x.contains("force-keyframes")));
+    // Every safety flag of the whole-video download is still there, the input last.
+    for f in whole.iter().filter(|x| x.starts_with("--")) {
+        assert!(a.contains(f), "missing {f}");
+    }
+    assert_eq!(a[a.len() - 2..], whole[whole.len() - 2..]);
+    assert_eq!(after("-f"), FORMAT);
+}
+
+#[test]
+fn part_lines_and_ffmpeg_progress() {
+    assert_eq!(
+        parse_part_line("CCPART 300.5 /w/dQw4w9WgXcQ.300.5.mp4"),
+        Some((300.5, PathBuf::from("/w/dQw4w9WgXcQ.300.5.mp4")))
+    );
+    assert_eq!(
+        parse_part_line("CCPART 0 /w/a b.mp4"),
+        Some((0.0, PathBuf::from("/w/a b.mp4")))
+    );
+    assert_eq!(parse_part_line("CCPART NA /w/x.mp4"), None);
+    assert_eq!(parse_part_line("CCFILE /w/x.mp4"), None);
+    assert_eq!(
+        ffmpeg_progress_key("out_time_us=1500000"),
+        Some(("out_time_us", "1500000"))
+    );
+    assert_eq!(
+        ffmpeg_progress_key("stream_0_0_q=-1.0"),
+        Some(("stream_0_0_q", "-1.0"))
+    );
+    assert_eq!(ffmpeg_progress_key("speed= 292x"), Some(("speed", "292x")));
+    assert_eq!(ffmpeg_progress_key("[download] x=1"), None);
+    assert_eq!(ffmpeg_progress_key("WARNING: a=b"), None);
+}
+
+#[test]
+fn parts_progress_is_weighted_by_length() {
+    let t0 = std::time::Instant::now();
+    // 30 s and 10 s.
+    let mut t = PartsTracker::new(&[section(0, 30_000, false), section(100_000, 110_000, false)]);
+    t.next_part();
+    assert_eq!(t.progress().describe(), "Downloading part 1 of 2");
+    assert_eq!(t.update("out_time_us", "15000000", t0), Some(0.375));
+    t.update("total_size", "1000000", t0);
+    t.update("total_size", "3000000", t0 + Duration::from_secs(1));
+    t.update("speed", "5x", t0);
+    let p = t.progress();
+    assert_eq!(
+        (p.part, p.parts, p.downloaded_bytes),
+        (1, 2, Some(3_000_000))
+    );
+    assert_eq!(p.speed_bps, Some(2_000_000.0));
+    // 25 s of media left at 5x.
+    assert_eq!(p.eta_secs, Some(5.0));
+    assert_eq!(
+        p.describe(),
+        "Downloading part 1 of 2: 3.0 MB, 2.0 MB/s, about 5 s left"
+    );
+    // Going back (a repeated line) does not move the fraction back.
+    assert_eq!(t.update("out_time_us", "1000000", t0), None);
+    t.next_part();
+    assert_eq!(t.progress().downloaded_bytes, None);
+    assert_eq!(t.update("out_time_us", "5000000", t0), Some(0.875));
+    // Never 1 before the files are in, also with times past the part's end.
+    assert_eq!(t.update("out_time_us", "99000000", t0), Some(0.99));
+    assert_eq!(t.progress().part, 2);
+    // A third CCFMT line (yt-dlp retrying) stays on the last part.
+    t.next_part();
+    assert_eq!(t.progress().part, 2);
 }

@@ -17,6 +17,7 @@ import {
   toolForStage,
   type ActivityEvent,
   buildRequest,
+  sectionsAvailable,
   controlStates,
   fileName,
   formatDuration,
@@ -47,6 +48,7 @@ const form = (o: Partial<FormValues> = {}): FormValues => ({
   between: true,
   dissolveSecs: "0.5",
   outputDir: "/home/u/Videos/ClipCutter",
+  sectionsOnly: false,
   ...o,
 });
 
@@ -75,8 +77,16 @@ describe("buildRequest", () => {
         between: true,
         dissolveSecs: 1.25,
         outputDir: "/home/u/Videos/ClipCutter",
+        sectionsOnly: false,
       },
     });
+  });
+
+  it("sends sectionsOnly only with ranges", () => {
+    const on = buildRequest(form({ sectionsOnly: true }));
+    expect(on.ok && on.request.sectionsOnly).toBe(true);
+    const whole = buildRequest(form({ sectionsOnly: true, rangesText: " \n " }));
+    expect(whole.ok && whole.request.sectionsOnly).toBe(false);
   });
 
   it("never sends between in separate mode", () => {
@@ -100,6 +110,17 @@ describe("buildRequest", () => {
   it("keeps empty ranges text (whole video)", () => {
     const r = buildRequest(form({ rangesText: "" }));
     expect(r.ok && r.request.rangesText).toBe("");
+  });
+});
+
+describe("sectionsAvailable", () => {
+  const video = { id: "dQw4w9WgXcQ", title: "t", durationSecs: 7200, thumbnail: null };
+  it("needs ranges and a known length", () => {
+    expect(sectionsAvailable("1:00:00 - 1:02:00", video)).toBe(true);
+    expect(sectionsAvailable("  \n", video)).toBe(false);
+    expect(sectionsAvailable("1-2", null)).toBe(false);
+    expect(sectionsAvailable("1-2", { ...video, durationSecs: null })).toBe(false);
+    expect(sectionsAvailable("1-2", { ...video, durationSecs: 0 })).toBe(false);
   });
 });
 

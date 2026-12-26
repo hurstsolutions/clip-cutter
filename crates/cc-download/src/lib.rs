@@ -15,6 +15,7 @@ mod store;
 mod unzip;
 mod update;
 
+pub use cc_core::sections::Section;
 pub use info_cache::{CachedInfo, InfoCache, INFO_DIR_PREFIX, INFO_MAX_AGE};
 pub use latest::{
     is_newer, latest_ytdlp_version, parse_latest_release, CHECK_TIMEOUT, LATEST_RELEASE_URL,
@@ -120,6 +121,11 @@ pub struct DlProgress {
     pub eta_secs: Option<f64>,
     /// All streams are in; yt-dlp is merging them into one file.
     pub merging: bool,
+    /// Downloading only parts of the video ([`download_sections`]): the part being downloaded
+    /// (1-based) and how many there are; 0 for a whole-video download. Each part holds video
+    /// and audio at once, so `stream` / `streams` do not apply then.
+    pub part: usize,
+    pub parts: usize,
 }
 
 impl DlProgress {
@@ -130,6 +136,11 @@ impl DlProgress {
             return "Merging video and audio into one file".into();
         }
         let what = match (self.stream.max(1), self.streams.max(1)) {
+            _ if self.parts > 0 => format!(
+                "Downloading part {} of {}",
+                self.part.clamp(1, self.parts),
+                self.parts
+            ),
             (_, 1) => "Downloading video".to_string(),
             (1, 2) => "Downloading video (1 of 2)".to_string(),
             (_, 2) => "Downloading audio (2 of 2)".to_string(),
@@ -324,6 +335,23 @@ const PROGRESS_TEMPLATE: &str =
 %(progress.fragment_count)s %(info.format_id)s %(progress.speed)s %(progress.eta)s";
 const PRINT_FORMATS: &str = "before_dl:CCFMT %(format_id)s";
 const PRINT_FILE: &str = "after_move:CCFILE %(filepath)s";
+/// Section downloads: which section (its start, as yt-dlp prints it) went to which file.
+const PRINT_PART: &str = "after_move:CCPART %(section_start)s %(filepath)s";
+/// Section downloads run ffmpeg (yt-dlp's ffmpeg downloader, `-loglevel quiet`), which
+/// prints no progress of its own; this asks it for `key=value` progress lines on stderr, which
+/// yt-dlp passes through to us. Constant text: nothing from the user or the video.
+/// `-loglevel error` (yt-dlp runs it with `quiet`): its reason for failing ("Server returned
+/// 403 Forbidden") reaches the log and the error details.
+///
+/// `-copyts` keeps the video's own timestamps in each part, so the part's start time (its
+/// first frame, the keyframe before the section) says exactly where it sits on the video's
+/// timeline. Without it ffmpeg's mp4 muxer moves the first shown frame to zero, up to a frame
+/// after the section start, and audio and video can be cut to different frame grids.
+const SECTION_FFMPEG_ARGS: &str =
+    "ffmpeg_o:-copyts -progress pipe:2 -stats_period 1 -loglevel error";
+/// A section download refused with 403 is tried once more after this long (see
+/// [`download_sections`]).
+pub const SECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// The first run on a Mac can be slow: macOS checks the files yt-dlp unpacks (DESIGN.md).
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(180);
@@ -398,11 +426,32 @@ pub(crate) enum Input<'a> {
     InfoJson(&'a Path),
 }
 
+/// `--download-sections` value for one section: `*<start>-<end>` in seconds with up to three
+/// decimals, `inf` for a section that runs to the end of the video.
+pub(crate) fn section_spec(s: &Section) -> String {
+    let secs = |d: Duration| {
+        let ms = d.as_millis();
+        let mut t = format!("{}.{:03}", ms / 1000, ms % 1000);
+        while t.ends_with('0') {
+            t.pop();
+        }
+        t.trim_end_matches('.').to_string()
+    };
+    let end = if s.to_end {
+        "inf".to_string()
+    } else {
+        secs(s.end)
+    };
+    format!("*{}-{end}", secs(s.start))
+}
+
+/// `sections`: download only these parts of the video, one file each (empty: the whole video).
 pub(crate) fn download_args(
     ffmpeg: &Path,
     deno: Option<&Path>,
     input: Input,
     work_dir: &Path,
+    sections: &[Section],
 ) -> Vec<OsString> {
     let mut a = common_args();
     a.extend(js_runtime_args(deno));
@@ -420,9 +469,15 @@ pub(crate) fn download_args(
     // harmless); the file name comes only from the id.
     a.push("--paths".into());
     a.push(work_dir.as_os_str().to_owned());
+    let parts = !sections.is_empty();
     a.extend(os(&[
         "--output",
-        "%(id)s.%(ext)s",
+        // One file per section: `<id>.<section start>.mp4` (a number, from yt-dlp).
+        if parts {
+            "%(id)s.%(section_start)s.%(ext)s"
+        } else {
+            "%(id)s.%(ext)s"
+        },
         // Verbose: yt-dlp's steps (also those --print would otherwise silence) reach the log.
         "-v",
         "--no-mtime",
@@ -434,8 +489,15 @@ pub(crate) fn download_args(
         "--print",
         PRINT_FORMATS,
         "--print",
-        PRINT_FILE,
+        if parts { PRINT_PART } else { PRINT_FILE },
     ]));
+    for s in sections {
+        a.push("--download-sections".into());
+        a.push(section_spec(s).into());
+    }
+    if parts {
+        a.extend(os(&["--downloader-args", SECTION_FFMPEG_ARGS]));
+    }
     match input {
         Input::Url(url) => {
             a.push("--".into());
@@ -468,6 +530,9 @@ pub(crate) fn stale_info_failure(stderr: &str) -> bool {
         "HTTP Error 403",
         "HTTP Error 404",
         "HTTP Error 410",
+        // The same from ffmpeg (section downloads).
+        "Server returned 403 Forbidden",
+        "Server returned 404 Not Found",
         "unable to download video data",
         "Requested format is not available",
     ]
@@ -989,6 +1054,79 @@ pub fn download(
     on_progress: &mut dyn FnMut(DlProgress),
     activity: Sink,
 ) -> Result<PathBuf, DlError> {
+    let mut files = download_any(
+        ytdlp,
+        ffmpeg,
+        deno,
+        url,
+        info_json,
+        &[],
+        work_dir,
+        cancel,
+        on_progress,
+        activity,
+    )?;
+    Ok(files.remove(0))
+}
+
+/// [`download`] of only `sections` of the video (yt-dlp `--download-sections`, which runs
+/// ffmpeg on the stream links with `-ss <start> -t <length>` and copies the streams): one mp4
+/// per section, returned in the order of `sections`.
+///
+/// The time 0 of each file is exactly the section's `start` on the video's timeline: ffmpeg
+/// keeps the frames from the keyframe before the start as a pre-roll that an edit list hides
+/// (negative timestamps), so a decoder still shows the exact frame at the start (measured,
+/// DESIGN.md "Downloading only the selected parts"). Sections must not be empty.
+///
+/// YouTube sometimes refuses ffmpeg's first requests for new stream links (HTTP 403) and
+/// serves the same links a few seconds later: a run refused that way is tried once more after
+/// [`SECTION_RETRY_DELAY`] (as a whole-video download from the saved info, then once from
+/// the URL if it is refused again).
+#[allow(clippy::too_many_arguments)]
+pub fn download_sections(
+    ytdlp: &Path,
+    ffmpeg: &Path,
+    deno: Option<&Path>,
+    url: &VideoUrl,
+    info_json: Option<&str>,
+    sections: &[Section],
+    work_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(DlProgress),
+    activity: Sink,
+) -> Result<Vec<PathBuf>, DlError> {
+    if sections.is_empty() {
+        return Err(DlError::Io("no parts of the video to download".into()));
+    }
+    download_any(
+        ytdlp,
+        ffmpeg,
+        deno,
+        url,
+        info_json,
+        sections,
+        work_dir,
+        cancel,
+        on_progress,
+        activity,
+    )
+}
+
+/// What [`download`] and [`download_sections`] share: the info JSON, and the one retry from
+/// the URL when its links have expired.
+#[allow(clippy::too_many_arguments)]
+fn download_any(
+    ytdlp: &Path,
+    ffmpeg: &Path,
+    deno: Option<&Path>,
+    url: &VideoUrl,
+    info_json: Option<&str>,
+    sections: &[Section],
+    work_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut dyn FnMut(DlProgress),
+    activity: Sink,
+) -> Result<Vec<PathBuf>, DlError> {
     let work = work_dir
         .canonicalize()
         .map_err(|e| DlError::Io(format!("work folder {}: {e}", work_dir.display())))?;
@@ -999,6 +1137,11 @@ pub fn download(
         )));
     }
     let mut feed = Feed::new(activity);
+    let what = match sections.len() {
+        0 => String::new(),
+        1 => " (only the selected part)".to_string(),
+        n => format!(" (only the {n} selected parts)"),
+    };
     let saved = match info_json {
         Some(json) => match write_private(&work.join(INFO_JSON_FILE), json) {
             Ok(p) => Some(p),
@@ -1013,35 +1156,51 @@ pub fn download(
         },
         None => None,
     };
+    // One run; for sections, a run refused with 403 is tried once more after a short wait.
+    let mut run = |input: Input, feed: &mut Feed| {
+        let mut once = |feed: &mut Feed| {
+            run_download(
+                ytdlp,
+                ffmpeg,
+                deno,
+                input,
+                url,
+                sections,
+                &work,
+                cancel,
+                on_progress,
+                feed,
+            )
+        };
+        let r = once(feed);
+        match r {
+            Err(e) if !sections.is_empty() && e.output().is_some_and(stale_info_failure) => {
+                feed.push(ActivityLine::new(
+                    Level::Warn,
+                    Source::App,
+                    format!(
+                        "YouTube refused the download of the parts ({}). Trying again in {} s.",
+                        e.base(),
+                        SECTION_RETRY_DELAY.as_secs()
+                    ),
+                ));
+                if !wait_unless_cancelled(cancel, SECTION_RETRY_DELAY) {
+                    return Err(DlError::Cancelled);
+                }
+                once(feed)
+            }
+            r => r,
+        }
+    };
     let Some(file) = saved else {
-        feed.app(format!("Downloading {} with yt-dlp", url.canonical()));
-        return run_download(
-            ytdlp,
-            ffmpeg,
-            deno,
-            Input::Url(url),
-            url,
-            &work,
-            cancel,
-            on_progress,
-            &mut feed,
-        );
+        feed.app(format!("Downloading {}{what} with yt-dlp", url.canonical()));
+        return run(Input::Url(url), &mut feed);
     };
     feed.app(format!(
-        "Downloading {} with yt-dlp, from the video info already fetched (no new look-up)",
+        "Downloading {}{what} with yt-dlp, from the video info already fetched (no new look-up)",
         url.canonical()
     ));
-    let first = run_download(
-        ytdlp,
-        ffmpeg,
-        deno,
-        Input::InfoJson(&file),
-        url,
-        &work,
-        cancel,
-        on_progress,
-        &mut feed,
-    );
+    let first = run(Input::InfoJson(&file), &mut feed);
     let _ = remove_file_retry(&file);
     match first {
         Err(e) if e.output().is_some_and(stale_info_failure) => {
@@ -1054,20 +1213,22 @@ pub fn download(
                     e.base()
                 ),
             ));
-            run_download(
-                ytdlp,
-                ffmpeg,
-                deno,
-                Input::Url(url),
-                url,
-                &work,
-                cancel,
-                on_progress,
-                &mut feed,
-            )
+            run(Input::Url(url), &mut feed)
         }
         r => r,
     }
+}
+
+/// Sleep for `d` in short steps; false if `cancel` was set meanwhile.
+fn wait_unless_cancelled(cancel: &AtomicBool, d: Duration) -> bool {
+    let until = std::time::Instant::now() + d;
+    while std::time::Instant::now() < until {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(d));
+    }
+    !cancel.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Write `text` to a new file at `p` that only this user can read (0600 on unix), replacing
@@ -1091,7 +1252,154 @@ pub(crate) fn write_private(p: &Path, text: &str) -> std::io::Result<PathBuf> {
     Ok(p.to_path_buf())
 }
 
-/// One yt-dlp download run into `work` (canonical, existing).
+/// One `key=value` progress line of the ffmpeg that yt-dlp runs for a section
+/// ([`SECTION_FFMPEG_ARGS`]); these are not logged.
+pub(crate) fn ffmpeg_progress_key(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.trim().split_once('=')?;
+    let known = [
+        "frame",
+        "fps",
+        "bitrate",
+        "total_size",
+        "out_time_us",
+        "out_time_ms",
+        "out_time",
+        "dup_frames",
+        "drop_frames",
+        "speed",
+        "progress",
+    ];
+    (known.contains(&k) || k.starts_with("stream_")).then_some((k, v.trim()))
+}
+
+/// Progress of a section download: parts in order, each weighted by its length; within a
+/// part, ffmpeg's `out_time_us` against the part's length.
+#[derive(Debug, Default)]
+pub(crate) struct PartsTracker {
+    /// Length of each part, in microseconds (at least 1).
+    lens: Vec<u64>,
+    /// The part being downloaded (0-based); counts `CCFMT` lines (one before each part).
+    current: Option<usize>,
+    done_us: u64,
+    in_part_us: u64,
+    /// Bytes written for the current part, and when (for the speed).
+    bytes: Option<u64>,
+    last_bytes: Option<(u64, std::time::Instant)>,
+    speed: Option<f64>,
+    /// Media seconds per second (ffmpeg's `speed=12.3x`).
+    pace: Option<f64>,
+    last: f32,
+}
+
+impl PartsTracker {
+    pub fn new(sections: &[Section]) -> Self {
+        let lens = sections
+            .iter()
+            .map(|s| {
+                // A part that runs to the end is counted to the length yt-dlp reported (the
+                // fraction stays below 1 until the files are in).
+                let l = s.end.saturating_sub(s.start);
+                u64::try_from(l.as_micros()).unwrap_or(u64::MAX).max(1)
+            })
+            .collect();
+        Self {
+            lens,
+            ..Default::default()
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.lens.iter().sum::<u64>().max(1)
+    }
+
+    /// A new part starts (the `CCFMT` line yt-dlp prints before each one).
+    pub fn next_part(&mut self) {
+        let next = self.current.map_or(0, |c| c + 1);
+        if let Some(c) = self.current {
+            self.done_us += self.lens.get(c).copied().unwrap_or(0);
+        }
+        self.current = Some(next.min(self.lens.len().saturating_sub(1)));
+        self.in_part_us = 0;
+        self.bytes = None;
+        self.last_bytes = None;
+        self.speed = None;
+    }
+
+    /// Feed an ffmpeg progress line; returns the new fraction when it moved forward.
+    pub fn update(&mut self, key: &str, value: &str, now: std::time::Instant) -> Option<f32> {
+        if self.current.is_none() {
+            self.next_part();
+        }
+        let len = self.lens[self.current.unwrap_or(0)];
+        match key {
+            "out_time_us" => {
+                let t = value.parse::<u64>().ok()?;
+                self.in_part_us = t.min(len);
+            }
+            "total_size" => {
+                let b = value.parse::<u64>().ok()?;
+                if let Some((b0, t0)) = self.last_bytes {
+                    let dt = now.duration_since(t0).as_secs_f64();
+                    if dt >= 0.5 && b >= b0 {
+                        self.speed = Some((b - b0) as f64 / dt);
+                        self.last_bytes = Some((b, now));
+                    }
+                } else {
+                    self.last_bytes = Some((b, now));
+                }
+                self.bytes = Some(b);
+                return None;
+            }
+            "speed" => {
+                self.pace = value
+                    .trim_end_matches('x')
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                return None;
+            }
+            _ => return None,
+        }
+        let f =
+            ((self.done_us + self.in_part_us) as f64 / self.total() as f64).clamp(0.0, 0.99) as f32;
+        if f > self.last {
+            self.last = f;
+            Some(f)
+        } else {
+            None
+        }
+    }
+
+    /// The progress to report now.
+    pub fn progress(&self) -> DlProgress {
+        let left_us = self.total().saturating_sub(self.done_us + self.in_part_us);
+        DlProgress {
+            fraction: self.last,
+            stream: 1,
+            streams: 1,
+            downloaded_bytes: self.bytes,
+            total_bytes: None,
+            speed_bps: self.speed,
+            eta_secs: self.pace.map(|p| left_us as f64 / 1e6 / p),
+            merging: false,
+            part: self.current.map_or(1, |c| c + 1),
+            parts: self.lens.len(),
+        }
+    }
+}
+
+/// `CCPART <section start> <path>`: (start in seconds, path).
+pub(crate) fn parse_part_line(line: &str) -> Option<(f64, PathBuf)> {
+    let rest = line.strip_prefix("CCPART ")?;
+    let (start, path) = rest.split_once(' ')?;
+    let start = start.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| (start, PathBuf::from(path)))
+}
+
+/// One yt-dlp download run into `work` (canonical, existing). Returns the merged mp4 (one), or
+/// with `sections` one file per section in their order.
 #[allow(clippy::too_many_arguments)]
 fn run_download(
     ytdlp: &Path,
@@ -1099,27 +1407,57 @@ fn run_download(
     deno: Option<&Path>,
     input: Input,
     url: &VideoUrl,
+    sections: &[Section],
     work: &Path,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(DlProgress),
     feed: &mut Feed,
-) -> Result<PathBuf, DlError> {
+) -> Result<Vec<PathBuf>, DlError> {
     let tmp = TempRedirect::in_work(work);
-    let cmd = ytdlp_command(ytdlp, &download_args(ffmpeg, deno, input, work), tmp.path());
+    let cmd = ytdlp_command(
+        ytdlp,
+        &download_args(ffmpeg, deno, input, work, sections),
+        tmp.path(),
+    );
     let limits = Limits {
         timeout: None,
         idle_timeout: Some(DOWNLOAD_IDLE_TIMEOUT),
         max_stdout: MAX_SMALL_OUTPUT,
         step: "downloading the video",
     };
+    let parts_mode = !sections.is_empty();
     let mut tracker = ProgressTracker::default();
+    let mut parts = PartsTracker::new(sections);
     // Our format selector normally picks video + audio. The real count comes
     // from the CCFMT line on stdout, which can race the progress on stderr.
     tracker.set_streams(2);
     let mut reported: Option<PathBuf> = None;
+    let mut reported_parts: Vec<(f64, PathBuf)> = Vec::new();
     let mut last = DlProgress::default();
+    if parts_mode {
+        last = parts.progress();
+    }
     let result = process::run(cmd, limits, cancel, &mut |_, line| {
+        if parts_mode {
+            if let Some((k, v)) = ffmpeg_progress_key(line) {
+                let moved = parts.update(k, v, std::time::Instant::now());
+                last = parts.progress();
+                if k == "out_time_us" {
+                    feed.push(ActivityLine::progress(Source::YtDlp, last.describe()));
+                }
+                if moved.is_some() {
+                    on_progress(last);
+                }
+                return;
+            }
+        }
         if let Some(p) = parse_progress(line) {
+            if parts_mode {
+                // ffmpeg's lines carry the progress of a part; yt-dlp's "finished" line only
+                // repeats its size.
+                let _ = p;
+                return;
+            }
             let moved = tracker.update(&p);
             let (stream, streams) = tracker.position();
             last = DlProgress {
@@ -1131,6 +1469,8 @@ fn run_download(
                 speed_bps: p.speed,
                 eta_secs: p.eta,
                 merging: false,
+                part: 0,
+                parts: 0,
             };
             feed.push(ActivityLine::progress(Source::YtDlp, last.describe()));
             if moved.is_some() {
@@ -1139,11 +1479,29 @@ fn run_download(
         } else if let Some(n) = parse_format_count(line) {
             tracker.set_streams(n);
             let f = line.trim().trim_start_matches("CCFMT ").trim();
-            feed.push(ActivityLine::new(
-                Level::Info,
-                Source::YtDlp,
-                format!("[info] Downloading format {f}"),
-            ));
+            if parts_mode {
+                parts.next_part();
+                last = parts.progress();
+                feed.push(ActivityLine::new(
+                    Level::Info,
+                    Source::YtDlp,
+                    format!(
+                        "[info] Downloading part {} of {} ({}), format {f}",
+                        last.part,
+                        last.parts,
+                        section_spec(&sections[last.part - 1]).trim_start_matches('*')
+                    ),
+                ));
+                on_progress(last);
+            } else {
+                feed.push(ActivityLine::new(
+                    Level::Info,
+                    Source::YtDlp,
+                    format!("[info] Downloading format {f}"),
+                ));
+            }
+        } else if let Some(p) = parse_part_line(line) {
+            reported_parts.push(p);
         } else if let Some(path) = line.strip_prefix("CCFILE ") {
             reported = Some(PathBuf::from(path.trim()));
         } else {
@@ -1183,6 +1541,33 @@ fn run_download(
         "Download finished in {}",
         activity::elapsed_text(done.elapsed)
     ));
+    if parts_mode {
+        let mut files = Vec::with_capacity(sections.len());
+        for (i, s) in sections.iter().enumerate() {
+            let want = s.start.as_secs_f64();
+            let found = reported_parts
+                .iter()
+                .find(|(start, _)| (start - want).abs() < 0.0015)
+                .and_then(|(_, p)| checked_output(work, p));
+            match found {
+                Some(p) if !files.contains(&p) => files.push(p),
+                _ => {
+                    remove_partials(work, &url.id);
+                    return Err(DlError::Ytdlp(format!(
+                        "yt-dlp finished but part {} of {} ({}) was not found in the work folder.",
+                        i + 1,
+                        sections.len(),
+                        section_spec(s).trim_start_matches('*')
+                    )));
+                }
+            }
+        }
+        on_progress(DlProgress {
+            fraction: 1.0,
+            ..parts.progress()
+        });
+        return Ok(files);
+    }
     let expected = work.join(format!("{}.mp4", url.id));
     let candidates = reported.into_iter().chain(std::iter::once(expected));
     for c in candidates {
@@ -1193,7 +1578,7 @@ fn run_download(
                 fraction: 1.0,
                 ..last
             });
-            return Ok(p);
+            return Ok(vec![p]);
         }
     }
     Err(DlError::Ytdlp(

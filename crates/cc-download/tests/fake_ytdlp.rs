@@ -963,3 +963,147 @@ fn other_failures_from_info_json_are_not_retried() {
     assert_eq!(f.calls(), 2);
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
+
+fn part(a: u64, b: u64, to_end: bool) -> Section {
+    Section {
+        start: Duration::from_millis(a),
+        end: Duration::from_millis(b),
+        to_end,
+    }
+}
+
+#[test]
+fn download_sections_one_file_each_in_order() {
+    let f = Fake::new("dl_sections");
+    let work = tempfile::tempdir().unwrap();
+    let ffmpeg = f.dir.path().join("ffmpeg");
+    let mut steps = Vec::new();
+    let mut lines = Vec::new();
+    let parts = [part(0, 15_000, false), part(295_500, 310_000, true)];
+    let files = download_sections(
+        &f.exe,
+        &ffmpeg,
+        None,
+        &url(),
+        Some(&format!(r#"{{"id": "{ID}", "title": "T"}}"#)),
+        &parts,
+        work.path(),
+        &never(),
+        &mut |p| steps.push(p),
+        &mut |l| lines.push(l),
+    )
+    .unwrap();
+    let w = work.path().canonicalize().unwrap();
+    assert_eq!(
+        files,
+        [
+            w.join(format!("{ID}.0.mp4")),
+            w.join(format!("{ID}.295.5.mp4"))
+        ]
+    );
+    let argv = f.argv();
+    assert!(argv
+        .windows(2)
+        .any(|x| x == ["--download-sections", "*0-15"]));
+    assert!(argv
+        .windows(2)
+        .any(|x| x == ["--download-sections", "*295.5-inf"]));
+    assert!(argv.contains(&"--load-info-json".to_string()));
+    let msgs: Vec<String> = steps.iter().map(|p| p.describe()).collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("Downloading part 1 of 2")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.starts_with("Downloading part 2 of 2")),
+        "{msgs:#?}"
+    );
+    let fr: Vec<f32> = steps.iter().map(|p| p.fraction).collect();
+    assert!(fr.windows(2).all(|w| w[0] <= w[1]), "{fr:?}");
+    assert_eq!(fr.last(), Some(&1.0));
+    // ffmpeg's key=value lines are progress, not log lines.
+    assert!(
+        !lines.iter().any(|l| l.text.contains("out_time_us")),
+        "{lines:#?}"
+    );
+    assert!(lines
+        .iter()
+        .any(|l| l.text.contains("Downloading part 2 of 2 (295.5-inf)")));
+    assert!(lines
+        .iter()
+        .any(|l| l.text.contains("(only the 2 selected parts)")));
+}
+
+#[test]
+fn download_sections_missing_part_is_an_error_and_cleans_up() {
+    let f = Fake::new("dl_sections_missing");
+    let work = tempfile::tempdir().unwrap();
+    let ffmpeg = f.dir.path().join("ffmpeg");
+    let e = download_sections(
+        &f.exe,
+        &ffmpeg,
+        None,
+        &url(),
+        None,
+        &[part(0, 15_000, false), part(20_000, 30_000, false)],
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("part 1 of 2 (0-15) was not found"),
+        "{e}"
+    );
+    let left: Vec<_> = std::fs::read_dir(work.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|n| n.to_string_lossy().starts_with(ID))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn download_sections_refused_once_is_tried_again_after_a_wait() {
+    let f = Fake::new("dl_sections_403_once");
+    let work = tempfile::tempdir().unwrap();
+    let ffmpeg = f.dir.path().join("ffmpeg");
+    let mut lines = Vec::new();
+    let t = Instant::now();
+    let files = download_sections(
+        &f.exe,
+        &ffmpeg,
+        None,
+        &url(),
+        Some(&format!(r#"{{"id": "{ID}", "title": "T"}}"#)),
+        &[part(10_000, 20_000, false)],
+        work.path(),
+        &never(),
+        &mut |_| {},
+        &mut |l| lines.push(l),
+    )
+    .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(t.elapsed() >= SECTION_RETRY_DELAY);
+    // Both runs from the saved info: no new look-up.
+    let calls = f.all_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls
+        .iter()
+        .all(|c| c.contains(&"--load-info-json".to_string())));
+    assert!(
+        lines.iter().any(
+            |l| l.text.contains("YouTube refused the download of the parts")
+                && l.text.contains("Trying again in 5 s")
+        ),
+        "{lines:#?}"
+    );
+    // ffmpeg's own reason is in the log.
+    assert!(lines
+        .iter()
+        .any(|l| l.text.contains("Server returned 403 Forbidden")));
+}
