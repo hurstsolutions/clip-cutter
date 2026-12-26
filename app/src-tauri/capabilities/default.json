@@ -16,6 +16,8 @@
     "allow-tool-versions",
     "allow-check-ytdlp-update",
     "allow-update-ytdlp",
+    "allow-preview-video",
+    "allow-discard-preview",
     "allow-read-log",
     "allow-open-log-folder",
     "allow-diagnostics"

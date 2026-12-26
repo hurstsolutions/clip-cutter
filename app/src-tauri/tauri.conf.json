@@ -24,6 +24,10 @@
     ],
     "security": {
       "freezePrototype": true,
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      },
       "csp": {
         "default-src": "'self'",
         "script-src": "'self'",
@@ -31,7 +35,7 @@
         "img-src": "'self' https://i.ytimg.com",
         "font-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost",
-        "media-src": "'none'",
+        "media-src": "asset: http://asset.localhost",
         "object-src": "'none'",
         "frame-src": "'none'",
         "base-uri": "'none'",
@@ -44,7 +48,7 @@
         "img-src": "'self' https://i.ytimg.com",
         "font-src": "'self'",
         "connect-src": "ipc: http://ipc.localhost ws://localhost:1420",
-        "media-src": "'none'",
+        "media-src": "asset: http://asset.localhost",
         "object-src": "'none'",
         "frame-src": "'none'",
         "base-uri": "'none'",

@@ -181,7 +181,7 @@ fn remove_if_stale(p: &Path, kind: Kind, older_than: Duration, now: SystemTime) 
 /// Remove ClipCutter's own leftovers from jobs that never cleaned up (the app was killed or
 /// crashed): `clipcutter-<random>` work folders directly in `temp_root` (and cc-download's
 /// `clipcutter-ytdlp-<random>` temp folders and `clipcutter-info-<random>` saved look-ups,
-/// the latter already after [`cc_download::INFO_MAX_AGE`] if that is shorter, since they are
+/// the latter (and `clipcutter-preview-<random>` preview folders) already after [`cc_download::INFO_MAX_AGE`] if that is shorter, since they are
 /// of no use after it), and in each of
 /// `output_dirs` the hidden `.ClipCutter-<random>` part folders, legacy
 /// `.ClipCutter-<random>.part.mp4` files and `.ClipCutter-write-test-<random>` files. Only
@@ -214,8 +214,11 @@ pub fn sweep_stale(
         // Job work folders, and cc-download's private yt-dlp temp folders (info/version runs).
         if is_ours(n, "clipcutter-", 12, "") || is_ours(n, "clipcutter-ytdlp-", 12, "") {
             Some((Kind::Dir, older_than))
-        } else if is_ours(n, cc_download::INFO_DIR_PREFIX, 12, "") {
-            // Saved look-ups (stream links, title): useless once older than INFO_MAX_AGE.
+        } else if is_ours(n, cc_download::INFO_DIR_PREFIX, 12, "")
+            || is_ours(n, cc_download::PREVIEW_DIR_PREFIX, 12, "")
+        {
+            // Saved look-ups (stream links, title) and preview copies for the "Pick on
+            // video" tab: useless to a new run once older than INFO_MAX_AGE.
             Some((Kind::Dir, older_than.min(cc_download::INFO_MAX_AGE)))
         } else {
             None
@@ -349,6 +352,12 @@ mod tests {
         std::fs::write(info.join("AAAAAAAAAAA.json"), b"{}").unwrap();
         age(&info.join("AAAAAAAAAAA.json"), hour);
         age(&info, hour);
+        // A preview folder from a crashed run, likewise.
+        let preview = temp.join("clipcutter-preview-P1r2E3v4I5e6");
+        std::fs::create_dir(&preview).unwrap();
+        std::fs::write(preview.join("AAAAAAAAAAA.mp4"), b"v").unwrap();
+        age(&preview.join("AAAAAAAAAAA.mp4"), hour);
+        age(&preview, hour);
         // Saved look-ups still in use (another running copy of the app) stay.
         let info_fresh = temp.join("clipcutter-info-Fresh1Fresh1");
         std::fs::create_dir(&info_fresh).unwrap();
@@ -368,6 +377,7 @@ mod tests {
             temp.join("clipcutter-settings"),
             temp.join("clipcutter-AbC123xyz789x"),
             temp.join("clipcutter-info-short"),
+            temp.join("clipcutter-preview-short"),
             temp.join("clipcutter-info-Z9y8X7w6V5u4.json"),
             temp.join("clipcutter-info-Z9y8X7w6V5u4x"),
             out.join(".ClipCutter-notes.txt"),
@@ -398,6 +408,7 @@ mod tests {
             work.clone(),
             ytdlp_tmp.clone(),
             info.clone(),
+            preview.clone(),
             part_dir.clone(),
             legacy.clone(),
             wt.clone(),

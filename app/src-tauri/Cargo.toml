@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 cc-core = { path = "../../crates/cc-core" }
 cc-download = { path = "../../crates/cc-download" }
 cc-job = { path = "../../crates/cc-job" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
