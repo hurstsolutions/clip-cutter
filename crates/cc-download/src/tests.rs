@@ -927,7 +927,7 @@ fn parts_progress_is_weighted_by_length() {
     let t0 = std::time::Instant::now();
     // 30 s and 10 s.
     let mut t = PartsTracker::new(&[section(0, 30_000, false), section(100_000, 110_000, false)]);
-    t.next_part();
+    assert_eq!(t.announce(), 1);
     assert_eq!(t.progress().describe(), "Downloading part 1 of 2");
     assert_eq!(t.update("out_time_us", "15000000", t0), Some(0.375));
     t.update("total_size", "1000000", t0);
@@ -947,13 +947,62 @@ fn parts_progress_is_weighted_by_length() {
     );
     // Going back (a repeated line) does not move the fraction back.
     assert_eq!(t.update("out_time_us", "1000000", t0), None);
-    t.next_part();
+    assert_eq!(t.update("progress", "continue", t0), None);
+    assert_eq!(t.update("progress", "end", t0), Some(0.75));
     assert_eq!(t.progress().downloaded_bytes, None);
+    assert_eq!(t.announce(), 2);
     assert_eq!(t.update("out_time_us", "5000000", t0), Some(0.875));
     // Never 1 before the files are in, also with times past the part's end.
     assert_eq!(t.update("out_time_us", "99000000", t0), Some(0.99));
     assert_eq!(t.progress().part, 2);
-    // A third CCFMT line (yt-dlp retrying) stays on the last part.
-    t.next_part();
+    // More runs than parts (yt-dlp retrying) stay on the last part.
+    t.update("progress", "end", t0);
+    t.update("progress", "end", t0);
+    assert_eq!(t.announce(), 2);
+    assert_eq!(t.announce(), 2);
     assert_eq!(t.progress().part, 2);
+    assert_eq!(t.update("out_time_us", "1", t0), None);
+    let p = t.progress();
+    assert!(p.fraction <= 0.99 && p.eta_secs.is_none_or(|e| e.is_finite() && e >= 0.0));
+}
+
+/// stdout (yt-dlp's CCFMT line) and stderr (ffmpeg's progress) are read by separate
+/// threads, so the CCFMT line of a part can be handled before or after ffmpeg's lines
+/// around it. Either order gives the same part numbers and a fraction that never goes
+/// back or past 1.
+#[test]
+fn parts_progress_does_not_depend_on_the_order_of_stdout_and_stderr() {
+    let t0 = std::time::Instant::now();
+    let secs = [section(0, 10_000, false), section(60_000, 70_000, false)];
+    let part = |t: &mut PartsTracker, out: &str| {
+        let mut seen = vec![];
+        for (k, v) in [
+            ("out_time_us", "0"),
+            ("out_time_us", out),
+            ("progress", "end"),
+        ] {
+            t.update(k, v, t0);
+            seen.push((t.progress().part, t.progress().fraction));
+        }
+        seen
+    };
+    // ffmpeg's lines of part 1 before yt-dlp's first CCFMT, part 1's last lines after
+    // the CCFMT of part 2.
+    let mut late = PartsTracker::new(&secs);
+    let a = part(&mut late, "10000000");
+    assert_eq!(late.announce(), 1);
+    assert_eq!(late.announce(), 2);
+    let b = part(&mut late, "10000000");
+    // The usual order.
+    let mut usual = PartsTracker::new(&secs);
+    usual.announce();
+    let c = part(&mut usual, "10000000");
+    usual.announce();
+    let d = part(&mut usual, "10000000");
+    assert_eq!((a.clone(), b.clone()), (c, d));
+    assert_eq!(a[1], (1, 0.5));
+    assert_eq!(b[1], (2, 0.99));
+    let all: Vec<f32> = a.iter().chain(&b).map(|x| x.1).collect();
+    assert!(all.windows(2).all(|w| w[0] <= w[1]), "{all:?}");
+    assert!(all.iter().all(|f| f.is_finite() && (0.0..=1.0).contains(f)));
 }

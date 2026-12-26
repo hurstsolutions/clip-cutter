@@ -1283,13 +1283,19 @@ pub(crate) fn ffmpeg_progress_key(line: &str) -> Option<(&str, &str)> {
 
 /// Progress of a section download: parts in order, each weighted by its length; within a
 /// part, ffmpeg's `out_time_us` against the part's length.
+///
+/// The part being downloaded is counted on ffmpeg's own stream (stderr): one `progress=end`
+/// line ends each part. yt-dlp's `CCFMT` line before each part comes on stdout, which is read
+/// separately, so it can be handled before or after ffmpeg's lines around it; it only names
+/// the part in the log ([`announce`](Self::announce)) and never moves the progress.
 #[derive(Debug, Default)]
 pub(crate) struct PartsTracker {
     /// Length of each part, in microseconds (at least 1).
     lens: Vec<u64>,
-    /// The part being downloaded (0-based); counts `CCFMT` lines (one before each part).
-    current: Option<usize>,
-    done_us: u64,
+    /// Parts ffmpeg has finished (`progress=end` lines seen).
+    ended: usize,
+    /// `CCFMT` lines seen (stdout).
+    announced: usize,
     in_part_us: u64,
     /// Bytes written for the current part, and when (for the speed).
     bytes: Option<u64>,
@@ -1318,32 +1324,49 @@ impl PartsTracker {
     }
 
     fn total(&self) -> u64 {
-        self.lens.iter().sum::<u64>().max(1)
+        self.lens
+            .iter()
+            .fold(0u64, |a, b| a.saturating_add(*b))
+            .max(1)
     }
 
-    /// A new part starts (the `CCFMT` line yt-dlp prints before each one).
-    pub fn next_part(&mut self) {
-        let next = self.current.map_or(0, |c| c + 1);
-        if let Some(c) = self.current {
-            self.done_us += self.lens.get(c).copied().unwrap_or(0);
-        }
-        self.current = Some(next.min(self.lens.len().saturating_sub(1)));
-        self.in_part_us = 0;
-        self.bytes = None;
-        self.last_bytes = None;
-        self.speed = None;
+    /// The part ffmpeg's lines belong to now (0-based; the last one if yt-dlp ran more).
+    fn current(&self) -> usize {
+        self.ended.min(self.lens.len().saturating_sub(1))
+    }
+
+    /// Length of the parts already finished.
+    fn done_us(&self) -> u64 {
+        self.lens[..self.ended.min(self.lens.len())]
+            .iter()
+            .fold(0u64, |a, b| a.saturating_add(*b))
+    }
+
+    /// yt-dlp's `CCFMT` line before a part: returns that part's number (1-based, at most the
+    /// number of parts), for the log.
+    pub fn announce(&mut self) -> usize {
+        self.announced += 1;
+        self.announced.clamp(1, self.lens.len().max(1))
     }
 
     /// Feed an ffmpeg progress line; returns the new fraction when it moved forward.
     pub fn update(&mut self, key: &str, value: &str, now: std::time::Instant) -> Option<f32> {
-        if self.current.is_none() {
-            self.next_part();
+        if self.lens.is_empty() {
+            return None;
         }
-        let len = self.lens[self.current.unwrap_or(0)];
+        let len = self.lens[self.current()];
         match key {
             "out_time_us" => {
                 let t = value.parse::<u64>().ok()?;
                 self.in_part_us = t.min(len);
+            }
+            "progress" if value == "end" => {
+                // This part is done; the next lines are the next part's.
+                self.ended += 1;
+                self.in_part_us = 0;
+                self.bytes = None;
+                self.last_bytes = None;
+                self.speed = None;
             }
             "total_size" => {
                 let b = value.parse::<u64>().ok()?;
@@ -1370,8 +1393,8 @@ impl PartsTracker {
             }
             _ => return None,
         }
-        let f =
-            ((self.done_us + self.in_part_us) as f64 / self.total() as f64).clamp(0.0, 0.99) as f32;
+        let done = self.done_us().saturating_add(self.in_part_us);
+        let f = (done as f64 / self.total() as f64).clamp(0.0, 0.99) as f32;
         if f > self.last {
             self.last = f;
             Some(f)
@@ -1382,7 +1405,9 @@ impl PartsTracker {
 
     /// The progress to report now.
     pub fn progress(&self) -> DlProgress {
-        let left_us = self.total().saturating_sub(self.done_us + self.in_part_us);
+        let left_us = self
+            .total()
+            .saturating_sub(self.done_us().saturating_add(self.in_part_us));
         DlProgress {
             fraction: self.last,
             stream: 1,
@@ -1392,7 +1417,7 @@ impl PartsTracker {
             speed_bps: self.speed,
             eta_secs: self.pace.map(|p| left_us as f64 / 1e6 / p),
             merging: false,
-            part: self.current.map_or(1, |c| c + 1),
+            part: self.current() + 1,
             parts: self.lens.len(),
         }
     }
@@ -1489,18 +1514,18 @@ fn run_download(
             tracker.set_streams(n);
             let f = line.trim().trim_start_matches("CCFMT ").trim();
             if parts_mode {
-                parts.next_part();
-                last = parts.progress();
+                // Only for the log: which part is ffmpeg's to count (see PartsTracker).
+                let n = parts.announce();
                 feed.push(ActivityLine::new(
                     Level::Info,
                     Source::YtDlp,
                     format!(
-                        "[info] Downloading part {} of {} ({}), format {f}",
-                        last.part,
-                        last.parts,
-                        section_spec(&sections[last.part - 1]).trim_start_matches('*')
+                        "[info] Downloading part {n} of {} ({}), format {f}",
+                        sections.len(),
+                        section_spec(&sections[n - 1]).trim_start_matches('*')
                     ),
                 ));
+                last = parts.progress();
                 on_progress(last);
             } else {
                 feed.push(ActivityLine::new(
