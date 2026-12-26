@@ -963,7 +963,10 @@ mod tests {
         let build = include_str!("../build.rs");
         let caps = include_str!("../capabilities/default.json");
         for h in handlers {
-            assert!(build.contains(&format!("\"{h}\"")), "{h} missing in build.rs");
+            assert!(
+                build.contains(&format!("\"{h}\"")),
+                "{h} missing in build.rs"
+            );
             let perm = format!("\"allow-{}\"", h.replace('_', "-"));
             assert!(caps.contains(&perm), "{perm} missing in capabilities");
         }
