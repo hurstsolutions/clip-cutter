@@ -393,6 +393,9 @@ mod tests {
                 sources, out, stem, plan, info, work,
             )?)
         }
+        fn check_plan_early(&self, req: &CheckedRequest, length: Duration) -> Result<(), JobError> {
+            crate::job::early_plan_check(req, length)
+        }
         fn run(
             &self,
             job: &FfmpegJob,
@@ -463,6 +466,43 @@ mod tests {
             length: Some(HOUR2),
             ..Default::default()
         }
+    }
+
+    /// The 1 s default dissolve needs clips longer than 1 s (2 s with a dissolve or fade on
+    /// both ends): that is said before anything is downloaded, parts or whole video.
+    #[test]
+    fn a_clip_too_short_for_the_dissolve_fails_before_the_download() {
+        for sections_only in [true, false] {
+            let f = long();
+            let o = run(
+                &f,
+                "0:10 - 0:10.8\n0:30 - 0:40",
+                OutputMode::Joined,
+                sections_only,
+            );
+            assert_eq!(o.last.stage, Stage::Error, "{:?}", o.last);
+            assert!(
+                o.last.message.contains("Clip 1") && o.last.message.contains("dissolve"),
+                "{}",
+                o.last.message
+            );
+            assert_eq!(*f.whole_downloads.borrow(), 0);
+            assert!(f.sections.borrow().is_empty());
+            assert!(!o.events.iter().any(|e| e.stage == Stage::Download));
+        }
+        // Lenient: a clip to `end` is checked against the longest the video can be (yt-dlp
+        // rounds), and range errors are left to the checks after the download.
+        let f = long();
+        let o = run(
+            &f,
+            "1:59:59.2 - end\n0:30 - 0:40",
+            OutputMode::Joined,
+            false,
+        );
+        assert_eq!(*f.whole_downloads.borrow(), 1, "{:?}", o.last);
+        let f = long();
+        let o = run(&f, "2:00:01 - 2:00:05", OutputMode::Joined, false);
+        assert_eq!(*f.whole_downloads.borrow(), 1, "{:?}", o.last);
     }
 
     #[test]
