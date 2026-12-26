@@ -709,6 +709,10 @@ async fn use_bundled_ytdlp(app: AppHandle) -> Result<String, String> {
         if st.slot.is_busy() {
             return refuse("Wait for the current job to finish.");
         }
+        // As for an update: never two yt-dlp runs, and none from a folder about to go.
+        if !st.preview_run.stop_and_wait(preview::STOP_WAIT) {
+            return refuse("The preview download did not stop; try again.");
+        }
         let data_dir = match app.path().app_data_dir() {
             Ok(d) => d,
             Err(e) => return refuse(&format!("cannot find the app data folder: {e}")),
@@ -940,6 +944,32 @@ mod tests {
         assert!(!r.ok);
         assert!(ranges_for("1:00 - end", 120.0).ok);
         assert!(!ranges_for(&"1".repeat(job::MAX_RANGES_TEXT_LEN + 1), 0.0).ok);
+    }
+
+    /// With an app manifest (build.rs), Tauri rejects every command that has no permission:
+    /// each command in `generate_handler!` must be in build.rs's COMMANDS and allowed in
+    /// capabilities/default.json, or the UI's call fails ("not allowed by ACL").
+    #[test]
+    fn every_command_is_declared_and_allowed() {
+        let lib = include_str!("lib.rs");
+        let start = lib.find("generate_handler![").expect("handler list") + 18;
+        let end = start + lib[start..].find(']').unwrap();
+        let handlers: Vec<&str> = lib[start..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(handlers.len() > 10, "{handlers:?}");
+        let build = include_str!("../build.rs");
+        let caps = include_str!("../capabilities/default.json");
+        for h in handlers {
+            assert!(
+                build.contains(&format!("\"{h}\"")),
+                "{h} missing in build.rs"
+            );
+            let perm = format!("\"allow-{}\"", h.replace('_', "-"));
+            assert!(caps.contains(&perm), "{perm} missing in capabilities");
+        }
     }
 
     #[test]

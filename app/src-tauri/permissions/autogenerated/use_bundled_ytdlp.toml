@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-use-bundled-ytdlp"
+description = "Enables the use_bundled_ytdlp command without any pre-configured scope."
+commands.allow = ["use_bundled_ytdlp"]
+
+[[permission]]
+identifier = "deny-use-bundled-ytdlp"
+description = "Denies the use_bundled_ytdlp command without any pre-configured scope."
+commands.deny = ["use_bundled_ytdlp"]

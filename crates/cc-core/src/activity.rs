@@ -154,6 +154,18 @@ pub fn clean_text(raw: &str) -> String {
 
 const HIDDEN_PATH: &str = "<path>";
 
+/// A Windows path without its verbatim prefix: `\\?\C:\x` as `C:\x`, `\\?\UNC\srv\x` as
+/// `\\srv\x`.
+fn without_verbatim(p: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(r) = p.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{r}").into()
+    } else if let Some(r) = p.strip_prefix("\\\\?\\") {
+        r.into()
+    } else {
+        p.into()
+    }
+}
+
 /// Where a path may start: the line start, after a space, a quote, `(`, `[` or `=`.
 fn path_boundary(prev: Option<char>) -> bool {
     prev.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '='))
@@ -169,7 +181,9 @@ fn abs_path_len(s: &str) -> Option<usize> {
             && b[1] == b':'
             && matches!(b[2], b'\\' | b'/')
             && !b[3].is_ascii_whitespace())
-        || (b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2].is_ascii_alphanumeric());
+        || (b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2].is_ascii_alphanumeric())
+        // Windows' verbatim and device forms: `\\?\D:\...`, `\\?\UNC\server\...`, `\\.\...`.
+        || (b.len() >= 5 && b.starts_with(b"\\\\") && matches!(b[2], b'?' | b'.') && b[3] == b'\\');
     if !is_abs {
         return None;
     }
@@ -199,7 +213,17 @@ fn abs_path_len(s: &str) -> Option<usize> {
 /// case for Windows-style paths).
 pub fn hide_foreign_paths(s: &str, allowed: &[String]) -> String {
     let inside = |p: &str| {
+        // `..` could climb out of an allowed folder.
+        if p.split(['/', '\\']).any(|c| c == "..") {
+            return false;
+        }
+        let p = &*without_verbatim(p);
+        // In the home folder (`\\?\~\...` once the home was replaced): shown as `~`.
+        if p.starts_with('~') {
+            return true;
+        }
         allowed.iter().any(|a| {
+            let a = &*without_verbatim(a);
             let windows = a.contains('\\') || a.as_bytes().get(1) == Some(&b':');
             let head = p.get(..a.len());
             let same = match head {
@@ -219,7 +243,13 @@ pub fn hide_foreign_paths(s: &str, allowed: &[String]) -> String {
     while i < s.len() {
         let rest = &s[i..];
         if path_boundary(prev) {
-            if let Some(n) = abs_path_len(rest) {
+            if let Some(mut n) = abs_path_len(rest) {
+                // A quoted path runs to its closing quote, spaces and all.
+                if let Some(q) = prev.filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(close) = rest.find(q) {
+                        n = n.max(close);
+                    }
+                }
                 let p = &rest[..n];
                 out.push_str(if inside(p) { p } else { HIDDEN_PATH });
                 prev = p.chars().next_back();
@@ -437,34 +467,53 @@ fn replace_urls(s: &str) -> String {
 
 /// `home` (and on Windows the same path with `/` or in any letter case) shown as `~`.
 fn replace_home(s: &str, home: &str) -> String {
-    let mut out = s.replace(home, "~");
-    if cfg!(windows) || home.contains('\\') {
-        let alt = home.replace('\\', "/");
-        out = out.replace(&alt, "~");
-        // Windows paths are case-insensitive: also C:\users\name.
-        let lower_home = home.to_lowercase();
-        if lower_home.len() == home.len() {
-            let mut res = String::with_capacity(out.len());
-            let mut rest = out.as_str();
-            loop {
-                let l = rest.to_lowercase();
-                match (l.len() == rest.len())
-                    .then(|| l.find(&lower_home))
-                    .flatten()
-                {
-                    Some(p) => {
-                        res.push_str(&rest[..p]);
-                        res.push('~');
-                        rest = &rest[p + home.len()..];
-                    }
-                    None => {
-                        res.push_str(rest);
-                        break;
-                    }
-                }
-            }
-            out = res;
+    let windows = cfg!(windows) || home.contains('\\');
+    let mut out = replace_path_prefix(s, home, windows);
+    if windows {
+        out = replace_path_prefix(&out, &home.replace('\\', "/"), true);
+    }
+    out
+}
+
+/// `s` with every `prefix` that is a whole leading part of a path replaced by `~`: not
+/// glued to a name before it, and followed by a separator or the end of the path
+/// (`/home/bob/x`, not `/home/bobby/x`). `any_case`: Windows paths (`C:\users\bob`).
+fn replace_path_prefix(s: &str, prefix: &str, any_case: bool) -> String {
+    if prefix.is_empty() {
+        return s.to_string();
+    }
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-');
+    let lower = any_case.then(|| prefix.to_lowercase());
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let head = rest.get(..prefix.len());
+        let same = match (head, &lower) {
+            (Some(h), Some(l)) => h.to_lowercase() == *l,
+            (Some(h), None) => h == prefix,
+            (None, _) => false,
+        };
+        let after = rest[if same { prefix.len() } else { 0 }..].chars().next();
+        let ends = after.is_none_or(|c| {
+            c == '/'
+                || c == '\\'
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';' | ':')
+        });
+        // Windows' verbatim form (what canonicalize returns): `\\?\C:\Users\bob`.
+        let verbatim = s[..i].ends_with("\\\\?\\") || s[..i].ends_with("\\\\.\\");
+        if same && ends && (verbatim || prev.is_none_or(|c| !name_char(c))) {
+            out.push('~');
+            prev = Some('~');
+            i += prefix.len();
+            continue;
         }
+        let c = rest.chars().next().expect("not at the end");
+        out.push(c);
+        prev = Some(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -775,6 +824,66 @@ mod tests {
         let once = h("Destination: /Volumes/A B/c.mp4 done");
         assert_eq!(once, "Destination: <path> done");
         assert_eq!(h(&once), once, "idempotent");
+    }
+
+    /// Security review 10: names of other folders leaked through these.
+    #[test]
+    fn path_hiding_gaps() {
+        let allowed = [
+            "/tmp".to_string(),
+            r"~\AppData\Local\Temp".to_string(),
+            r"\\?\D:\Temp".to_string(),
+        ];
+        let h = |s: &str| hide_foreign_paths(&clean_text_with(s, Some("/home/bob")), &allowed);
+        // A home folder's look-alike is not the home folder.
+        assert_eq!(h("in /home/bobby/Clients/a.mp4"), "in <path>");
+        assert_eq!(h("in /home/bob/Clients/a.mp4"), "in ~/Clients/a.mp4");
+        assert_eq!(h("in /home/bob"), "in ~");
+        assert_eq!(h("deno:/home/bob/x"), "deno:~/x");
+        assert_eq!(h("/mnt/home/bob/x"), "<path>");
+        // A quoted path with spaces is hidden up to its closing quote.
+        assert_eq!(
+            h("Output #0, mp4, to '/Volumes/Client X/My secret file.mp4':"),
+            "Output #0, mp4, to '<path>':"
+        );
+        assert_eq!(
+            h(r#"Merging formats into "/Volumes/A B/c d.mp4" now"#),
+            r#"Merging formats into "<path>" now"#
+        );
+        assert_eq!(
+            h("work '/tmp/clipcutter-x/a b.mp4'"),
+            "work '/tmp/clipcutter-x/a b.mp4'"
+        );
+        // `..` climbs out of an allowed folder.
+        assert_eq!(h("/tmp/../Volumes/Client/x.mp4"), "<path>");
+        // Windows verbatim paths (what canonicalize returns).
+        assert_eq!(h(r"at \\?\E:\Clients\x.mp4 now"), "at <path> now");
+        assert_eq!(h(r"at \\?\UNC\server\share\x.mp4"), "at <path>");
+        assert_eq!(
+            h(r"at \\?\D:\Temp\clipcutter-ab\x.mp4"),
+            r"at \\?\D:\Temp\clipcutter-ab\x.mp4"
+        );
+        assert_eq!(h(r"at D:\Temp\y"), r"at D:\Temp\y");
+        let win =
+            |s: &str| hide_foreign_paths(&clean_text_with(s, Some(r"C:\Users\Bob")), &allowed);
+        assert_eq!(
+            win(r"at \\?\C:\Users\Bob\AppData\Local\Temp\clipcutter-ab\x.mp4"),
+            r"at \\?\~\AppData\Local\Temp\clipcutter-ab\x.mp4"
+        );
+        assert_eq!(
+            win(r"at \\?\c:\users\bob\Videos\x.mp4"),
+            r"at \\?\~\Videos\x.mp4"
+        );
+        assert_eq!(win(r"at C:\Users\Bobby\x.mp4"), "at <path>");
+        assert_eq!(win("at C:/Users/Bob/Videos/x.mp4"), "at ~/Videos/x.mp4");
+        for s in [
+            "in /home/bobby/Clients/a.mp4",
+            "to '/Volumes/Client X/My secret file.mp4':",
+            r"at \\?\E:\Clients\x.mp4",
+        ] {
+            let once = h(s);
+            assert_eq!(h(&once), once, "idempotent");
+        }
     }
 
     #[test]
