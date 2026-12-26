@@ -141,6 +141,15 @@ impl InfoCache {
         }
     }
 
+    /// The JSON [`get_for_job`](Self::get_for_job) held for `url`, left held (the parts
+    /// download uses it; a whole-video download after it still takes it).
+    pub fn held_for_job(&self, url: &VideoUrl) -> Option<String> {
+        match &self.lock().job {
+            Some((id, json)) if *id == url.id => Some(json.clone()),
+            _ => None,
+        }
+    }
+
     /// Forget the saved look-up for `url` (e.g. its stream links did not work).
     pub fn remove(&self, url: &VideoUrl) {
         let mut g = self.lock();
@@ -293,6 +302,10 @@ mod tests {
         );
         c.put(&url(A), &json(A)).unwrap();
         c.get_for_job(&url(A)).unwrap();
+        // The parts download looks at it without taking it, past the 30 minutes too.
+        assert!(c.get_at(&url(A), Instant::now() + INFO_MAX_AGE).is_none());
+        assert_eq!(c.held_for_job(&url(B)), None);
+        assert_eq!(c.held_for_job(&url(A)), Some(got.json.clone()));
         assert_eq!(c.take_for_job(&url(A)), Some(got.json));
         assert!(c.take_for_job(&url(A)).is_none());
         // Nothing saved: nothing held.

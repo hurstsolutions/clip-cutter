@@ -196,13 +196,18 @@ impl Pipeline for ToolPipeline {
         on_progress: &mut dyn FnMut(DlProgress),
         activity: &mut dyn FnMut(ActivityLine),
     ) -> Result<Vec<PathBuf>, JobError> {
-        let saved = self.info_cache.as_ref().and_then(|c| c.get(url));
+        // The look-up the job took (even past the 30-minute mark), as for the whole video;
+        // left held, so a whole-video download after failed parts still has it.
+        let saved = self
+            .info_cache
+            .as_ref()
+            .and_then(|c| c.held_for_job(url).or_else(|| c.get(url).map(|i| i.json)));
         let result = cc_download::download_sections(
             &self.tools.ytdlp,
             &self.tools.ffmpeg,
             self.tools.deno.as_deref(),
             url,
-            saved.as_ref().map(|c| c.json.as_str()),
+            saved.as_deref(),
             sections,
             work_dir,
             cancel,
@@ -213,10 +218,19 @@ impl Pipeline for ToolPipeline {
         // the parts failed, the whole-video download that follows may still use it.
         if saved.is_some() && result.is_ok() {
             if let Some(c) = &self.info_cache {
+                let _ = c.take_for_job(url);
                 c.remove(url);
             }
         }
         Ok(result?)
+    }
+
+    fn check_plan_early(
+        &self,
+        req: &crate::job::CheckedRequest,
+        length: Duration,
+    ) -> Result<(), JobError> {
+        crate::job::early_plan_check(req, length)
     }
 
     fn probe(
